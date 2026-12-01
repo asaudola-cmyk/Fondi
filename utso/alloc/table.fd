@@ -1,0 +1,193 @@
+//==============================================================================
+//Fondi 0.0.01 Standard Library — Alloc Tier: Structure-of-Arrays Columnar Table
+//Module: utso/alloc/table.fd
+//==============================================================================
+//WHY: Array-of-Structs interleaves unrelated columns in every cache line,
+//wasting L1 bandwidth during analytical scans and dot products.
+//`TableI64` stores each 64-bit column contiguously (`(col * cap + row) * 8`)
+//so `soa_sum_col`, `soa_dot_cols`, and `soa_filter_gt_count` stream linearly.
+//==============================================================================
+
+struct TableI64
+    col_count
+    row_count
+    cap
+    cols_ptr
+
+fn silicon_soa_alloc_raw(sz)
+    p = alloc(sz)
+    return p
+
+fn silicon_soa_free_raw(p)
+    if p != 0
+        free(p)
+    end
+    return 0
+
+fn silicon_soa_read64(ptr, byte_off)
+    return mem_read(ptr, byte_off)
+
+fn silicon_soa_write64(ptr, byte_off, val)
+    mem_write(ptr, byte_off, val)
+    return 0
+
+fn silicon_soa_zero_words(ptr, nwords)
+    i = 0
+    while i < nwords
+        mem_write(ptr, i * 8, 0)
+        i = i + 1
+    end
+    return 0
+
+fn soa_table_new(col_count, initial_cap)
+    if col_count <= 0
+        return 0
+    end
+    cap = initial_cap
+    if cap < 8
+        cap = 8
+    end
+    total_words = col_count * cap
+    ptr = silicon_soa_alloc_raw(total_words * 8)
+    if ptr == 0
+        return 0
+    end
+    silicon_soa_zero_words(ptr, total_words)
+    t = TableI64()
+    t.col_count = col_count
+    t.row_count = 0
+    t.cap = cap
+    t.cols_ptr = ptr
+    return t
+
+//WHY: Repacks each column contiguously into a 2x capacity slab so the
+//`col * cap + row` columnar invariant stays preserved across growth.
+fn soa_grow(t: TableI64, new_cap)
+    if t == 0 or new_cap <= t.cap
+        return 0
+    end
+    old_cap = t.cap
+    old_ptr = t.cols_ptr
+    cc = t.col_count
+    rc = t.row_count
+
+    new_ptr = silicon_soa_alloc_raw(cc * new_cap * 8)
+    if new_ptr == 0
+        return 0
+    end
+    silicon_soa_zero_words(new_ptr, cc * new_cap)
+
+    if old_ptr != 0
+        c = 0
+        while c < cc
+            src_base = old_ptr + (c * old_cap * 8)
+            dst_base = new_ptr + (c * new_cap * 8)
+            r = 0
+            while r < rc
+                v = silicon_soa_read64(src_base, r * 8)
+                silicon_soa_write64(dst_base, r * 8, v)
+                r = r + 1
+            end
+            c = c + 1
+        end
+        silicon_soa_free_raw(old_ptr)
+    end
+
+    t.cols_ptr = new_ptr
+    t.cap = new_cap
+    return 1
+
+fn soa_push_row2(t: TableI64, v0, v1)
+    if t == 0 or t.cols_ptr == 0 or t.col_count < 2
+        return 0 - 1
+    end
+    if t.row_count >= t.cap
+        ok = soa_grow(t, t.cap * 2)
+        if ok == 0
+            return 0 - 1
+        end
+    end
+    r = t.row_count
+    c = 2
+    silicon_soa_write64(t.cols_ptr, r * 8, v0)
+    silicon_soa_write64(t.cols_ptr, (t.cap + r) * 8, v1)
+    while c < t.col_count
+        silicon_soa_write64(t.cols_ptr, (c * t.cap + r) * 8, 0)
+        c = c + 1
+    end
+    t.row_count = r + 1
+    return r
+
+fn soa_get(t: TableI64, col, row)
+    if t == 0 or t.cols_ptr == 0 or col < 0 or col >= t.col_count or row < 0 or row >= t.row_count
+        return 0
+    end
+    return silicon_soa_read64(t.cols_ptr, (col * t.cap + row) * 8)
+
+fn soa_set(t: TableI64, col, row, val)
+    if t == 0 or t.cols_ptr == 0 or col < 0 or col >= t.col_count or row < 0 or row >= t.row_count
+        return 0
+    end
+    silicon_soa_write64(t.cols_ptr, (col * t.cap + row) * 8, val)
+    return 1
+
+fn soa_sum_col(t: TableI64, col)
+    if t == 0 or t.cols_ptr == 0 or col < 0 or col >= t.col_count
+        return 0
+    end
+    base = t.cols_ptr + (col * t.cap * 8)
+    rc = t.row_count
+    total = 0
+    r = 0
+    while r < rc
+        total = total + silicon_soa_read64(base, r * 8)
+        r = r + 1
+    end
+    return total
+
+fn soa_dot_cols(t: TableI64, col_a, col_b)
+    if t == 0 or t.cols_ptr == 0 or col_a < 0 or col_a >= t.col_count or col_b < 0 or col_b >= t.col_count
+        return 0
+    end
+    base_a = t.cols_ptr + (col_a * t.cap * 8)
+    base_b = t.cols_ptr + (col_b * t.cap * 8)
+    rc = t.row_count
+    acc = 0
+    r = 0
+    while r < rc
+        va = silicon_soa_read64(base_a, r * 8)
+        vb = silicon_soa_read64(base_b, r * 8)
+        acc = acc + (va * vb)
+        r = r + 1
+    end
+    return acc
+
+fn soa_filter_gt_count(t: TableI64, col, threshold)
+    if t == 0 or t.cols_ptr == 0 or col < 0 or col >= t.col_count
+        return 0
+    end
+    base = t.cols_ptr + (col * t.cap * 8)
+    rc = t.row_count
+    hits = 0
+    r = 0
+    while r < rc
+        if silicon_soa_read64(base, r * 8) > threshold
+            hits = hits + 1
+        end
+        r = r + 1
+    end
+    return hits
+
+fn soa_free(t: TableI64)
+    if t == 0
+        return 0
+    end
+    p = t.cols_ptr
+    if p != 0
+        silicon_soa_free_raw(p)
+        t.cols_ptr = 0
+    end
+    t.col_count = 0
+    t.row_count = 0
+    t.cap = 0
+    return 1

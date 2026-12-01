@@ -1,0 +1,102 @@
+//============================================================================
+//Fondi 0.0.01 Core Standard Library — Sequentially Ordered Slab Cell Atomics (utso/core/atomic.fd)
+//Pure Tier-1 module: 8-byte slab-backed AtomicI64 with explicit memory ordering constants.
+////CONCURRENCY CONTRACT:
+//  AtomicI64 stores a single 64-bit integer in an 8-byte slab cell allocated via `alloc(8)`.
+//  In pure Fondi Tier-1 (single-hart / cooperative sequential execution without hardware
+//  LOCK CMPXCHG / FENCE intrinsics), `atomic_i64_load`, `atomic_i64_store`,
+//  `atomic_i64_fetch_add`, and `atomic_i64_compare_exchange` execute in strict sequential
+//  program order on the 8-byte slab cell and validate the ordering tag (0..3).
+//  For multi-OS-thread preemption, upgrade to hardware CAS / fence primitives in `utso/`.
+//============================================================================
+
+fn ATOMIC_RELAXED() -> i64
+    // WHY: Relaxed ordering constant (0) matching C11/Rust memory_order_relaxed.
+    return 0
+end
+
+fn ATOMIC_ACQUIRE() -> i64
+    // WHY: Acquire ordering constant (1) matching C11/Rust memory_order_acquire.
+    return 1
+end
+
+fn ATOMIC_RELEASE() -> i64
+    // WHY: Release ordering constant (2) matching C11/Rust memory_order_release.
+    return 2
+end
+
+fn ATOMIC_SEQ_CST() -> i64
+    // WHY: Sequentially consistent ordering constant (3) matching C11/Rust memory_order_seq_cst.
+    return 3
+end
+
+struct AtomicI64
+    slot_ptr: i64
+end
+
+fn _atomic_valid_order(order: i64) -> i64
+    // WHY: Ensures callers only pass canonical ordering constants (0..3).
+    if order >= 0 and order <= 3
+        return 1
+    end
+    return 0
+end
+
+fn atomic_i64_new(initial: i64) -> AtomicI64
+    // WHY: Allocates an 8-byte slab cell so mutations persist across value-passed struct copies.
+    cell = alloc(8)
+    if cell != 0
+        mem_write(cell, 0, initial)
+    end
+    return AtomicI64(cell)
+end
+
+fn atomic_i64_load(a: AtomicI64, order: i64) -> i64
+    // WHY: Sequentially ordered read from the 8-byte slab cell; guards against freed/zero slot_ptr.
+    if a.slot_ptr == 0 or _atomic_valid_order(order) == 0
+        return 0
+    end
+    return mem_read(a.slot_ptr, 0)
+end
+
+fn atomic_i64_store(a: AtomicI64, val: i64, order: i64) -> i64
+    // WHY: Sequentially ordered write to the 8-byte slab cell; returns 1 on write, 0 on invalid handle/order.
+    if a.slot_ptr == 0 or _atomic_valid_order(order) == 0
+        return 0
+    end
+    mem_write(a.slot_ptr, 0, val)
+    return 1
+end
+
+fn atomic_i64_fetch_add(a: AtomicI64, delta: i64, order: i64) -> i64
+    // WHY: Sequentially ordered read-modify-write returning the previous value before adding delta.
+    if a.slot_ptr == 0 or _atomic_valid_order(order) == 0
+        return 0
+    end
+    prev = mem_read(a.slot_ptr, 0)
+    mem_write(a.slot_ptr, 0, prev + delta)
+    return prev
+end
+
+fn atomic_i64_compare_exchange(a: AtomicI64, expected: i64, desired: i64, order: i64) -> i64
+    // WHY: Sequentially ordered CAS returning 1 if slot matched expected and updated to desired, else 0.
+    if a.slot_ptr == 0 or _atomic_valid_order(order) == 0
+        return 0
+    end
+    cur = mem_read(a.slot_ptr, 0)
+    if cur == expected
+        mem_write(a.slot_ptr, 0, desired)
+        return 1
+    end
+    return 0
+end
+
+fn atomic_i64_free(a: AtomicI64) -> i64
+    // WHY: Releases the 8-byte slab cell back to the segregated freelist; idempotent on slot_ptr == 0.
+    if a.slot_ptr == 0
+        return 0
+    end
+    free(a.slot_ptr)
+    a.slot_ptr = 0
+    return 1
+end

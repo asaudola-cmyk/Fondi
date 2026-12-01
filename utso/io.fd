@@ -1,0 +1,6 @@
+//==============================================================================
+// FONDI PRIMITIVE: DIRECT KERNEL I/O (utso/io.fd)
+// 100% Pure Silicon Machine Code | 0% C | 0% Libc | Kernel Syscalls
+//==============================================================================
+
+include "utso/core/io.fd"

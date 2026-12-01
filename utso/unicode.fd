@@ -1,0 +1,6 @@
+//==============================================================================
+// FONDI PRIMITIVE: UNICODE & BENGALI RUNES (utso/unicode.fd)
+// 100% Pure Silicon Machine Code | UTF-8 Validation & Rune Operations
+//==============================================================================
+
+include "utso/core/unicode.fd"

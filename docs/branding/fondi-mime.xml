@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="text/x-fondi">
+    <comment>Fondi Source File</comment>
+    <comment xml:lang="bn">ফন্দি প্রোগ্রামিং সোর্স ফাইল</comment>
+    <sub-class-of type="text/plain"/>
+    <glob pattern="*.fd"/>
+    <glob pattern="*.fondi"/>
+    <glob pattern="*.ফন্দি"/>
+    <icon name="text-x-fondi"/>
+  </mime-type>
+</mime-info>

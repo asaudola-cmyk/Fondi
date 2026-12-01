@@ -1,0 +1,345 @@
+//==============================================================================
+// FONDI COALESCING GRAPH-COLORING REGISTER ALLOCATOR (graph_color.fd)
+// 100% Pure Fondi / Fondi | Zero C | Chaitin-Briggs K-Coloring (-O2 / -O3)
+////WHY: Replaces greedy linear scan at -O2/-O3 (for N <= 256 intervals) with:
+//     1. Exact half-open [start, end) live-range interference graph construction.
+//     2. ABI-strict register classes: call-spanning intervals (`spans_call == 1`)
+//        may only receive `callee_regs`; non-call-spanning intervals prefer
+//        `caller_regs` first to minimize callee-saved prologue/epilogue pushes.
+//     3. Conservative Briggs move-coalescing across OP_COPY edges so copies
+//        between compatible, non-interfering intervals share a physical register.
+//     4. Chaitin-Briggs Simplify / Potential-Spill / Biased-Select coloring
+//        preserving the exact LinearScanResult output contract.
+//==============================================================================
+
+fn gc_intervals_interfere a b
+    // WHY: Matches linear_scan's half-open [start_pos, end_pos) expiry contract while
+    // ensuring simultaneous zero-length definitions at the exact same position still conflict.
+    if a == 0 or b == 0 return 0 end
+    if a.start_pos < b.end_pos and b.start_pos < a.end_pos
+        return 1
+    end
+    if a.start_pos == a.end_pos and a.start_pos == b.start_pos
+        return 1
+    end
+    return 0
+
+fn gc_spill_cost iv
+    uses = 1
+    if iv.use_positions != 0 and iv.use_positions.len() > 0
+        uses = iv.use_positions.len()
+    end
+    span = iv.end_pos - iv.start_pos + 1
+    if span < 1 span = 1 end
+    score = (uses * 1024) / span
+    if iv.is_param == 1
+        score = score + 256
+    end
+    return score
+
+fn gc_pool_has pool reg_id
+    i = 0
+    n = pool.len()
+    while i < n
+        if get(pool, i) == reg_id
+            return 1
+        end
+        i = i + 1
+    end
+    return 0
+
+fn gc_collect_copy_partners fn_obj vreg_to_idx n_iv adj caller_cnt callee_cnt intervals
+    // WHY: Conservative Briggs move-hint collector for OP_PHI (%res = phi [%v0, %v1, ...])
+    // pairs: merges register preference hints only when non-interfering, ABI-compatible,
+    // and combined active neighbors are fewer than K_lim.
+    partners = list()
+    pi = 0
+    while pi < n_iv
+        push(partners, 0 - 1)
+        pi = pi + 1
+    end
+    if fn_obj == 0 return partners end
+    total_k = caller_cnt + callee_cnt
+    bi = 0
+    while bi < fn_obj.blocks.len()
+        bb = get(fn_obj.blocks, bi)
+        ii = 0
+        while ii < bb.instructions.len()
+            inst = get(bb.instructions, ii)
+            if inst != 0 and inst.is_dead == 0 and inst.op == OP_PHI and inst.result != 0 and len(inst.operands) >= 1 and has_key(vreg_to_idx, inst.result.id) == 1
+                u = vreg_to_idx[inst.result.id]
+                oi = 0
+                while oi < len(inst.operands)
+                    src_v = get(inst.operands, oi)
+                    if src_v != 0 and has_key(vreg_to_idx, src_v.id) == 1
+                        v = vreg_to_idx[src_v.id]
+                        if u != v and u >= 0 and u < n_iv and v >= 0 and v < n_iv
+                            row_u = get(adj, u)
+                            if get(row_u, v) == 0 and get(partners, u) < 0 and get(partners, v) < 0
+                                iv_u = get(intervals, u)
+                                iv_v = get(intervals, v)
+                                k_lim = total_k
+                                abi_ok = 1
+                                if iv_u.spans_call == 1 or iv_v.spans_call == 1
+                                    k_lim = callee_cnt
+                                    if iv_u.spans_call != iv_v.spans_call and callee_cnt == 0
+                                        abi_ok = 0
+                                    end
+                                end
+                                if abi_ok == 1 and k_lim > 0
+                                    row_v = get(adj, v)
+                                    sig_deg = 0
+                                    wi = 0
+                                    while wi < n_iv
+                                        if wi != u and wi != v and (get(row_u, wi) == 1 or get(row_v, wi) == 1)
+                                            sig_deg = sig_deg + 1
+                                        end
+                                        wi = wi + 1
+                                    end
+                                    if sig_deg < k_lim
+                                        list_set(partners, u, v)
+                                        list_set(partners, v, u)
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    oi = oi + 1
+                end
+            end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+    return partners
+
+fn graph_color_allocate_function fn_obj caller_regs callee_regs word_size
+    // WHY: Chaitin-Briggs Coalescing Graph-Coloring register allocator (-O2/-O3).
+    // Preserves LinearScanResult & linear_scan ABI invariants verbatim.
+    if fn_obj == 0
+        res_e = LinearScanResult()
+        res_e.intervals = list()
+        res_e.used_callee_saved = list()
+        res_e.spill_count = 0
+        res_e.max_spill_offset = 0
+        return res_e
+    end
+
+    comp = linear_scan_compute_intervals(fn_obj)
+    raw_intervals = get(comp, 0)
+    n_iv = raw_intervals.len()
+    caller_cnt = caller_regs.len()
+    callee_cnt = callee_regs.len()
+    total_k = caller_cnt + callee_cnt
+
+    if n_iv == 0 or total_k == 0 or n_iv > 256
+        sorted_fb = live_interval_sort_by_start(raw_intervals)
+        return linear_scan_allocate(sorted_fb, caller_regs, callee_regs, word_size)
+    end
+
+    intervals = live_interval_sort_by_start(raw_intervals)
+
+    // 1. Build vreg_id -> index map & N x N adjacency matrix + initial degrees
+    vreg_to_idx = dict()
+    adj = list()
+    deg = list()
+    removed = list()
+    assigned = list()
+    i = 0
+    while i < n_iv
+        iv_i = get(intervals, i)
+        vreg_to_idx[iv_i.vreg_name] = i
+        row = list()
+        j = 0
+        while j < n_iv
+            push(row, 0)
+            j = j + 1
+        end
+        push(adj, row)
+        push(deg, 0)
+        push(removed, 0)
+        push(assigned, 0 - 1)
+        i = i + 1
+    end
+
+    i = 0
+    while i < n_iv
+        iv_i = get(intervals, i)
+        j = i + 1
+        while j < n_iv
+            iv_j = get(intervals, j)
+            if gc_intervals_interfere(iv_i, iv_j) == 1
+                list_set(get(adj, i), j, 1)
+                list_set(get(adj, j), i, 1)
+                list_set(deg, i, get(deg, i) + 1)
+                list_set(deg, j, get(deg, j) + 1)
+            end
+            j = j + 1
+        end
+        i = i + 1
+    end
+
+    // 2. Conservative Briggs move-coalescing preference map
+    partners = gc_collect_copy_partners(fn_obj, vreg_to_idx, n_iv, adj, caller_cnt, callee_cnt, intervals)
+
+    // 3. Chaitin-Briggs Simplify & Optimistic Potential-Spill Stack Construction
+    select_stack = list()
+    remaining = n_iv
+    while remaining > 0
+        picked = 0 - 1
+        // Prefer low-degree non-spilling node (degree < K_avail for its ABI class)
+        si = 0
+        while si < n_iv
+            if get(removed, si) == 0
+                iv_s = get(intervals, si)
+                k_avail = total_k
+                if iv_s.spans_call == 1
+                    k_avail = callee_cnt
+                end
+                if k_avail > 0 and get(deg, si) < k_avail
+                    picked = si
+                    break
+                end
+            end
+            si = si + 1
+        end
+        // Optimistic potential spill: lowest spill_cost / (degree + 1)
+        if picked < 0
+            best_metric = 2147483647
+            si = 0
+            while si < n_iv
+                if get(removed, si) == 0
+                    iv_s = get(intervals, si)
+                    d_eff = get(deg, si) + 1
+                    metric = gc_spill_cost(iv_s) / d_eff
+                    if iv_s.spans_call == 1 and callee_cnt == 0
+                        metric = 0 - 1
+                    end
+                    if picked < 0 or metric < best_metric
+                        picked = si
+                        best_metric = metric
+                    end
+                end
+                si = si + 1
+            end
+        end
+        list_set(removed, picked, 1)
+        push(select_stack, picked)
+        remaining = remaining - 1
+        row_p = get(adj, picked)
+        ni = 0
+        while ni < n_iv
+            if get(removed, ni) == 0 and get(row_p, ni) == 1
+                cur_d = get(deg, ni)
+                if cur_d > 0
+                    list_set(deg, ni, cur_d - 1)
+                end
+            end
+            ni = ni + 1
+        end
+    end
+
+    // 4. Select Phase: pop stack & assign lowest-cost legal physical register (with coalesced bias)
+    used_callee = list()
+    spill_count = 0
+    spill_offset = 0 - word_size
+    while select_stack.len() > 0
+        node = list_pop(select_stack)
+        iv_n = get(intervals, node)
+        row_n = get(adj, node)
+        chosen = 0 - 1
+
+        // Helper bias check: if coalesced partner already colored with an ABI-legal free reg, reuse it!
+        pt = get(partners, node)
+        if pt >= 0
+            pt_reg = get(assigned, pt)
+            if pt_reg >= 0
+                pt_abi_ok = 1
+                if iv_n.spans_call == 1 and gc_pool_has(callee_regs, pt_reg) == 0
+                    pt_abi_ok = 0
+                end
+                if pt_abi_ok == 1
+                    conflict = 0
+                    ci = 0
+                    while ci < n_iv
+                        if get(row_n, ci) == 1 and get(assigned, ci) == pt_reg
+                            conflict = 1
+                            break
+                        end
+                        ci = ci + 1
+                    end
+                    if conflict == 0
+                        chosen = pt_reg
+                    end
+                end
+            end
+        end
+
+        // Non-call-spanning nodes prefer caller-saved registers first
+        if chosen < 0 and iv_n.spans_call == 0
+            ri = 0
+            while ri < caller_cnt
+                cand_r = get(caller_regs, ri)
+                conflict = 0
+                ci = 0
+                while ci < n_iv
+                    if get(row_n, ci) == 1 and get(assigned, ci) == cand_r
+                        conflict = 1
+                        break
+                    end
+                    ci = ci + 1
+                end
+                if conflict == 0
+                    chosen = cand_r
+                    break
+                end
+                ri = ri + 1
+            end
+        end
+
+        // Fallback (or mandatory for spans_call == 1): callee-saved register pool
+        if chosen < 0
+            ri = 0
+            while ri < callee_cnt
+                cand_r = get(callee_regs, ri)
+                conflict = 0
+                ci = 0
+                while ci < n_iv
+                    if get(row_n, ci) == 1 and get(assigned, ci) == cand_r
+                        conflict = 1
+                        break
+                    end
+                    ci = ci + 1
+                end
+                if conflict == 0
+                    chosen = cand_r
+                    break
+                end
+                ri = ri + 1
+            end
+        end
+
+        if chosen >= 0
+            list_set(assigned, node, chosen)
+            iv_n.assigned_reg = chosen
+            iv_n.is_spilled = 0
+            iv_n.spill_slot = 0
+            if gc_pool_has(callee_regs, chosen) == 1 and gc_pool_has(used_callee, chosen) == 0
+                push(used_callee, chosen)
+            end
+        else
+            iv_n.assigned_reg = 0 - 1
+            iv_n.is_spilled = 1
+            iv_n.spill_slot = spill_offset
+            spill_offset = spill_offset - word_size
+            spill_count = spill_count + 1
+        end
+    end
+
+    res = LinearScanResult()
+    res.intervals = intervals
+    res.used_callee_saved = used_callee
+    res.spill_count = spill_count
+    res.max_spill_offset = 0 - spill_offset
+    return res

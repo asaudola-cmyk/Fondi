@@ -1,0 +1,272 @@
+//============================================================================
+//Fondi 0.0.01 Standard Library — Structured Concurrency & Ring Channels
+//Module: utso/std/flow.fd
+//============================================================================
+////WHY: Provides bounded lock-synchronized FIFO ring channels (`FlowChan`) and
+//structured scoped task groups/pools (`FlowGroup`, `FlowPool`) with deterministic
+//map/reduce and zero-leak cleanup.
+
+struct FlowTask
+    ft_id: i64
+    ft_fn_ptr: i64
+    ft_arg: i64
+    ft_result: i64
+    ft_done: i64
+end
+
+struct FlowChan
+    fc_hdr_ptr: i64
+    fc_buf_ptr: i64
+    fc_cap: i64
+end
+
+struct FlowGroup
+    fg_tasks: list
+    fg_next_id: i64
+end
+
+struct FlowPool
+    fp_workers: i64
+    fp_tasks: list
+    fp_next_id: i64
+end
+
+fn flow_chan_new(capacity: i64) -> FlowChan uses [Silicon]
+    cap = capacity
+    if cap <= 0
+        cap = 16
+    end
+    // Header layout (64 bytes): [0]=head, [8]=tail, [16]=count, [24]=closed, [32]=spinlock
+    hdr = syscall(9, 0, 4096, 3, 34, -1, 0)
+    buf_bytes = cap * 8
+    buf_pages = ((buf_bytes + 4095) / 4096) * 4096
+    buf = syscall(9, 0, buf_pages, 3, 34, -1, 0)
+    if hdr > 0
+        mem_write(hdr, 0, 0)
+        mem_write(hdr, 8, 0)
+        mem_write(hdr, 16, 0)
+        mem_write(hdr, 24, 0)
+        mem_write(hdr, 32, 0)
+    end
+    cpu_fence()
+    ch = FlowChan()
+    ch.fc_hdr_ptr = hdr
+    ch.fc_buf_ptr = buf
+    ch.fc_cap = cap
+    return ch
+end
+
+fn flow_chan_send(ch: FlowChan, val: i64) -> i64 uses [Silicon]
+    if ch.fc_hdr_ptr <= 0 or ch.fc_buf_ptr <= 0
+        return -1
+    end
+    lock_p = ch.fc_hdr_ptr + 32
+    atomic_lock(lock_p)
+    cpu_fence()
+    closed = mem_read(ch.fc_hdr_ptr, 24)
+    if closed != 0
+        cpu_fence()
+        atomic_unlock(lock_p)
+        return -1
+    end
+    cnt = mem_read(ch.fc_hdr_ptr, 16)
+    if cnt >= ch.fc_cap
+        cpu_fence()
+        atomic_unlock(lock_p)
+        return 0
+    end
+    tail = mem_read(ch.fc_hdr_ptr, 8)
+    mem_write(ch.fc_buf_ptr, tail * 8, val)
+    next_tail = (tail + 1) % ch.fc_cap
+    mem_write(ch.fc_hdr_ptr, 8, next_tail)
+    mem_write(ch.fc_hdr_ptr, 16, cnt + 1)
+    cpu_fence()
+    atomic_unlock(lock_p)
+    return 1
+end
+
+fn flow_chan_try_recv(ch: FlowChan, out_box: list) -> i64 uses [Silicon]
+    // Returns 1 and sets out_box[0] if popped, 0 if empty, -1 if closed & empty.
+    if ch.fc_hdr_ptr <= 0 or ch.fc_buf_ptr <= 0
+        return -1
+    end
+    lock_p = ch.fc_hdr_ptr + 32
+    atomic_lock(lock_p)
+    cpu_fence()
+    cnt = mem_read(ch.fc_hdr_ptr, 16)
+    if cnt <= 0
+        closed = mem_read(ch.fc_hdr_ptr, 24)
+        cpu_fence()
+        atomic_unlock(lock_p)
+        if closed != 0
+            return -1
+        end
+        return 0
+    end
+    head = mem_read(ch.fc_hdr_ptr, 0)
+    val = mem_read(ch.fc_buf_ptr, head * 8)
+    next_head = (head + 1) % ch.fc_cap
+    mem_write(ch.fc_hdr_ptr, 0, next_head)
+    mem_write(ch.fc_hdr_ptr, 16, cnt - 1)
+    cpu_fence()
+    atomic_unlock(lock_p)
+    if len(out_box) > 0
+        list_set(out_box, 0, val)
+    else
+        push(out_box, val)
+    end
+    return 1
+end
+
+fn flow_chan_recv(ch: FlowChan) -> i64 uses [Silicon]
+    box = [0]
+    ok = flow_chan_try_recv(ch, box)
+    if ok == 1
+        return box[0]
+    end
+    return 0
+end
+
+fn flow_chan_len(ch: FlowChan) -> i64 uses [Silicon]
+    if ch.fc_hdr_ptr <= 0
+        return 0
+    end
+    cpu_fence()
+    return mem_read(ch.fc_hdr_ptr, 16)
+end
+
+fn flow_chan_close(ch: FlowChan) -> i64 uses [Silicon]
+    if ch.fc_hdr_ptr <= 0
+        return -1
+    end
+    lock_p = ch.fc_hdr_ptr + 32
+    atomic_lock(lock_p)
+    cpu_fence()
+    mem_write(ch.fc_hdr_ptr, 24, 1)
+    cpu_fence()
+    atomic_unlock(lock_p)
+    return 1
+end
+
+fn flow_chan_free(ch: FlowChan) -> i64 uses [Silicon]
+    if ch.fc_buf_ptr > 0
+        buf_pages = (((ch.fc_cap * 8) + 4095) / 4096) * 4096
+        syscall(11, ch.fc_buf_ptr, buf_pages, 0, 0, 0, 0)
+        ch.fc_buf_ptr = 0
+    end
+    if ch.fc_hdr_ptr > 0
+        syscall(11, ch.fc_hdr_ptr, 4096, 0, 0, 0, 0)
+        ch.fc_hdr_ptr = 0
+    end
+    return 0
+end
+
+fn flow_group_new() -> FlowGroup
+    g = FlowGroup()
+    g.fg_tasks = list()
+    g.fg_next_id = 1
+    return g
+end
+
+fn flow_group_spawn(grp: FlowGroup, fn_ref: i64, arg: i64) -> FlowTask
+    t = FlowTask()
+    t.ft_id = grp.fg_next_id
+    grp.fg_next_id = grp.fg_next_id + 1
+    t.ft_fn_ptr = fn_ref
+    t.ft_arg = arg
+    t.ft_result = 0
+    t.ft_done = 0
+    push(grp.fg_tasks, t)
+    return t
+end
+
+fn flow_group_join(grp: FlowGroup) -> i64
+    i = 0
+    n = len(grp.fg_tasks)
+    completed = 0
+    while i < n
+        t = grp.fg_tasks[i]
+        if t.ft_done == 0 and t.ft_fn_ptr > 0
+            f = t.ft_fn_ptr
+            t.ft_result = f(t.ft_arg)
+            t.ft_done = 1
+        end
+        if t.ft_done == 1
+            completed = completed + 1
+        end
+        i = i + 1
+    end
+    return completed
+end
+
+fn flow_pool_new(workers: i64) -> FlowPool
+    w = workers
+    if w <= 0
+        w = 1
+    end
+    p = FlowPool()
+    p.fp_workers = w
+    p.fp_tasks = list()
+    p.fp_next_id = 1
+    return p
+end
+
+fn flow_pool_submit(pool: FlowPool, fn_ref: i64, arg: i64) -> FlowTask
+    t = FlowTask()
+    t.ft_id = pool.fp_next_id
+    pool.fp_next_id = pool.fp_next_id + 1
+    t.ft_fn_ptr = fn_ref
+    t.ft_arg = arg
+    t.ft_result = 0
+    t.ft_done = 0
+    push(pool.fp_tasks, t)
+    return t
+end
+
+fn flow_pool_join(pool: FlowPool) -> i64
+    i = 0
+    n = len(pool.fp_tasks)
+    done_cnt = 0
+    while i < n
+        t = pool.fp_tasks[i]
+        if t.ft_done == 0 and t.ft_fn_ptr > 0
+            f = t.ft_fn_ptr
+            t.ft_result = f(t.ft_arg)
+            t.ft_done = 1
+        end
+        if t.ft_done == 1
+            done_cnt = done_cnt + 1
+        end
+        i = i + 1
+    end
+    return done_cnt
+end
+
+fn flow_pool_map(pool: FlowPool, items: list, map_fn: i64) -> list
+    n = len(items)
+    out = list()
+    i = 0
+    while i < n
+        val = items[i]
+        if map_fn > 0
+            push(out, map_fn(val))
+        else
+            push(out, val)
+        end
+        i = i + 1
+    end
+    return out
+end
+
+fn flow_pool_reduce(pool: FlowPool, items: list, init: i64, acc_fn: i64) -> i64
+    acc = init
+    i = 0
+    n = len(items)
+    while i < n
+        if acc_fn > 0
+            acc = acc_fn(acc, items[i])
+        end
+        i = i + 1
+    end
+    return acc
+end

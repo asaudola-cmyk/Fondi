@@ -1,0 +1,54 @@
+# ==============================================================================
+# Fondi Programming Language — Git Ignore Configuration
+# WHY: Clean, standardized configuration without generated build debris.
+# ==============================================================================
+
+# Build Artifacts & Compiled Binaries
+/bin/
+/dist/
+/build/
+/scratch/
+benchmarks/**/bin_*
+benchmarks/**/gateway_bin
+!benchmarks/**/*.fd
+!benchmarks/**/*.md
+
+# Package manager dependencies
+/packages/
+.fondi-cache/
+*.fdg
+*.lpo
+
+# Generic object files and binaries
+*.o
+*.a
+*.so
+*.dylib
+*.bin
+*.out
+
+# Editor & OS Artifacts
+*~
+*.swp
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
+
+# VS Code / IDE development caches
+.vscode/
+.idea/
+editors/vscode/*.vsix
+editors/vscode/node_modules/
+editors/vscode/out/
+
+junit.out.xml
+.cache/
+iso_staging/
+
+# Test binaries and temporary silicon artifacts
+/bin/test_*
+*.spv
+*.db
+*.wal
+/tmp/libtest_*

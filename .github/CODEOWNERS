@@ -1,0 +1,21 @@
+# Fondi 0.0.01 Programming Language — CODEOWNERS
+#
+# Defines code owners for review routing on pull requests.
+
+# Core compiler — self-hosted compiler frontend, verifier, middle-end, and backends
+/src/compiler/          @asaudola-cmyk
+
+# Unified standard library (core, alloc, std, crypto, net, os)
+/utso/                  @asaudola-cmyk
+
+# Developer toolchain (all 14 tools)
+/src/tools/             @asaudola-cmyk
+
+# Bootstrap genesis seeds
+/src/boot/              @asaudola-cmyk
+
+# CI/CD workflows & documentation
+/.github/               @asaudola-cmyk
+/docs/                  @asaudola-cmyk
+/README.md              @asaudola-cmyk
+/README.bn.md           @asaudola-cmyk

@@ -1,0 +1,153 @@
+#![loose]
+//==============================================================================
+//FONDI 0.0.01 REGRESSION SUITE 5: Core/Std Modules, fondi-pkg Lock, PE32+/Mach-O/WASM Targets
+//File: tests/test_fondi_stdlib_pkg_targets.fd
+//==============================================================================
+
+import "core/option"
+import "core/result"
+import "core/math"
+import "std/blake3"
+import "utso/std/json"
+import "std/toml"
+import "std/deflate"
+
+global g_f5_pass = 0
+global g_f5_fail = 0
+
+fn f5_check cond msg
+    if cond == 1
+        g_f5_pass = g_f5_pass + 1
+        return 1
+    end
+    say "  FAIL [Fondi Stdlib/Targets]: " + msg
+    g_f5_fail = g_f5_fail + 1
+    return 0
+end
+
+fn f5_resolve_compiler
+    if file_exists("bin/fondic") == 1
+        return "bin/fondic"
+    end
+    return "bin/fondic"
+end
+
+fn f5_run_cmd cmd a1 a2 a3 a4 a5
+    argv_p = syscall(9, 0, 64, 3, 34, -1, 0)
+    mem_word_write(argv_p, 0, cmd)
+    idx = 1
+    if len(a1) > 0
+        mem_word_write(argv_p, idx * 8, a1)
+        idx = idx + 1
+    end
+    if len(a2) > 0
+        mem_word_write(argv_p, idx * 8, a2)
+        idx = idx + 1
+    end
+    if len(a3) > 0
+        mem_word_write(argv_p, idx * 8, a3)
+        idx = idx + 1
+    end
+    if len(a4) > 0
+        mem_word_write(argv_p, idx * 8, a4)
+        idx = idx + 1
+    end
+    if len(a5) > 0
+        mem_word_write(argv_p, idx * 8, a5)
+        idx = idx + 1
+    end
+    mem_word_write(argv_p, idx * 8, 0)
+    env_p = syscall(9, 0, 16, 3, 34, -1, 0)
+    mem_word_write(env_p, 0, 0)
+    st_p = syscall(9, 0, 8, 3, 34, -1, 0)
+    mem_word_write(st_p, 0, 0)
+
+    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0
+        nfd = syscall(2, "/dev/null", 2, 0, 0, 0, 0)
+        if nfd >= 0
+            syscall(33, nfd, 1, 0, 0, 0, 0)
+            syscall(33, nfd, 2, 0, 0, 0, 0)
+            syscall(3, nfd, 0, 0, 0, 0, 0)
+        end
+        syscall(59, cmd, argv_p, env_p, 0, 0, 0)
+        syscall(60, 127, 0, 0, 0, 0, 0)
+    end
+    syscall(61, pid, st_p, 0, 0, 0, 0)
+    raw = mem_word_read(st_p, 0)
+    sig = raw & 127
+    rc = 0
+    if sig != 0
+        rc = 128 + sig
+    else
+        rc = (raw / 256) % 256
+    end
+    syscall(11, argv_p, 64, 0, 0, 0, 0)
+    syscall(11, env_p, 16, 0, 0, 0, 0)
+    syscall(11, st_p, 8, 0, 0, 0, 0)
+    return rc
+end
+
+fn main
+    say "── Fondi Regression 5: Core/Stdlib, DeflateStream, PE32+/Mach-O/WASM ──"
+
+    // 1. Core Option/Result/Math
+    o1 = some_i64(88)
+    o2 = none_i64()
+    f5_check(opt_i64_unwrap_or(o1, 0) == 88 and opt_i64_unwrap_or(o2, 7) == 7, "core/option")
+    r1 = res_i64_ok(123)
+    r2 = res_i64_err("boom")
+    f5_check(res_i64_unwrap_or(r1, 0) == 123 and res_i64_unwrap_or(r2, 9) == 9, "core/result")
+    f5_check(gcd_i64(48, 18) == 6 and isqrt_i64(144) == 12, "core/math")
+
+    // 2. Pure BLAKE3 RFC/KAT vector
+    f5_check(blake3_hex("abc") == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85", "std/blake3 abc KAT")
+
+    // 3. JSON + TOML
+    jv = json_parse("{\"lang\":\"Fondi\",\"ver\":2}")
+    f5_check(json_get_str(jv, "lang") == "Fondi" and json_get_int(jv, "ver") == 2, "std/json parse")
+    td = toml_parse("[package]\nname = \"fondi\"\nversion = \"0.0.01\"\n")
+    f5_check(toml_get(td, "package", "name") == "fondi" and toml_get(td, "package", "version") == "0.0.01", "std/toml parse")
+
+    // 4. Incremental gzip InflateStream (1-byte chunks)
+    payload = "Fondi 2.0 streaming deflate & inflate test payload across multiple chunks!"
+    gz = fd_gzip_compress(payload)
+    st = fd_inflate_stream_new(1)
+    gi = 0
+    g_ok = 1
+    while gi < len(gz)
+        ch_s = str_sub(gz, gi, gi + 1)
+        rc_feed = fd_inflate_stream_feed(st, ch_s)
+        if rc_feed < 0
+            g_ok = 0
+            break
+        end
+        gi = gi + 1
+    end
+    res_inf = fd_inflate_stream_finish(st)
+    f5_check(g_ok == 1 and res_inf.dr_ok == 1 and res_inf.dr_data == payload, "std/deflate 1-byte incremental gzip stream")
+
+    // 5. Cross-target Win64 PE32+ (--verify), ARM64 Mach-O (--verify), & WASM
+    cc = f5_resolve_compiler()
+    pid = syscall(39, 0, 0, 0, 0, 0, 0)
+    pe_out = "/tmp/fondi_r5_pe_" + str(pid) + ".exe"
+    macho_out = "/tmp/fondi_r5_macho_" + str(pid) + ".macho"
+    wasm_out = "/tmp/fondi_r5_wasm_" + str(pid) + ".wasm"
+
+    f5_check(f5_run_cmd(cc, "examples/01_hello_bilingual.fd", "--target=win64", "--verify", "-o", pe_out) == 0, "Win64 PE32+ --verify passes")
+    f5_check(f5_run_cmd(cc, "examples/01_hello_bilingual.fd", "--target=macos-arm64", "--verify", "-o", macho_out) == 0, "ARM64 Mach-O --verify passes")
+    f5_check(f5_run_cmd(cc, "examples/01_hello_bilingual.fd", "--target=wasm", "-o", wasm_out, "") == 0, "WASM compile passes")
+
+    syscall(87, pe_out, 0, 0, 0, 0, 0)
+    syscall(87, macho_out, 0, 0, 0, 0, 0)
+    syscall(87, wasm_out, 0, 0, 0, 0, 0)
+
+    say "Results: " + str(g_f5_pass) + " passed, " + str(g_f5_fail) + " failed"
+    if g_f5_fail > 0
+        return 1
+    end
+    say "PASS: test_fondi_stdlib_pkg_targets"
+    return 0
+end
+
+main()

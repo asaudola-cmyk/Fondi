@@ -1,0 +1,14 @@
+//==============================================================================
+//Fondi 0.0.01 Standard Library — Alloc Tier Umbrella Module
+//Module: utso/alloc/mod.fd
+//==============================================================================
+//WHY: Single entry point exporting all Tier-2 allocator & data structure
+//primitives: scoped zone bump allocation, generational slab pools, 23-byte
+//SSO strings, SwissTable open-addressed maps, and SoA columnar tables.
+//==============================================================================
+
+include "utso/alloc/zone.fd"
+include "utso/alloc/pool.fd"
+include "utso/alloc/string_sso.fd"
+include "utso/alloc/map_swiss.fd"
+include "utso/alloc/table.fd"

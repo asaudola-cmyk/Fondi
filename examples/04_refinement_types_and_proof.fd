@@ -1,0 +1,47 @@
+//============================================================================
+//Fondi 0.0.01 Flagship Example 04: Static Refinement Types & Proof (--prove)
+//Demonstrates: `type Port = i64 where self >= 1 and self <= 65535` proven statically
+//============================================================================
+
+type Port = i64 where self >= 1 and self <= 65535
+type Percent = i64 where self >= 0 and self <= 100
+
+fn bind_service_port(p: Port, load: Percent) -> i64
+    return p * 1000 + load
+end
+
+fn clamp_port(raw: i64) -> Port
+    // WHY: Branch-sensitive interval narrowing proves `raw` satisfies Port on the fallthrough path.
+    if raw < 1
+        return 1
+    end
+    if raw > 65535
+        return 65535
+    end
+    return raw
+end
+
+fn main() -> i64
+    http_port: Port = 80
+    tls_port: Port = 443
+    api_port = clamp_port(9090)
+    healthy_load: Percent = 75
+
+    // Branch-sensitive refinement proof: condition narrows `candidate` into Port [1, 65535]
+    candidate = 8080
+    guarded_res = 0
+    if candidate >= 1 and candidate <= 65535
+        guarded_res = bind_service_port(candidate, healthy_load)
+    end
+
+    s1 = bind_service_port(http_port, healthy_load)
+    s2 = bind_service_port(tls_port, healthy_load)
+
+    if s1 != 80075 or s2 != 443075 or api_port != 9090 or guarded_res != 8080075
+        say "ERROR: Refinement calculation mismatch"
+        return 1
+    end
+
+    say "PASS: 04_refinement_types_and_proof (http={http_port}, tls={tls_port}, api={api_port}, guarded={guarded_res}, load={healthy_load}%)"
+    return 0
+end

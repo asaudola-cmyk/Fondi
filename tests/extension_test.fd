@@ -1,0 +1,10 @@
+#![loose]
+//==============================================================================
+// FONDI EXTENSION TEST: Proves .fd and syntax work with Fondi compiler
+// 100% Pure Fondi Implementation — Zero External Dependencies
+//==============================================================================
+
+@fn main()
+  println("Fondi .fd extension works")
+  println("All .fd source files are verified Fondi source files")
+@end

@@ -1,0 +1,64 @@
+//============================================================================
+//Fondi 0.0.01 Flagship Example 02: Lexical Zones & SoA Columnar Tables
+//Demonstrates: `zone z { ... }` arena scope + `table Points { x: i64, y: i64 }`
+//============================================================================
+
+table Points {
+    x: i64,
+    y: i64
+}
+
+fn sum_points_soa(pts: Points) -> i64
+    // WHY: Reads contiguous SoA columns x[i] and y[i] sequentially for cache locality.
+    total = 0
+    i = 0
+    while i < pts.len
+        total = total + pts.x[i] + pts.y[i]
+        i = i + 1
+    end
+    return total
+end
+
+fn dot_points_soa(pts: Points) -> i64
+    acc = 0
+    i = 0
+    while i < pts.len
+        acc = acc + (pts.x[i] * pts.y[i])
+        i = i + 1
+    end
+    return acc
+end
+
+fn main() -> i64
+    pts = Points_new(16)
+    Points_push(pts, 10, 20)
+    Points_push(pts, 30, 40)
+    Points_push(pts, 5, 15)
+
+    zone_scratch_sum = 0
+    zone z {
+        // WHY: Temporary scratch buffers inside `zone z` reclaim deterministically at scope exit.
+        scratch = alloc(128)
+        if scratch == 0
+            return 1
+        end
+        weights = [2, 4, 6, 8]
+        wi = 0
+        while wi < len(weights)
+            zone_scratch_sum = zone_scratch_sum + weights[wi]
+            wi = wi + 1
+        end
+    }
+
+    total_sum = sum_points_soa(pts)
+    dot_sum = dot_points_soa(pts)
+    n_rows = Points_len(pts)
+
+    if n_rows != 3 or total_sum != 120 or dot_sum != 1475 or zone_scratch_sum != 20
+        say "ERROR: Unexpected zone/table metrics"
+        return 1
+    end
+
+    say "PASS: 02_zones_and_tables (rows={n_rows}, sum={total_sum}, dot={dot_sum}, zone_scratch={zone_scratch_sum})"
+    return 0
+end

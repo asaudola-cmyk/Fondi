@@ -1,0 +1,28 @@
+{
+  "iconDefinitions": {
+    "_fondi_dark": {
+      "iconPath": "./fondi_file_icon.svg"
+    },
+    "_fondi_light": {
+      "iconPath": "./fondi_file_icon_light.svg"
+    }
+  },
+  "fileExtensions": {
+    "fd": "_fondi_dark",
+    "fondi": "_fondi_dark",
+    "ফন্দি": "_fondi_dark"
+  },
+  "languageIds": {
+    "fondi": "_fondi_dark"
+  },
+  "light": {
+    "fileExtensions": {
+      "fd": "_fondi_light",
+      "fondi": "_fondi_light",
+      "ফন্দি": "_fondi_light"
+    },
+    "languageIds": {
+      "fondi": "_fondi_light"
+    }
+  }
+}

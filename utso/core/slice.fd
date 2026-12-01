@@ -1,0 +1,96 @@
+//============================================================================
+//Fondi 0.0.01 Core Standard Library — Bounds-Checked Slices (utso/core/slice.fd)
+//Pure Tier-1 module: safe byte and i64 views with total bounds clamping.
+//============================================================================
+
+struct ByteSlice
+    ptr: str
+    len_bytes: i64
+end
+
+struct IntSlice
+    items: list
+    len_items: i64
+end
+
+fn byte_slice_from_str(s: str) -> ByteSlice
+    // WHY: Captures string length once so all slice operations verify bounds in O(1).
+    return ByteSlice(s, len(s))
+end
+
+fn byte_slice_sub(bs: ByteSlice, start: i64, end_idx: i64) -> ByteSlice
+    // WHY: Clamps [start, end_idx) to [0, len_bytes] and produces a valid GC-safe string subview.
+    s = start
+    e = end_idx
+    if s < 0
+        s = 0
+    end
+    if e > bs.len_bytes
+        e = bs.len_bytes
+    end
+    if s >= e or bs.len_bytes <= 0
+        return ByteSlice("", 0)
+    end
+    sub_s = str_sub(bs.ptr, s, e)
+    return ByteSlice(sub_s, e - s)
+end
+
+fn byte_slice_at(bs: ByteSlice, idx: i64) -> i64
+    // WHY: Returns unsigned byte [0..255] or -1 sentinel on out-of-bounds index.
+    if idx < 0 or idx >= bs.len_bytes
+        return -1
+    end
+    return mem_byte_read(bs.ptr, idx) & 255
+end
+
+fn byte_slice_eq(a: ByteSlice, b: ByteSlice) -> i64
+    // WHY: Constant-length fast reject followed by exact byte-by-byte comparison.
+    if a.len_bytes != b.len_bytes
+        return 0
+    end
+    i = 0
+    while i < a.len_bytes
+        ba = mem_byte_read(a.ptr, i) & 255
+        bb = mem_byte_read(b.ptr, i) & 255
+        if ba != bb
+            return 0
+        end
+        i = i + 1
+    end
+    return 1
+end
+
+fn int_slice_new(items: list) -> IntSlice
+    // WHY: Snapshots list length into IntSlice for explicit bounds-checked indexing.
+    return IntSlice(items, len(items))
+end
+
+fn int_slice_get(sl: IntSlice, idx: i64) -> i64
+    // WHY: Guards against negative or out-of-range indices before reading underlying list.
+    if idx < 0 or idx >= sl.len_items
+        return 0
+    end
+    return get(sl.items, idx)
+end
+
+fn int_slice_binary_search(sl: IntSlice, target: i64) -> i64
+    // WHY: Standard O(log N) binary search assuming ascending order; avoids lo + hi overflow.
+    if sl.len_items <= 0
+        return -1
+    end
+    lo = 0
+    hi = sl.len_items - 1
+    while lo <= hi
+        mid = lo + ((hi - lo) / 2)
+        val = get(sl.items, mid)
+        if val == target
+            return mid
+        end
+        if val < target
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return -1
+end

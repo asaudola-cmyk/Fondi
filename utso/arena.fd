@@ -1,0 +1,6 @@
+//==============================================================================
+// FONDI PRIMITIVE: LINEAR ARENA ALLOCATOR (utso/arena.fd)
+// 100% Pure Silicon Machine Code | Scoped Zero-Overhead Memory Pools
+//==============================================================================
+
+include "utso/core/arena.fd"

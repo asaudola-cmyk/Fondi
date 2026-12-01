@@ -1,0 +1,301 @@
+//==============================================================================
+//Fondi 0.0.01 Standard Library — Alloc Tier: 23-Byte Small-String Optimization (SSO)
+//Module: utso/alloc/string_sso.fd
+//==============================================================================
+//WHY: Short strings (identifiers, map keys, HTTP headers, tags) account for
+//>80% of string traffic. Packing <= 23 UTF-8 bytes directly inside 3 64-bit
+//words (`w0`, `w1`, `w2` with inline length in byte 23) eliminates heap
+//allocation, pointer chasing, and free overhead for all short strings.
+//==============================================================================
+
+struct SsoString
+    w0
+    w1
+    w2
+    heap_ptr
+    str_len_val
+    is_heap
+
+fn silicon_sso_alloc_raw(sz)
+    p = alloc(sz)
+    return p
+
+fn silicon_sso_free_raw(p)
+    if p != 0
+        free(p)
+    end
+    return 0
+
+fn silicon_sso_read_byte(ptr, off)
+    return mem_byte_read(ptr, off) & 255
+
+fn silicon_sso_write_byte(ptr, off, b)
+    mem_byte_write(ptr, off, b & 255)
+    return 0
+
+fn silicon_sso_bytes_to_str(ptr, n)
+    return bytes_to_str(ptr, n)
+
+fn silicon_sso_inline_to_str(w0, w1, w2, n)
+    tmp = alloc(24)
+    mem_write(tmp, 0, w0)
+    mem_write(tmp, 8, w1)
+    mem_write(tmp, 16, w2)
+    out = bytes_to_str(tmp, n)
+    free(tmp)
+    return out
+
+fn silicon_sso_copy_from_str(dst_ptr, src_str, n)
+    i = 0
+    while i < n
+        b = mem_byte_read(src_str, i) & 255
+        mem_byte_write(dst_ptr, i, b)
+        i = i + 1
+    end
+    mem_byte_write(dst_ptr, n, 0)
+    return 0
+
+fn silicon_sso_mem_eq(p1, p2, n)
+    i = 0
+    while i + 8 <= n
+        if mem_read(p1, i) != mem_read(p2, i)
+            return 0
+        end
+        i = i + 8
+    end
+    while i < n
+        if (mem_byte_read(p1, i) & 255) != (mem_byte_read(p2, i) & 255)
+            return 0
+        end
+        i = i + 1
+    end
+    return 1
+
+fn sso_empty()
+    ss = SsoString()
+    ss.w0 = 0
+    ss.w1 = 0
+    ss.w2 = 0
+    ss.heap_ptr = 0
+    ss.str_len_val = 0
+    ss.is_heap = 0
+    return ss
+
+//WHY: Stores <= 23 bytes inline across w0/w1/w2 (byte 23 = length) with zero heap
+//allocation; seamlessly promotes > 23 bytes to an owned NUL-terminated heap buffer.
+fn sso_from_str(s)
+    if s == 0
+        return sso_empty()
+    end
+    n = len(s)
+    if n <= 23
+        ss = sso_empty()
+        w0 = 0
+        w1 = 0
+        w2 = 0
+        i = 0
+        while i < n
+            b = silicon_sso_read_byte(s, i)
+            if i < 8
+                w0 = w0 | (b << (i * 8))
+            elif i < 16
+                w1 = w1 | (b << ((i - 8) * 8))
+            else
+                w2 = w2 | (b << ((i - 16) * 8))
+            end
+            i = i + 1
+        end
+        w2 = w2 | ((n & 255) << 56)
+        ss.w0 = w0
+        ss.w1 = w1
+        ss.w2 = w2
+        ss.str_len_val = n
+        ss.is_heap = 0
+        return ss
+    end
+
+    hp = silicon_sso_alloc_raw(n + 1)
+    if hp == 0
+        return sso_empty()
+    end
+    silicon_sso_copy_from_str(hp, s, n)
+    ss = sso_empty()
+    ss.heap_ptr = hp
+    ss.str_len_val = n
+    ss.is_heap = 1
+    return ss
+
+fn sso_is_inline(ss: SsoString)
+    if ss == 0
+        return 0
+    end
+    if ss.is_heap == 0
+        return 1
+    end
+    return 0
+
+fn sso_len(ss: SsoString)
+    if ss == 0
+        return 0
+    end
+    if ss.is_heap == 1
+        return ss.str_len_val
+    end
+    return (ss.w2 >> 56) & 255
+
+fn sso_byte_at(ss: SsoString, idx)
+    if ss == 0 or idx < 0
+        return 0 - 1
+    end
+    n = sso_len(ss)
+    if idx >= n
+        return 0 - 1
+    end
+    if ss.is_heap == 1
+        return silicon_sso_read_byte(ss.heap_ptr, idx)
+    end
+    if idx < 8
+        return (ss.w0 >> (idx * 8)) & 255
+    end
+    if idx < 16
+        return (ss.w1 >> ((idx - 8) * 8)) & 255
+    end
+    return (ss.w2 >> ((idx - 16) * 8)) & 255
+
+fn sso_to_str(ss: SsoString)
+    if ss == 0
+        return ""
+    end
+    n = sso_len(ss)
+    if n <= 0
+        return ""
+    end
+    if ss.is_heap == 1
+        if ss.heap_ptr == 0
+            return ""
+        end
+        return silicon_sso_bytes_to_str(ss.heap_ptr, n)
+    end
+    return silicon_sso_inline_to_str(ss.w0, ss.w1, ss.w2, n)
+
+//WHY: Concatenates two SsoStrings without mutating or consuming inputs;
+//stays purely inline if combined length <= 23 bytes.
+fn sso_concat(a: SsoString, b: SsoString)
+    la = sso_len(a)
+    lb = sso_len(b)
+    tot = la + lb
+    if tot == 0
+        return sso_empty()
+    end
+    if tot <= 23
+        ss = sso_empty()
+        w0 = 0
+        w1 = 0
+        w2 = 0
+        pos = 0
+        i = 0
+        while i < la
+            ch = sso_byte_at(a, i)
+            if pos < 8
+                w0 = w0 | (ch << (pos * 8))
+            elif pos < 16
+                w1 = w1 | (ch << ((pos - 8) * 8))
+            else
+                w2 = w2 | (ch << ((pos - 16) * 8))
+            end
+            pos = pos + 1
+            i = i + 1
+        end
+        j = 0
+        while j < lb
+            ch = sso_byte_at(b, j)
+            if pos < 8
+                w0 = w0 | (ch << (pos * 8))
+            elif pos < 16
+                w1 = w1 | (ch << ((pos - 8) * 8))
+            else
+                w2 = w2 | (ch << ((pos - 16) * 8))
+            end
+            pos = pos + 1
+            j = j + 1
+        end
+        w2 = w2 | ((tot & 255) << 56)
+        ss.w0 = w0
+        ss.w1 = w1
+        ss.w2 = w2
+        ss.str_len_val = tot
+        ss.is_heap = 0
+        return ss
+    end
+
+    hp = silicon_sso_alloc_raw(tot + 1)
+    if hp == 0
+        return sso_empty()
+    end
+    pos = 0
+    i = 0
+    while i < la
+        silicon_sso_write_byte(hp, pos, sso_byte_at(a, i))
+        pos = pos + 1
+        i = i + 1
+    end
+    j = 0
+    while j < lb
+        silicon_sso_write_byte(hp, pos, sso_byte_at(b, j))
+        pos = pos + 1
+        j = j + 1
+    end
+    silicon_sso_write_byte(hp, tot, 0)
+    ss = sso_empty()
+    ss.heap_ptr = hp
+    ss.str_len_val = tot
+    ss.is_heap = 1
+    return ss
+
+//WHY: O(1) 3-word equality for inline strings; word-stride comparison for heap.
+fn sso_eq(a: SsoString, b: SsoString)
+    if a == 0 and b == 0
+        return 1
+    end
+    if a == 0 or b == 0
+        return 0
+    end
+    la = sso_len(a)
+    lb = sso_len(b)
+    if la != lb
+        return 0
+    end
+    if a.is_heap == 0 and b.is_heap == 0
+        if a.w0 == b.w0 and a.w1 == b.w1 and a.w2 == b.w2
+            return 1
+        end
+        return 0
+    end
+    if a.is_heap == 1 and b.is_heap == 1
+        if a.heap_ptr == b.heap_ptr
+            return 1
+        end
+        if a.heap_ptr == 0 or b.heap_ptr == 0
+            return 0
+        end
+        return silicon_sso_mem_eq(a.heap_ptr, b.heap_ptr, la)
+    end
+    return 0
+
+fn sso_free(ss: SsoString)
+    if ss == 0
+        return 0
+    end
+    if ss.is_heap == 1
+        hp = ss.heap_ptr
+        if hp != 0
+            silicon_sso_free_raw(hp)
+            ss.heap_ptr = 0
+        end
+    end
+    ss.w0 = 0
+    ss.w1 = 0
+    ss.w2 = 0
+    ss.str_len_val = 0
+    ss.is_heap = 0
+    return 1

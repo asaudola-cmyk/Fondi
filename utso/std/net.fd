@@ -1,0 +1,216 @@
+//============================================================================
+//Fondi 0.0.01 Standard Library — IPv4 / TCP Kernel Networking
+//Module: utso/std/net.fd
+//============================================================================
+////WHY: Provides pure IPv4 dotted-quad parsing and direct Linux socket
+//syscalls (socket=41, connect=42, accept=43, bind=49, listen=50, setsockopt=54).
+
+fn parse_ipv4(ip_str: str) -> i64
+    // WHY: Parses strict "a.b.c.d" (0..255 each, no leading/trailing junk) into
+    // packed big-endian u32 `(a<<24)|(b<<16)|(c<<8)|d`, returning -1 on error.
+    n = len(ip_str)
+    if n < 7 or n > 15
+        return -1
+    end
+    octets = 0
+    cur = 0
+    digits = 0
+    packed = 0
+    i = 0
+    while i < n
+        c = mem_byte_read(ip_str, i) & 255
+        if c == 46
+            if digits == 0 or cur > 255 or octets >= 3
+                return -1
+            end
+            packed = (packed << 8) | cur
+            octets = octets + 1
+            cur = 0
+            digits = 0
+        elif c >= 48 and c <= 57
+            if digits > 0 and cur == 0
+                return -1
+            end
+            cur = (cur * 10) + (c - 48)
+            digits = digits + 1
+            if cur > 255 or digits > 3
+                return -1
+            end
+        else
+            return -1
+        end
+        i = i + 1
+    end
+    if octets != 3 or digits == 0 or cur > 255
+        return -1
+    end
+    return ((packed << 8) | cur) & 4294967295
+end
+
+fn _net_fill_sockaddr_in(buf: i64, ipv4_be: i64, port: i64) -> i64
+    // sockaddr_in (16 bytes): sin_family=2 (LE u16), sin_port (BE u16), sin_addr (4 bytes BE)
+    mem_byte_write(buf, 0, 2)
+    mem_byte_write(buf, 1, 0)
+    mem_byte_write(buf, 2, (port >> 8) & 255)
+    mem_byte_write(buf, 3, port & 255)
+    mem_byte_write(buf, 4, (ipv4_be >> 24) & 255)
+    mem_byte_write(buf, 5, (ipv4_be >> 16) & 255)
+    mem_byte_write(buf, 6, (ipv4_be >> 8) & 255)
+    mem_byte_write(buf, 7, ipv4_be & 255)
+    zi = 8
+    while zi < 16
+        mem_byte_write(buf, zi, 0)
+        zi = zi + 1
+    end
+    return 0
+end
+
+fn net_tcp_socket() -> i64 uses [Net, Silicon]
+    // AF_INET=2, SOCK_STREAM=1, proto=0
+    return syscall(41, 2, 1, 0, 0, 0, 0)
+end
+
+fn net_set_reuseaddr(fd: i64) -> i64 uses [Net, Silicon]
+    if fd < 0
+        return -1
+    end
+    opt = syscall(9, 0, 4096, 3, 34, -1, 0)
+    if opt <= 0
+        return -1
+    end
+    mem_write(opt, 0, 1)
+    // SOL_SOCKET=1, SO_REUSEADDR=2
+    rc = syscall(54, fd, 1, 2, opt, 4, 0)
+    syscall(11, opt, 4096, 0, 0, 0, 0)
+    return rc
+end
+
+fn net_set_nonblocking(fd: i64) -> i64 uses [Net, Silicon]
+    if fd < 0
+        return -1
+    end
+    // F_GETFL=3, F_SETFL=4, O_NONBLOCK=2048
+    flags = syscall(72, fd, 3, 0, 0, 0, 0)
+    if flags < 0
+        return flags
+    end
+    return syscall(72, fd, 4, flags | 2048, 0, 0, 0)
+end
+
+fn net_tcp_bind(fd: i64, ip_str: str, port: i64) -> i64 uses [Net, Silicon]
+    if fd < 0 or port <= 0 or port > 65535
+        return -1
+    end
+    ip_be = 0
+    if len(ip_str) > 0 and ip_str != "0.0.0.0"
+        ip_be = parse_ipv4(ip_str)
+        if ip_be < 0
+            return -1
+        end
+    end
+    sa = syscall(9, 0, 4096, 3, 34, -1, 0)
+    if sa <= 0
+        return -1
+    end
+    _net_fill_sockaddr_in(sa, ip_be, port)
+    // SYS_bind = 49
+    rc = syscall(49, fd, sa, 16, 0, 0, 0)
+    syscall(11, sa, 4096, 0, 0, 0, 0)
+    return rc
+end
+
+fn net_tcp_listen(fd: i64, backlog: i64) -> i64 uses [Net, Silicon]
+    if fd < 0
+        return -1
+    end
+    bl = backlog
+    if bl <= 0
+        bl = 128
+    end
+    // SYS_listen = 50
+    return syscall(50, fd, bl, 0, 0, 0, 0)
+end
+
+fn net_tcp_accept(fd: i64) -> i64 uses [Net, Silicon]
+    if fd < 0
+        return -1
+    end
+    // SYS_accept = 43
+    return syscall(43, fd, 0, 0, 0, 0, 0)
+end
+
+fn net_tcp_connect(fd: i64, ip_str: str, port: i64) -> i64 uses [Net, Silicon]
+    if fd < 0 or port <= 0 or port > 65535
+        return -1
+    end
+    ip_be = parse_ipv4(ip_str)
+    if ip_be < 0
+        return -1
+    end
+    sa = syscall(9, 0, 4096, 3, 34, -1, 0)
+    if sa <= 0
+        return -1
+    end
+    _net_fill_sockaddr_in(sa, ip_be, port)
+    // SYS_connect = 42
+    rc = syscall(42, fd, sa, 16, 0, 0, 0)
+    syscall(11, sa, 4096, 0, 0, 0, 0)
+    return rc
+end
+
+fn net_send(fd: i64, data: str) -> i64 uses [Net, Silicon]
+    if fd < 0
+        return -1
+    end
+    n = len(data)
+    if n == 0
+        return 0
+    end
+    written = 0
+    while written < n
+        chunk = data
+        if written > 0
+            chunk = str_sub(data, written, n)
+        end
+        w = syscall(1, fd, chunk, len(chunk), 0, 0, 0)
+        if w == -4
+            continue
+        end
+        if w <= 0
+            return -1
+        end
+        written = written + w
+    end
+    return written
+end
+
+fn net_recv(fd: i64, max_bytes: i64) -> str uses [Net, Silicon]
+    if fd < 0 or max_bytes <= 0
+        return ""
+    end
+    cap = max_bytes
+    if cap > 65536
+        cap = 65536
+    end
+    buf = syscall(9, 0, ((cap + 4095) / 4096) * 4096, 3, 34, -1, 0)
+    if buf <= 0
+        return ""
+    end
+    nr = syscall(0, fd, buf, cap, 0, 0, 0)
+    while nr == -4
+        nr = syscall(0, fd, buf, cap, 0, 0, 0)
+    end
+    out = ""
+    if nr > 0
+        out = bytes_to_str(buf, nr)
+    end
+    syscall(11, buf, ((cap + 4095) / 4096) * 4096, 0, 0, 0, 0)
+    return out
+end
+
+fn net_close(fd: i64) -> i64 uses [Net, Silicon]
+    if fd < 0
+        return -1
+    end
+    return syscall(3, fd, 0, 0, 0, 0, 0)
+end

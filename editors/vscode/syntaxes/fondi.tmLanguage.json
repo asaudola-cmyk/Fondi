@@ -1,0 +1,317 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Fondi",
+  "scopeName": "source.fondi",
+  "fileTypes": [
+    "fd",
+    "fondi",
+    "ফন্দি"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#numerals"
+    },
+    {
+      "include": "#directives_extern"
+    },
+    {
+      "include": "#keywords_fondi2"
+    },
+    {
+      "include": "#keywords_control"
+    },
+    {
+      "include": "#keywords_declaration"
+    },
+    {
+      "include": "#capabilities"
+    },
+    {
+      "include": "#type_keywords"
+    },
+    {
+      "include": "#constants_boolean"
+    },
+    {
+      "include": "#tables_and_structs"
+    },
+    {
+      "include": "#functions"
+    },
+    {
+      "include": "#keywords_subsystems"
+    },
+    {
+      "include": "#operators"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.docstring.fondi",
+          "match": "///.*$"
+        },
+        {
+          "name": "comment.block.documentation.fondi",
+          "begin": "/\\*\\*",
+          "end": "\\*/"
+        },
+        {
+          "name": "comment.line.double-slash.fondi",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.line.directive.fondi",
+          "match": "@!.*$"
+        },
+        {
+          "name": "comment.line.number-sign.fondi",
+          "match": "#.*$"
+        },
+        {
+          "name": "comment.block.fondi",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.fondi",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.fondi",
+              "match": "\\\\([0-9]{3}|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|[nrt\\\"'\\\\{}])"
+            },
+            {
+              "name": "meta.embedded.line.fondi",
+              "match": "\\{[^}\\r\\n\"]+\\}",
+              "captures": {
+                "0": {
+                  "name": "variable.other.interpolated.fondi"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.fondi",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            {
+              "name": "constant.character.escape.fondi",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "numerals": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.fondi",
+          "match": "(?<![\\p{L}\\p{N}_])0[xX][0-9a-fA-F]+(?![\\p{L}\\p{N}_])"
+        },
+        {
+          "name": "constant.numeric.binary.fondi",
+          "match": "(?<![\\p{L}\\p{N}_])0[bB][01]+(?![\\p{L}\\p{N}_])"
+        },
+        {
+          "name": "constant.numeric.bengali.fondi",
+          "match": "(?<![\\p{L}\\p{N}_])[০-৯]+(\\.[০-৯]+)?(?![\\p{L}\\p{N}_])"
+        },
+        {
+          "name": "constant.numeric.decimal.fondi",
+          "match": "(?<![\\p{L}\\p{N}_])[0-9]+(\\.[0-9]+([eE][+-]?[0-9]+)?)?(?![\\p{L}\\p{N}_])"
+        }
+      ]
+    },
+    "directives_extern": {
+      "patterns": [
+        {
+          "name": "storage.modifier.extern.fondi",
+          "match": "(@extern|@বাহ্যিক)(?![\\p{L}\\p{N}_])"
+        },
+        {
+          "name": "keyword.control.directive.fondi",
+          "match": "@(fn|if|elif|else|while|for|end|return|break|continue|yield|match|case|try|catch|throw|struct|let|var|const|type|pub|use|include|trait|impl|section|asm|অ্যাসেম্বলি)(?![\\p{L}\\p{N}_])"
+        }
+      ]
+    },
+    "keywords_fondi2": {
+      "patterns": [
+        {
+          "name": "keyword.other.zone.fondi",
+          "match": "(?<![\\p{L}\\p{N}_])(zone|ছক)(?![\\p{L}\\p{N}_])"
+        },
+        {
+          "name": "keyword.declaration.table.fondi",
+          "match": "(?<![\\p{L}\\p{N}_])(table|সারণি)(?![\\p{L}\\p{N}_])"
+        },
+        {
+          "name": "keyword.other.capability.fondi",
+          "match": "(?<![\\p{L}\\p{N}_])(uses|ক্ষমতা)(?![\\p{L}\\p{N}_])"
+        },
+        {
+          "name": "keyword.control.refinement.fondi",
+          "match": "(?<![\\p{L}\\p{N}_])(where|শর্ত|যেখানে)(?![\\p{L}\\p{N}_])"
+        },
+        {
+          "name": "keyword.control.flow.fondi",
+          "match": "(?<![\\p{L}\\p{N}_])(flow|ধারা)(?![\\p{L}\\p{N}_])"
+        }
+      ]
+    },
+    "keywords_control": {
+      "patterns": [
+        {
+          "name": "keyword.control.fondi",
+          "match": "(?<![\\p{L}\\p{N}_])(if|elif|elseif|else|then|while|for|in|return|match|case|break|continue|try|catch|throw|end|defer|region|spawn|async|await|main|যদি|নাহলে_যদি|নাহলে|তবে|যতক্ষণ|প্রতিটি|জন্য|মধ্যে|ভেতরে|ফেরত|মিল|মেলাও|ঘটনা|ক্ষেত্র|থামো|চলো|চালিয়ে_যাও|চেষ্টা|ধরো|নিক্ষেপ|শেষ|অঞ্চল|সহযোগ|সমান্তরাল|অপেক্ষা|প্রধান)(?![\\p{L}\\p{N}_])"
+        }
+      ]
+    },
+    "keywords_declaration": {
+      "patterns": [
+        {
+          "name": "keyword.declaration.fondi",
+          "match": "(?<![\\p{L}\\p{N}_])(fn|struct|enum|union|let|var|const|global|type|asm|include|import|from|as|pub|priv|extern|trait|impl|extends|কাজ|কাঠামো|গঠন|চলক|ধরি|ধ্রুবক|বৈশ্বিক|ধরন|অন্তর্ভুক্ত|আমদানি|হিসেবে|সার্বজনীন|সংরক্ষিত|বাহ্যিক|বৈশিষ্ট্য|বাস্তবায়ন|বিস্তার)(?![\\p{L}\\p{N}_])"
+        }
+      ]
+    },
+    "capabilities": {
+      "patterns": [
+        {
+          "name": "support.type.capability.fondi",
+          "match": "(?<![\\p{L}\\p{N}_])(Io|Fs|Net|Clock|Process|Env|Abi|Silicon|Random)(?![\\p{L}\\p{N}_])"
+        }
+      ]
+    },
+    "type_keywords": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.fondi",
+          "match": "(?<![\\p{L}\\p{N}_])(i8|i16|i32|i64|u8|u16|u32|u64|isize|usize|f32|f64|int|float|str|string|bool|list|dict|map|void|ptr|পূর্ণ৬৪|পূর্ণ৩২|পূর্ণ১৬|পূর্ণ৮|পূর্ণসংখ্যা|অচিহ্নিত৬৪|অচিহ্নিত৩২|অচিহ্নিত১৬|অচিহ্নিত৮|সংখ্যা|দশমিক৬৪|দশমিক৩২|দশমিক|পাঠ্য|লেখা|স্ট্রিং|বর্ণমালা|যুক্তি|বুলিয়ান|তালিকা|মানচিত্র|শূন্যতা|পয়েন্টার)(?![\\p{L}\\p{N}_])"
+        },
+        {
+          "name": "support.type.adt.fondi",
+          "match": "(?<![\\p{L}\\p{N}_])(Option|Result|IntOption|StrOption|PtrOption|ZoneAllocator|TableI64|FlowChan|FlowGroup|FlowPool|FlowTask|SwissMap|SsoString|B3Hasher)(?![\\p{L}\\p{N}_])"
+        }
+      ]
+    },
+    "constants_boolean": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.fondi",
+          "match": "(?<![\\p{L}\\p{N}_])(true|false|self|Some|None|Ok|Err|সত্য|মিথ্যা|শূন্য)(?![\\p{L}\\p{N}_])"
+        }
+      ]
+    },
+    "tables_and_structs": {
+      "patterns": [
+        {
+          "match": "(@struct|(?<![\\p{L}\\p{N}_])(struct|enum|table|union|trait|কাঠামো|গঠন|সারণি|বৈশিষ্ট্য))\\s+([\\p{L}_][\\p{L}\\p{N}_]*)(?![\\p{L}\\p{N}_])",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.fondi"
+            },
+            "3": {
+              "name": "entity.name.type.class.fondi"
+            }
+          }
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "match": "(@fn|(?<![\\p{L}\\p{N}_])(fn|কাজ))\\s+([\\p{L}_][\\p{L}\\p{N}_]*)\\.([\\p{L}_][\\p{L}\\p{N}_]*)(?![\\p{L}\\p{N}_])",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.fondi"
+            },
+            "3": {
+              "name": "entity.name.type.class.fondi"
+            },
+            "4": {
+              "name": "entity.name.function.fondi"
+            }
+          }
+        },
+        {
+          "match": "(@fn|(?<![\\p{L}\\p{N}_])(fn|কাজ))\\s+([\\p{L}_][\\p{L}\\p{N}_]*)(?![\\p{L}\\p{N}_])",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.fondi"
+            },
+            "3": {
+              "name": "entity.name.function.fondi"
+            }
+          }
+        },
+        {
+          "match": "\\.([\\p{L}_][\\p{L}\\p{N}_]*)\\s*(?=\\()",
+          "captures": {
+            "1": {
+              "name": "entity.name.function.member.fondi"
+            }
+          }
+        },
+        {
+          "match": "([\\p{L}_][\\p{L}\\p{N}_]*)\\s*(?=\\()",
+          "captures": {
+            "1": {
+              "name": "entity.name.function.call.fondi"
+            }
+          }
+        }
+      ]
+    },
+    "keywords_subsystems": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.fondi",
+          "match": "(?<![\\p{L}\\p{N}_])(say|print|println|input|len|size|push|pop|get|list_set|keys|has_key|str|to_str|alloc|free|mem_read|mem_write|mem_byte_read|mem_byte_write|arena_mark|arena_reset|clock_ms|cpu_fence|atomic_lock|atomic_unlock|syscall|exit|silicon_[a-zA-Z0-9_]+|সিলিকন_[\\p{L}\\p{N}_]+|বলো|দেখাও|ইনপুট|দৈর্ঘ্য|সাইজ|ক্লক|সিসকল|মেমরি_বরাদ্দ|মেমরি_মুক্তি|প্রস্থান)(?![\\p{L}\\p{N}_])"
+        },
+        {
+          "name": "support.function.stdlib.fondi",
+          "match": "(?<![\\p{L}\\p{N}_])(flow_chan_new|flow_chan_send|flow_chan_try_recv|flow_chan_recv|flow_chan_len|flow_chan_close|flow_chan_free|flow_group_new|flow_group_spawn|flow_group_join|flow_pool_new|flow_pool_submit|flow_pool_join|blake3_hex|blake3_hex_ptr|blake3_hasher_new|blake3_hasher_update|blake3_hasher_finalize|swiss_new|swiss_put|swiss_get_or|swiss_has|swiss_remove|swiss_len|swiss_cap|swiss_free|sso_from_str|sso_empty|sso_is_inline|sso_len|sso_byte_at|sso_to_str|sso_concat|sso_eq|sso_free|zone_new|zone_alloc|zone_mark_save|zone_rewind|zone_free|soa_table_new|soa_push_row2|soa_sum_col|soa_dot_cols|soa_free)(?![\\p{L}\\p{N}_])"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.arrow.fondi",
+          "match": "=>|->|::|\\.\\."
+        },
+        {
+          "name": "keyword.operator.comparison.fondi",
+          "match": "==|!=|<=|>=|<|>"
+        },
+        {
+          "name": "keyword.operator.assignment.fondi",
+          "match": "=|\\+=|-=|\\*=|/=|%="
+        },
+        {
+          "name": "keyword.operator.logical.fondi",
+          "match": "(?<![\\p{L}\\p{N}_])(and|or|not|এবং|অথবা|না)(?![\\p{L}\\p{N}_])|&&|\\|\\||!|\\?"
+        },
+        {
+          "name": "keyword.operator.arithmetic.fondi",
+          "match": "[\\+\\-\\*/%\\^&|~]|<<|>>"
+        }
+      ]
+    }
+  }
+}

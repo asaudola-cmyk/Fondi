@@ -1,0 +1,260 @@
+//==============================================================================
+//FONDI 0.0.01 TRUTH BENCHMARK (ফন্দি ০.০.০১ ট্রুথ বেঞ্চমার্ক)
+//File: benchmarks/fondi_truth_bench.fd
+//Measures real wall-clock CLOCK_MONOTONIC + RDTSC throughput (0% fake sleeps):
+//  1. SoA TableI64 columnar scan + dot product
+//  2. Pure-Fondi BLAKE3 cryptographic hashing
+//  3. SwissMap open-addressed hash lookups
+//  4. Zone bump allocation + O(1) rewind/reset lifecycle
+//Supports: `--quick` flag for fast CI/CLI verification
+//==============================================================================
+
+import "alloc/zone"
+import "alloc/table"
+import "alloc/map_swiss"
+import "std/blake3"
+import "std/time"
+
+//WHY: Kavach isolates raw syscalls, RDTSC, and raw pointer operations inside `silicon_*` gateways.
+fn silicon_bench_getpid() -> i64 uses [Silicon]
+    return syscall(39, 0, 0, 0, 0, 0, 0)
+end
+
+fn silicon_bench_alloc(sz: i64) -> i64 uses [Silicon]
+    return malloc(sz)
+end
+
+fn silicon_bench_free(p: i64, sz: i64) -> i64 uses [Silicon]
+    free(p, sz)
+    return 0
+end
+
+fn silicon_bench_read64(p: i64, off: i64) -> i64 uses [Silicon]
+    return mem_read(p, off)
+end
+
+fn silicon_bench_write64(p: i64, off: i64, v: i64) -> i64 uses [Silicon]
+    mem_write(p, off, v)
+    return 0
+end
+
+fn silicon_bench_read_byte(p: i64, off: i64) -> i64 uses [Silicon]
+    return mem_byte_read(p, off) & 255
+end
+
+fn silicon_bench_str_byte(s: str, off: i64) -> i64 uses [Silicon]
+    return mem_byte_read(s, off) & 255
+end
+
+fn silicon_bench_write_byte(p: i64, off: i64, v: i64) -> i64 uses [Silicon]
+    mem_byte_write(p, off, v & 255)
+    return 0
+end
+
+fn silicon_bench_rdtsc() -> i64 uses [Clock, Silicon]
+    return cpu_clock()
+end
+
+fn bench_now_ns() -> i64 uses [Clock, Silicon]
+    return time_monotonic_ns()
+end
+
+fn bench_runtime_seed() -> i64 uses [Clock, Silicon]
+    ns = bench_now_ns()
+    pid = silicon_bench_getpid()
+    s = (ns ^ (pid << 17)) & 2147483647
+    if s == 0
+        s = 104729
+    end
+    return s
+end
+
+fn bench_soa_table(seed: i64, n_rows: i64, passes: i64) -> i64 uses [Io, Clock, Silicon]
+    tbl = soa_table_new(2, n_rows)
+    i = 0
+    while i < n_rows
+        soa_push_row2(tbl, (i * 17 + seed) & 4095, (i * 31 + 7) & 4095)
+        i = i + 1
+    end
+
+    acc = 0
+    p = 0
+    t0 = bench_now_ns()
+    c0 = silicon_bench_rdtsc()
+    while p < passes
+        acc = acc + soa_dot_cols(tbl, 0, 1) + soa_sum_col(tbl, 0)
+        p = p + 1
+    end
+    c1 = silicon_bench_rdtsc()
+    t1 = bench_now_ns()
+    soa_free(tbl)
+
+    dt_ns = t1 - t0
+    if dt_ns < 1
+        dt_ns = 1
+    end
+    cyc = c1 - c0
+    if cyc < 0
+        cyc = 0
+    end
+    total_elems = n_rows * passes
+    mops = (total_elems * 1000) / dt_ns
+    say "[Fondi SoA TableI64 Scan] rows=" + str(n_rows) + " passes=" + str(passes) + " | time=" + str(dt_ns / 1000) + " us | throughput=" + str(mops) + " M rows/s | cyc=" + str(cyc) + " | chk=" + str(acc & 65535)
+    return acc
+end
+
+fn bench_blake3(iters: i64) -> i64 uses [Io, Clock, Silicon]
+    // WHY: Verified RFC/KAT baseline check before timing 256-byte message hashing loops.
+    kat = blake3_hex("abc")
+    if kat != "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        say "[ERR] BLAKE3 KAT mismatch: " + kat
+        return 0 - 1
+    end
+
+    payload_len = 256
+    buf = silicon_bench_alloc(payload_len)
+    bi = 0
+    while bi < payload_len
+        silicon_bench_write_byte(buf, bi, (bi * 13 + 37) & 255)
+        bi = bi + 1
+    end
+
+    acc = 0
+    i = 0
+    t0 = bench_now_ns()
+    while i < iters
+        // Mutate first byte per iteration to prevent hoist/CSE across iterations.
+        silicon_bench_write_byte(buf, 0, i & 255)
+        hex_out = blake3_hex_ptr(buf, payload_len)
+        acc = acc + silicon_bench_str_byte(hex_out, 0)
+        i = i + 1
+    end
+    t1 = bench_now_ns()
+    silicon_bench_free(buf, payload_len)
+
+    dt_ns = t1 - t0
+    if dt_ns < 1
+        dt_ns = 1
+    end
+    total_bytes = iters * payload_len
+    mbps = (total_bytes * 1000) / dt_ns
+    say "[Fondi Pure BLAKE3-256  ] blocks=" + str(iters) + " (" + str(total_bytes / 1024) + " KiB) | time=" + str(dt_ns / 1000) + " us | throughput=" + str(mbps) + " MB/s | chk=" + str(acc & 65535)
+    return acc
+end
+
+fn bench_swiss_map(n_keys: i64, lookups: i64) -> i64 uses [Io, Clock, Silicon]
+    m = swiss_new(n_keys * 2)
+    keys = list()
+    ki = 0
+    while ki < n_keys
+        k = "k_" + str(ki)
+        push(keys, k)
+        swiss_put(m, k, ki * 7 + 3)
+        ki = ki + 1
+    end
+
+    acc = 0
+    i = 0
+    t0 = bench_now_ns()
+    while i < lookups
+        idx = i % n_keys
+        acc = acc + swiss_get_or(m, get(keys, idx), 0)
+        i = i + 1
+    end
+    t1 = bench_now_ns()
+    swiss_free(m)
+
+    dt_ns = t1 - t0
+    if dt_ns < 1
+        dt_ns = 1
+    end
+    kops = (lookups * 1000000) / dt_ns
+    say "[Fondi SwissMap Lookup  ] keys=" + str(n_keys) + " probes=" + str(lookups) + " | time=" + str(dt_ns / 1000) + " us | throughput=" + str(kops) + " K ops/s | chk=" + str(acc & 65535)
+    return acc
+end
+
+fn bench_zone_alloc(rounds: i64) -> i64 uses [Io, Clock, Silicon]
+    z = zone_new(65536)
+    acc = 0
+    r = 0
+    t0 = bench_now_ns()
+    while r < rounds
+        mk = zone_mark_save(z)
+        j = 0
+        while j < 16
+            p = zone_alloc(z, 128)
+            silicon_bench_write64(p, 0, r + j)
+            acc = acc + silicon_bench_read64(p, 0)
+            j = j + 1
+        end
+        zone_rewind(z, mk)
+        r = r + 1
+    end
+    t1 = bench_now_ns()
+    used_after = zone_used(z)
+    zone_free(z)
+
+    dt_ns = t1 - t0
+    if dt_ns < 1
+        dt_ns = 1
+    end
+    allocs = rounds * 16
+    kops = (allocs * 1000000) / dt_ns
+    say "[Fondi Zone Bump/Rewind ] allocs=" + str(allocs) + " | time=" + str(dt_ns / 1000) + " us | throughput=" + str(kops) + " K allocs/s | used_after=" + str(used_after) + " B | chk=" + str(acc & 65535)
+    if used_after != 0
+        say "[ERR] Zone rewind did not restore zero offset: " + str(used_after)
+        return 0 - 1
+    end
+    return acc
+end
+
+fn main() -> i64 uses [Io, Clock, Silicon]
+    args = argv()
+    quick = 0
+    if len(args) >= 2 and get(args, 1) == "--quick"
+        quick = 1
+    end
+
+    seed = bench_runtime_seed()
+    cfg = silicon_bench_alloc(64)
+    if quick == 1
+        silicon_bench_write64(cfg, 0, 2048)
+        silicon_bench_write64(cfg, 8, 256)
+        silicon_bench_write64(cfg, 16, 128)
+        silicon_bench_write64(cfg, 24, 256)
+        silicon_bench_write64(cfg, 32, 4096)
+        silicon_bench_write64(cfg, 40, 250)
+    else
+        silicon_bench_write64(cfg, 0, 4096)
+        silicon_bench_write64(cfg, 8, 2048)
+        silicon_bench_write64(cfg, 16, 1024)
+        silicon_bench_write64(cfg, 24, 512)
+        silicon_bench_write64(cfg, 32, 32768)
+        silicon_bench_write64(cfg, 40, 2000)
+    end
+
+    n_rows = silicon_bench_read64(cfg, 0)
+    n_passes = silicon_bench_read64(cfg, 8)
+    n_b3 = silicon_bench_read64(cfg, 16)
+    n_keys = silicon_bench_read64(cfg, 24)
+    n_lookups = silicon_bench_read64(cfg, 32)
+    n_zones = silicon_bench_read64(cfg, 40)
+
+    say "========================================================================"
+    say "[bench] FONDI 0.0.01 BENCHMARK (seed=" + str(seed) + ", quick=" + str(quick) + ")"
+    say "========================================================================"
+
+    r_soa = bench_soa_table(seed, n_rows, n_passes)
+    r_b3 = bench_blake3(n_b3)
+    r_sw = bench_swiss_map(n_keys, n_lookups)
+    r_zn = bench_zone_alloc(n_zones)
+
+    silicon_bench_free(cfg, 64)
+
+    if r_b3 < 0 or r_zn < 0
+        return 1
+    end
+    say "========================================================================"
+    say "FONDI_TRUTH_BENCH_OK (combined=" + str((r_soa + r_b3 + r_sw + r_zn) & 65535) + ")"
+    return 0
+end

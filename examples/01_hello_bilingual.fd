@@ -1,0 +1,53 @@
+//============================================================================
+//Fondi 0.0.01 Flagship Example 01: Bilingual English & Bengali (ফন্দি) Syntax
+//Demonstrates: `fn` / `কাজ`, string interpolation `"{name}"`, `Option`, `match`
+//============================================================================
+
+enum Option<T> {
+    Some(T),
+    None
+}
+
+fn greet(name: str) -> str
+    return "Hello from Fondi 0.0.01, {name}!"
+end
+
+কাজ নিরাপদ_ভাগ(লব: পূর্ণ৬৪, হর: পূর্ণ৬৪) -> Option<i64>
+    যদি হর == 0
+        ফেরত Option::None
+    শেষ
+    ফেরত Some(লব / হর)
+শেষ
+
+fn describe_option(label: str, opt: Option<i64>) -> i64 uses [Io]
+    match opt
+        Some(val) => {
+            say "[{label}] Some({val})"
+            return val
+        }
+        None => {
+            say "[{label}] None"
+            return 0
+        }
+    end
+    return 0
+end
+
+fn main() -> i64 uses [Io]
+    ভাষা = "ফন্দি"
+    say greet(ভাষা)
+
+    ok_opt = নিরাপদ_ভাগ(84, 2)
+    empty_opt = নিরাপদ_ভাগ(84, 0)
+
+    v1 = describe_option("84 / 2", ok_opt)
+    v2 = describe_option("84 / 0", empty_opt)
+
+    if v1 != 42 or v2 != 0
+        say "ERROR: Unexpected bilingual Option result"
+        return 1
+    end
+
+    say "PASS: 01_hello_bilingual (v1={v1}, v2={v2})"
+    return 0
+end

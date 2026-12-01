@@ -1,0 +1,125 @@
+#![loose]
+//==============================================================================
+//FONDI 2.0 REGRESSION SUITE 3: Kavach 2.0 Transitive Capability Graph
+//File: tests/test_fondi_kavach2_capabilities.fd
+//==============================================================================
+
+import "utso/io"
+import "utso/string"
+
+global g_f3_pass = 0
+global g_f3_fail = 0
+
+fn f3_check cond msg
+    if cond == 1
+        g_f3_pass = g_f3_pass + 1
+        return 1
+    end
+    say "  FAIL [Fondi Kavach 2.0]: " + msg
+    g_f3_fail = g_f3_fail + 1
+    return 0
+end
+
+fn f3_resolve_compiler
+    if file_exists("bin/fondic") == 1
+        return "bin/fondic"
+    end
+    return "bin/fondic"
+end
+
+fn f3_run_cmd cmd a1 a2 a3 a4
+    argv_p = syscall(9, 0, 64, 3, 34, -1, 0)
+    mem_word_write(argv_p, 0, cmd)
+    idx = 1
+    if len(a1) > 0
+        mem_word_write(argv_p, idx * 8, a1)
+        idx = idx + 1
+    end
+    if len(a2) > 0
+        mem_word_write(argv_p, idx * 8, a2)
+        idx = idx + 1
+    end
+    if len(a3) > 0
+        mem_word_write(argv_p, idx * 8, a3)
+        idx = idx + 1
+    end
+    if len(a4) > 0
+        mem_word_write(argv_p, idx * 8, a4)
+        idx = idx + 1
+    end
+    mem_word_write(argv_p, idx * 8, 0)
+    env_p = syscall(9, 0, 16, 3, 34, -1, 0)
+    mem_word_write(env_p, 0, 0)
+    st_p = syscall(9, 0, 8, 3, 34, -1, 0)
+    mem_word_write(st_p, 0, 0)
+
+    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0
+        nfd = syscall(2, "/dev/null", 2, 0, 0, 0, 0)
+        if nfd >= 0
+            syscall(33, nfd, 1, 0, 0, 0, 0)
+            syscall(33, nfd, 2, 0, 0, 0, 0)
+            syscall(3, nfd, 0, 0, 0, 0, 0)
+        end
+        syscall(59, cmd, argv_p, env_p, 0, 0, 0)
+        syscall(60, 127, 0, 0, 0, 0, 0)
+    end
+    syscall(61, pid, st_p, 0, 0, 0, 0)
+    raw = mem_word_read(st_p, 0)
+    sig = raw & 127
+    rc = 0
+    if sig != 0
+        rc = 128 + sig
+    else
+        rc = (raw / 256) % 256
+    end
+    syscall(11, argv_p, 64, 0, 0, 0, 0)
+    syscall(11, env_p, 16, 0, 0, 0, 0)
+    syscall(11, st_p, 8, 0, 0, 0, 0)
+    return rc
+end
+
+fn main
+    say "── Fondi Regression 3: Kavach 2.0 Transitive Capabilities ──"
+    cc = f3_resolve_compiler()
+    pid = syscall(39, 0, 0, 0, 0, 0, 0)
+
+    // 1. Valid transitive declaration in examples/03_kavach_capabilities.fd
+    ok_bin = "/tmp/fondi_r3_ex3_" + str(pid) + ".bin"
+    rc_ok = f3_run_cmd(cc, "examples/03_kavach_capabilities.fd", "--kavach", "-o", ok_bin)
+    f3_check(rc_ok == 0, "--kavach accepts explicit transitive capability union")
+    if rc_ok == 0
+        f3_check(f3_run_cmd(ok_bin, "", "", "", "") == 0, "examples/03_kavach_capabilities.fd runs clean")
+    end
+    syscall(87, ok_bin, 0, 0, 0, 0, 0)
+
+    // 2. Transitive capability escalation must fail: caller omits callee [Fs]
+    bad_src = "/tmp/fondi_r3_bad_" + str(pid) + ".fd"
+    bad_obj = "/tmp/fondi_r3_bad_" + str(pid) + ".o"
+    file_write(bad_src, "fn leaf() -> i64 uses [Fs]\n    return file_exists(\"README.md\")\nend\nfn caller() -> i64 uses [Io]\n    return leaf()\nend\nfn main() -> i64 uses [Io]\n    return caller()\nend\n")
+    rc_bad = f3_run_cmd(cc, bad_src, "--kavach", "--emit=obj", bad_obj)
+    f3_check(rc_bad != 0, "--kavach blocks transitive missing [Fs] capability in caller")
+    syscall(87, bad_src, 0, 0, 0, 0, 0)
+    syscall(87, bad_obj, 0, 0, 0, 0, 0)
+
+    // 3. Passing the exact transitive union [Io, Fs] succeeds
+    good_src = "/tmp/fondi_r3_good_" + str(pid) + ".fd"
+    good_bin = "/tmp/fondi_r3_good_" + str(pid) + ".bin"
+    file_write(good_src, "fn leaf() -> i64 uses [Fs]\n    return file_exists(\"README.md\")\nend\nfn caller() -> i64 uses [Io, Fs]\n    return leaf()\nend\nfn main() -> i64 uses [Io, Fs]\n    ok = caller()\n    if ok == 1\n        say \"kavach_transitive_ok\"\n        return 0\n    end\n    return 1\nend\n")
+    rc_good = f3_run_cmd(cc, good_src, "--kavach", "-o", good_bin)
+    f3_check(rc_good == 0, "--kavach allows explicit caller uses [Io, Fs] for leaf uses [Fs]")
+    if rc_good == 0
+        f3_check(f3_run_cmd(good_bin, "", "", "", "") == 0, "transitive [Io, Fs] binary executes cleanly")
+    end
+    syscall(87, good_src, 0, 0, 0, 0, 0)
+    syscall(87, good_bin, 0, 0, 0, 0, 0)
+
+    say "Results: " + str(g_f3_pass) + " passed, " + str(g_f3_fail) + " failed"
+    if g_f3_fail > 0
+        return 1
+    end
+    say "PASS: test_fondi_kavach2_capabilities"
+    return 0
+end
+
+main()

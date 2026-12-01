@@ -1,0 +1,6 @@
+//==============================================================================
+// FONDI PRIMITIVE: BOUNDED LOCKLESS CSP CHANNELS (utso/channel.fd)
+// 100% Native Silicon Hardware Primitives | Ring Buffer FIFO
+//==============================================================================
+
+include "utso/core/channel.fd"

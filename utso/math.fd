@@ -1,0 +1,6 @@
+//==============================================================================
+// FONDI PRIMITIVE: HARDWARE MATHEMATICS & BITWISE OPS (utso/math.fd)
+// 100% Native Silicon Arithmetic | Zero Libc | Absolute Parity
+//==============================================================================
+
+include "utso/core/math.fd"

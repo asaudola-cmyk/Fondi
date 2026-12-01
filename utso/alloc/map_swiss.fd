@@ -1,0 +1,287 @@
+//==============================================================================
+//Fondi 0.0.01 Standard Library — Alloc Tier: SwissTable Open-Addressed Hash Map
+//Module: utso/alloc/map_swiss.fd
+//==============================================================================
+//WHY: Flat open-addressed hash table inspired by Abseil SwissTable.
+//Each slot keeps a 1-byte control tag (`128` = 0x80 EMPTY, `254` = 0xFE DELETED
+//tombstone, `0..127` = 7-bit H2 fingerprint) in contiguous `ctrl_ptr` memory so
+//probes reject non-matching slots without touching string keys, reuses tombstones
+//on insert, and automatically rehashes 2x when `(count + tombstones) * 4 >= cap * 3`.
+//==============================================================================
+
+struct SwissMap
+    ctrl_ptr
+    keys_arr
+    vals_arr
+    cap
+    count
+    tombstones
+
+fn silicon_swiss_alloc_raw(sz)
+    p = alloc(sz)
+    return p
+
+fn silicon_swiss_free_raw(p)
+    if p != 0
+        free(p)
+    end
+    return 0
+
+fn silicon_swiss_read_ctrl(ctrl_ptr, idx)
+    return mem_byte_read(ctrl_ptr, idx) & 255
+
+fn silicon_swiss_write_ctrl(ctrl_ptr, idx, tag)
+    mem_byte_write(ctrl_ptr, idx, tag & 255)
+    return 0
+
+fn silicon_swiss_fill_empty(ctrl_ptr, cap)
+    i = 0
+    while i < cap
+        mem_byte_write(ctrl_ptr, i, 128)
+        i = i + 1
+    end
+    return 0
+
+fn silicon_swiss_str_byte(s, idx)
+    return mem_byte_read(s, idx) & 255
+
+fn silicon_swiss_make_str_list(cap)
+    arr = list()
+    i = 0
+    while i < cap
+        push(arr, "")
+        i = i + 1
+    end
+    return arr
+
+fn silicon_swiss_make_int_list(cap)
+    arr = list()
+    i = 0
+    while i < cap
+        push(arr, 0)
+        i = i + 1
+    end
+    return arr
+
+//WHY: FNV-1a 64-bit accumulation followed by SplitMix64 avalanche guarantees
+//uniform distribution across both H1 (slot index) and H2 (7-bit fingerprint).
+fn swiss_hash_str(key_str)
+    if key_str == 0
+        return 0x9e3779b97f4a7c15
+    end
+    h = 0xcbf29ce484222325
+    n = len(key_str)
+    i = 0
+    while i < n
+        b = silicon_swiss_str_byte(key_str, i)
+        h = (h ^ b) * 0x100000001b3
+        i = i + 1
+    end
+    h = h + 0x9e3779b97f4a7c15
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9
+    h = (h ^ (h >> 27)) * 0x94d049bb133111eb
+    h = h ^ (h >> 31)
+    return h
+
+fn swiss_pow2_cap(initial_cap)
+    c = initial_cap
+    if c < 16
+        c = 16
+    end
+    p = 16
+    while p < c
+        p = p * 2
+    end
+    return p
+
+fn swiss_new(initial_cap)
+    c = swiss_pow2_cap(initial_cap)
+    ctrl = silicon_swiss_alloc_raw(c)
+    if ctrl == 0
+        return 0
+    end
+    silicon_swiss_fill_empty(ctrl, c)
+    m = SwissMap()
+    m.ctrl_ptr = ctrl
+    m.keys_arr = silicon_swiss_make_str_list(c)
+    m.vals_arr = silicon_swiss_make_int_list(c)
+    m.cap = c
+    m.count = 0
+    m.tombstones = 0
+    return m
+
+//WHY: Triangular probing (`idx = (idx + step) & mask`) visits every slot in a
+//power-of-two table exactly once while clustering far less than linear probing.
+fn swiss_find_slot(m: SwissMap, key_str)
+    if m == 0 or m.ctrl_ptr == 0 or m.cap <= 0 or key_str == 0
+        return 0 - 1
+    end
+    h = swiss_hash_str(key_str)
+    h2 = h & 127
+    mask = m.cap - 1
+    idx = (h >> 7) & mask
+    step = 0
+    probes = 0
+    while probes < m.cap
+        ctrl = silicon_swiss_read_ctrl(m.ctrl_ptr, idx)
+        if ctrl == h2
+            if get(m.keys_arr, idx) == key_str
+                return idx
+            end
+        elif ctrl == 128
+            return 0 - 1
+        end
+        step = step + 1
+        idx = (idx + step) & mask
+        probes = probes + 1
+    end
+    return 0 - 1
+
+fn swiss_insert_raw(m: SwissMap, key_str, val_i64)
+    h = swiss_hash_str(key_str)
+    h2 = h & 127
+    mask = m.cap - 1
+    idx = (h >> 7) & mask
+    step = 0
+    probes = 0
+    first_tomb = 0 - 1
+
+    while probes < m.cap
+        ctrl = silicon_swiss_read_ctrl(m.ctrl_ptr, idx)
+        if ctrl == h2
+            if get(m.keys_arr, idx) == key_str
+                list_set(m.vals_arr, idx, val_i64)
+                return 0
+            end
+        elif ctrl == 254
+            if first_tomb < 0
+                first_tomb = idx
+            end
+        elif ctrl == 128
+            target = idx
+            if first_tomb >= 0
+                target = first_tomb
+                m.tombstones = m.tombstones - 1
+            end
+            silicon_swiss_write_ctrl(m.ctrl_ptr, target, h2)
+            list_set(m.keys_arr, target, key_str)
+            list_set(m.vals_arr, target, val_i64)
+            m.count = m.count + 1
+            return 1
+        end
+        step = step + 1
+        idx = (idx + step) & mask
+        probes = probes + 1
+    end
+
+    if first_tomb >= 0
+        silicon_swiss_write_ctrl(m.ctrl_ptr, first_tomb, h2)
+        list_set(m.keys_arr, first_tomb, key_str)
+        list_set(m.vals_arr, first_tomb, val_i64)
+        m.tombstones = m.tombstones - 1
+        m.count = m.count + 1
+        return 1
+    end
+    return 0
+
+fn swiss_rehash(m: SwissMap, new_cap)
+    if m == 0 or new_cap < 16
+        return 0
+    end
+    old_cap = m.cap
+    old_ctrl = m.ctrl_ptr
+    old_keys = m.keys_arr
+    old_vals = m.vals_arr
+
+    new_ctrl = silicon_swiss_alloc_raw(new_cap)
+    if new_ctrl == 0
+        return 0
+    end
+    silicon_swiss_fill_empty(new_ctrl, new_cap)
+
+    m.ctrl_ptr = new_ctrl
+    m.keys_arr = silicon_swiss_make_str_list(new_cap)
+    m.vals_arr = silicon_swiss_make_int_list(new_cap)
+    m.cap = new_cap
+    m.count = 0
+    m.tombstones = 0
+
+    i = 0
+    while i < old_cap
+        c = silicon_swiss_read_ctrl(old_ctrl, i)
+        if c < 128
+            swiss_insert_raw(m, get(old_keys, i), get(old_vals, i))
+        end
+        i = i + 1
+    end
+
+    silicon_swiss_free_raw(old_ctrl)
+    return 1
+
+//WHY: Enforces <= 75% load factor including tombstones `(count + tombstones) * 4 >= cap * 3`
+//so probe chains always encounter EMPTY slots quickly.
+fn swiss_put(m: SwissMap, key_str, val_i64)
+    if m == 0 or m.ctrl_ptr == 0 or key_str == 0
+        return 0
+    end
+    if ((m.count + m.tombstones) * 4) >= (m.cap * 3)
+        ok = swiss_rehash(m, m.cap * 2)
+        if ok == 0
+            return 0
+        end
+    end
+    return swiss_insert_raw(m, key_str, val_i64)
+
+fn swiss_get_or(m: SwissMap, key_str, default_val)
+    idx = swiss_find_slot(m, key_str)
+    if idx < 0
+        return default_val
+    end
+    return get(m.vals_arr, idx)
+
+fn swiss_has(m: SwissMap, key_str)
+    idx = swiss_find_slot(m, key_str)
+    if idx >= 0
+        return 1
+    end
+    return 0
+
+fn swiss_remove(m: SwissMap, key_str)
+    idx = swiss_find_slot(m, key_str)
+    if idx < 0
+        return 0
+    end
+    silicon_swiss_write_ctrl(m.ctrl_ptr, idx, 254)
+    list_set(m.keys_arr, idx, "")
+    list_set(m.vals_arr, idx, 0)
+    m.count = m.count - 1
+    m.tombstones = m.tombstones + 1
+    return 1
+
+fn swiss_len(m: SwissMap)
+    if m == 0
+        return 0
+    end
+    return m.count
+
+fn swiss_cap(m: SwissMap)
+    if m == 0
+        return 0
+    end
+    return m.cap
+
+fn swiss_free(m: SwissMap)
+    if m == 0
+        return 0
+    end
+    cp = m.ctrl_ptr
+    if cp != 0
+        silicon_swiss_free_raw(cp)
+        m.ctrl_ptr = 0
+    end
+    m.keys_arr = silicon_swiss_make_str_list(0)
+    m.vals_arr = silicon_swiss_make_int_list(0)
+    m.cap = 0
+    m.count = 0
+    m.tombstones = 0
+    return 1

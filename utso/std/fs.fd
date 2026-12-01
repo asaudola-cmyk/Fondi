@@ -1,0 +1,144 @@
+//============================================================================
+//Fondi 0.0.01 Standard Library — Filesystem & Atomic File Persistence
+//Module: utso/std/fs.fd
+//============================================================================
+////WHY: Provides file existence, size querying, full reads, and crash-safe
+//atomic temp-file + fsync + rename writes using direct Linux syscalls.
+
+fn fs_exists(path: str) -> i64 uses [Fs]
+    if len(path) == 0
+        return 0
+    end
+    return file_exists(path)
+end
+
+fn fs_size(path: str) -> i64 uses [Fs, Silicon]
+    if len(path) == 0
+        return -1
+    end
+    // SYS_open = 2, O_RDONLY = 0
+    fd = syscall(2, path, 0, 0, 0, 0, 0)
+    if fd < 0
+        return -1
+    end
+    // SYS_lseek = 8, SEEK_END = 2
+    sz = syscall(8, fd, 0, 2, 0, 0, 0)
+    syscall(3, fd, 0, 0, 0, 0, 0)
+    return sz
+end
+
+fn fs_read_text(path: str) -> str uses [Fs]
+    if len(path) == 0
+        return ""
+    end
+    return file_read(path)
+end
+
+fn fs_write_text(path: str, content: str) -> i64 uses [Fs]
+    if len(path) == 0
+        return -1
+    end
+    file_write(path, content)
+    return len(content)
+end
+
+fn fs_read_all(path: str) -> str uses [Fs, Silicon]
+    if len(path) == 0
+        return ""
+    end
+    fd = syscall(2, path, 0, 0, 0, 0, 0)
+    if fd < 0
+        return ""
+    end
+    tmp = syscall(9, 0, 4096, 3, 34, -1, 0)
+    if tmp <= 0
+        syscall(3, fd, 0, 0, 0, 0, 0)
+        return ""
+    end
+    out = buf_new(4096)
+    while 1 == 1
+        nr = syscall(0, fd, tmp, 4096, 0, 0, 0)
+        if nr == -4
+            continue
+        end
+        if nr <= 0
+            break
+        end
+        buf_write_mem(out, tmp, nr)
+    end
+    syscall(11, tmp, 4096, 0, 0, 0, 0)
+    syscall(3, fd, 0, 0, 0, 0, 0)
+    res = buf_to_str(out)
+    buf_free(out)
+    return res
+end
+
+fn fs_remove(path: str) -> i64 uses [Fs, Silicon]
+    if len(path) == 0
+        return -1
+    end
+    // SYS_unlink = 87
+    return syscall(87, path, 0, 0, 0, 0, 0)
+end
+
+fn fs_mkdir(path: str, mode: i64) -> i64 uses [Fs, Silicon]
+    if len(path) == 0
+        return -1
+    end
+    m = mode
+    if m <= 0
+        m = 493 // 0755
+    end
+    // SYS_mkdir = 83
+    return syscall(83, path, m, 0, 0, 0, 0)
+end
+
+fn fs_rename(old_path: str, new_path: str) -> i64 uses [Fs, Silicon]
+    if len(old_path) == 0 or len(new_path) == 0
+        return -1
+    end
+    // SYS_rename = 82
+    return syscall(82, old_path, new_path, 0, 0, 0, 0)
+end
+
+fn fs_write_atomic(path: str, content: str) -> i64 uses [Fs, Silicon]
+    // WHY: Writes to unique pid-tagged temp file, flushes with fsync (74), and
+    // atomically swaps via rename (82) so readers never observe torn files.
+    if len(path) == 0
+        return -1
+    end
+    pid = syscall(39, 0, 0, 0, 0, 0, 0)
+    tmp_path = path + ".tmp." + str(pid)
+    // O_WRONLY (1) | O_CREAT (64) | O_TRUNC (512) = 577, mode 0644 = 420
+    fd = syscall(2, tmp_path, 577, 420, 0, 0, 0)
+    if fd < 0
+        return fd
+    end
+    total = len(content)
+    written = 0
+    while written < total
+        chunk = content
+        if written > 0
+            chunk = str_sub(content, written, total)
+        end
+        w = syscall(1, fd, chunk, len(chunk), 0, 0, 0)
+        if w == -4
+            continue
+        end
+        if w <= 0
+            syscall(3, fd, 0, 0, 0, 0, 0)
+            syscall(87, tmp_path, 0, 0, 0, 0, 0)
+            return -1
+        end
+        written = written + w
+    end
+    // SYS_fsync = 74
+    syscall(74, fd, 0, 0, 0, 0, 0)
+    syscall(3, fd, 0, 0, 0, 0, 0)
+    rc = syscall(82, tmp_path, path, 0, 0, 0, 0)
+    if rc < 0
+        syscall(87, tmp_path, 0, 0, 0, 0, 0)
+        return rc
+    end
+    return total
+end

@@ -1,0 +1,8 @@
+#![loose]
+//==============================================================================
+// FONDI CORE CRYPTO COMPATIBILITY FACADE (utso/core/crypto.fd)
+// Delegates to the canonical standard library: utso/crypto/crypto.fd
+//WHY: Ensures zero duplication, zero broken algorithms, and single source of truth.
+//==============================================================================
+
+include "utso/crypto/crypto.fd"

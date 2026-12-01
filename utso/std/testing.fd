@@ -1,0 +1,72 @@
+//============================================================================
+//Fondi 0.0.01 Standard Library — Unit Testing & Assertion Harness
+//Module: utso/std/testing.fd
+//============================================================================
+////WHY: Deterministic pass/fail assertion tracking with structured diagnostics
+//and explicit [Io, Process] capability bounds.
+
+global g_std_test_passed = 0
+global g_std_test_failed = 0
+
+fn test_reset() -> i64
+    g_std_test_passed = 0
+    g_std_test_failed = 0
+    return 0
+end
+
+fn test_passed_count() -> i64
+    return g_std_test_passed
+end
+
+fn test_failed_count() -> i64
+    return g_std_test_failed
+end
+
+fn assert_true(cond: i64, label: str) -> i64 uses [Io, Process]
+    if cond != 0
+        g_std_test_passed = g_std_test_passed + 1
+        say "[PASS] " + label
+        return 1
+    end
+    g_std_test_failed = g_std_test_failed + 1
+    say "[FAIL] " + label + " (expected non-zero)"
+    return 0
+end
+
+fn assert_eq_i64(actual: i64, expected: i64, label: str) -> i64 uses [Io, Process]
+    if actual == expected
+        g_std_test_passed = g_std_test_passed + 1
+        say "[PASS] " + label + " == " + str(expected)
+        return 1
+    end
+    g_std_test_failed = g_std_test_failed + 1
+    say "[FAIL] " + label + ": actual=" + str(actual) + " expected=" + str(expected)
+    return 0
+end
+
+fn assert_eq_str(actual: str, expected: str, label: str) -> i64 uses [Io, Process]
+    if actual == expected
+        g_std_test_passed = g_std_test_passed + 1
+        say "[PASS] " + label
+        return 1
+    end
+    g_std_test_failed = g_std_test_failed + 1
+    say "[FAIL] " + label + ": actual='" + actual + "' expected='" + expected + "'"
+    return 0
+end
+
+fn test_summary() -> i64 uses [Io, Process]
+    say "=== Test Summary: " + str(g_std_test_passed) + " passed, " + str(g_std_test_failed) + " failed ==="
+    if g_std_test_failed > 0
+        return 1
+    end
+    return 0
+end
+
+fn test_finish_or_exit() -> i64 uses [Io, Process]
+    rc = test_summary()
+    if rc != 0
+        exit(1)
+    end
+    return 0
+end

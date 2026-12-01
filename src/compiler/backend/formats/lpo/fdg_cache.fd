@@ -1,0 +1,365 @@
+//==============================================================================
+// FONDI MERKLE SHA-256 ARTIFACT CACHE (fdg_cache.fd)
+// 100% Pure Fondi / Fondi | Zero C | Atomic Write-Temp-Rename + Self-Hash
+////WHY: Replaces legacy FNV-1a `.o`-only cache with cryptographic SHA-256
+//     `.fdg` caching across ALL Fondi output formats (ELF, PE, Mach-O, WASM,
+//     Shared, Obj, Bare-Metal):
+//     1. Merkle key hashes the compiler binary `/proc/self/exe` stat fingerprint,
+//        all driver compilation flags/targets/addresses, and full source bytes.
+//     2. Container ("FDG1", 140B header + raw artifact) validates both header
+//        key and payload SHA-256 digest before restoring; corrupt/tampered cache
+//        entries fail closed cleanly and recompile transparently.
+//     3. Direct ByteBuffer/mmap + Linux SYS_rename atomic swap guarantees zero
+//        half-written artifacts and millisecond overhead.
+//==============================================================================
+
+G_FDG_COMP_FP = ""
+
+fn fdg_ror32 x n
+    v = x & 4294967295
+    return ((v >> n) | (v << (32 - n))) & 4294967295
+
+fn fdg_sha256_block h w src_obj off
+    // Compresses one 64-byte block using reusable state h[0..7] and w[0..63].
+    // `src_obj` can be EITHER a Fondi string OR a raw pointer (`buf_ptr(b)`).
+    i = 0
+    while i < 16
+        b0 = mem_byte_read(src_obj, off + i * 4) & 255
+        b1 = mem_byte_read(src_obj, off + i * 4 + 1) & 255
+        b2 = mem_byte_read(src_obj, off + i * 4 + 2) & 255
+        b3 = mem_byte_read(src_obj, off + i * 4 + 3) & 255
+        list_set(w, i, ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & 4294967295)
+        i = i + 1
+    end
+    while i < 64
+        w15 = get(w, i - 15)
+        w2  = get(w, i - 2)
+        s0 = fdg_ror32(w15, 7) ^ fdg_ror32(w15, 18) ^ (w15 >> 3)
+        s1 = fdg_ror32(w2, 17) ^ fdg_ror32(w2, 19) ^ (w2 >> 10)
+        list_set(w, i, (get(w, i - 16) + s0 + get(w, i - 7) + s1) & 4294967295)
+        i = i + 1
+    end
+
+    a = get(h, 0)
+    b = get(h, 1)
+    c = get(h, 2)
+    d = get(h, 3)
+    e = get(h, 4)
+    f = get(h, 5)
+    g = get(h, 6)
+    hv = get(h, 7)
+
+    ks = [
+        1116352408, 1899447441, 3049323471, 3921009573,  961987163, 1508970993, 2453635748, 2870763221,
+        3624381080,  310598401,  607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+        3835390401, 4022224774,  264347078,  604807628,  770255983, 1249150122, 1555081692, 1996064986,
+        2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711,  113926993,  338241895,
+         666307205,  773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+        2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909,  275423344,
+         430227734,  506948616,  659060556,  883997877,  958139571, 1322822218, 1537002063, 1747873779,
+        1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298
+    ]
+
+    r = 0
+    while r < 64
+        s1 = fdg_ror32(e, 6) ^ fdg_ror32(e, 11) ^ fdg_ror32(e, 25)
+        ch = (e & f) ^ ((e ^ 4294967295) & g)
+        temp1 = (hv + s1 + ch + get(ks, r) + get(w, r)) & 4294967295
+        s0 = fdg_ror32(a, 2) ^ fdg_ror32(a, 13) ^ fdg_ror32(a, 22)
+        maj = (a & b) ^ (a & c) ^ (b & c)
+        temp2 = (s0 + maj) & 4294967295
+        hv = g
+        g = f
+        f = e
+        e = (d + temp1) & 4294967295
+        d = c
+        c = b
+        b = a
+        a = (temp1 + temp2) & 4294967295
+        r = r + 1
+    end
+
+    list_set(h, 0, (get(h, 0) + a) & 4294967295)
+    list_set(h, 1, (get(h, 1) + b) & 4294967295)
+    list_set(h, 2, (get(h, 2) + c) & 4294967295)
+    list_set(h, 3, (get(h, 3) + d) & 4294967295)
+    list_set(h, 4, (get(h, 4) + e) & 4294967295)
+    list_set(h, 5, (get(h, 5) + f) & 4294967295)
+    list_set(h, 6, (get(h, 6) + g) & 4294967295)
+    list_set(h, 7, (get(h, 7) + hv) & 4294967295)
+    return 0
+
+fn fdg_sha256_hex_generic src_obj start_off byte_len
+    // WHY: Computes lower-case 64-hex FIPS 180-4 SHA-256 directly over either a string
+    // or a raw buffer pointer [start_off .. start_off + byte_len) without creating large lists.
+    h = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]
+    w = list()
+    wi = 0
+    while wi < 64
+        push(w, 0)
+        wi = wi + 1
+    end
+
+    full_blocks = byte_len / 64
+    bi = 0
+    while bi < full_blocks
+        fdg_sha256_block(h, w, src_obj, start_off + bi * 64)
+        bi = bi + 1
+    end
+
+    // Assemble final 64B (or 128B) padded tail block in raw mmap-backed ByteBuffer
+    tail_buf = buf_new(128)
+    tp = buf_ptr(tail_buf)
+    rem_off = start_off + full_blocks * 64
+    rem_len = byte_len - full_blocks * 64
+    ri = 0
+    while ri < rem_len
+        mem_byte_write(tp, ri, mem_byte_read(src_obj, rem_off + ri) & 255)
+        ri = ri + 1
+    end
+    mem_byte_write(tp, rem_len, 128)
+    pad_len = 64
+    if rem_len + 1 + 8 > 64
+        pad_len = 128
+    end
+    zi = rem_len + 1
+    while zi < pad_len - 8
+        mem_byte_write(tp, zi, 0)
+        zi = zi + 1
+    end
+    bit_len = byte_len * 8
+    bi_o = 0
+    sh_b = 56
+    while sh_b >= 0
+        mem_byte_write(tp, (pad_len - 8) + bi_o, (bit_len >> sh_b) & 255)
+        sh_b = sh_b - 8
+        bi_o = bi_o + 1
+    end
+    fdg_sha256_block(h, w, tp, 0)
+    if pad_len == 128
+        fdg_sha256_block(h, w, tp, 64)
+    end
+    buf_free(tail_buf)
+
+    hex_digits = "0123456789abcdef"
+    out_hb = buf_new(64)
+    hi = 0
+    while hi < 8
+        word = get(h, hi) & 4294967295
+        sh = 28
+        while sh >= 0
+            nib = (word >> sh) & 15
+            buf_write_byte(out_hb, mem_byte_read(hex_digits, nib))
+            sh = sh - 4
+        end
+        hi = hi + 1
+    end
+    res_hex = buf_to_str(out_hb)
+    buf_free(out_hb)
+    return res_hex
+
+fn fdg_sha256_hex_str s
+    return fdg_sha256_hex_generic(s, 0, len(s))
+
+fn fdg_compiler_fingerprint
+    // WHY: Invalidates cached artifacts automatically whenever the host compiler
+    // binary changes (size + mtime from Linux stat("/proc/self/exe")).
+    if len(G_FDG_COMP_FP) > 0
+        return G_FDG_COMP_FP
+    end
+    st_buf = buf_new(160)
+    sz = 0
+    mt = 0
+    rc = syscall(4, "/proc/self/exe", buf_ptr(st_buf), 0, 0, 0, 0)
+    if rc == 0
+        st_p = buf_ptr(st_buf)
+        sz = mem_read(st_p, 48)
+        mt = mem_read(st_p, 88)
+    end
+    buf_free(st_buf)
+    G_FDG_COMP_FP = str(sz) + ":" + str(mt)
+    return G_FDG_COMP_FP
+
+fn fdg_compute_key_hex src_code target_arch opt_level emit_fmt mode_flags base_vaddr entry_sym
+    hdr = "FDG1|" + fdg_compiler_fingerprint() + "|" + str(target_arch) + "|" + str(opt_level) + "|" + str(emit_fmt) + "|" + str(mode_flags) + "|" + str(base_vaddr) + "|" + entry_sym + "|"
+    src_digest = fdg_sha256_hex_str(src_code)
+    return fdg_sha256_hex_str(hdr + src_digest)
+
+fn fdg_ensure_dir dir_path
+    if len(dir_path) == 0 return 0 end
+    // Create missing directories component-by-component cleanly via SYS_mkdir (83, mode 0755)
+    n = len(dir_path)
+    i = 1
+    while i <= n
+        if i == n or mem_byte_read(dir_path, i) == 47
+            sub_d = str_sub(dir_path, 0, i)
+            if len(sub_d) > 0
+                syscall(83, sub_d, 493, 0, 0, 0, 0)
+            end
+        end
+        i = i + 1
+    end
+    return 0
+
+fn fdg_read_fd_into_buf fd total_bytes
+    b = buf_new(total_bytes + 1)
+    p = buf_ptr(b)
+    got = 0
+    while got < total_bytes
+        r = syscall(0, fd, p + got, total_bytes - got, 0, 0, 0)
+        if r <= 0
+            buf_free(b)
+            return 0
+        end
+        got = got + r
+    end
+    return b
+
+fn fdg_write_ptr_atomic tmp_path final_path raw_ptr byte_len mode_bits
+    fd = syscall(2, tmp_path, 577, mode_bits, 0, 0, 0) // O_WRONLY|O_CREAT|O_TRUNC
+    if fd < 0 return 0 end
+    ok = 1
+    if byte_len > 0
+        rc = elf_write_fd_all(fd, raw_ptr, byte_len)
+        if rc < 0 ok = 0 end
+    end
+    syscall(3, fd, 0, 0, 0, 0, 0)
+    if ok == 0
+        syscall(87, tmp_path, 0, 0, 0, 0, 0)
+        return 0
+    end
+    syscall(90, tmp_path, mode_bits, 0, 0, 0, 0)
+    ren = syscall(82, tmp_path, final_path, 0, 0, 0, 0)
+    if ren < 0
+        syscall(87, tmp_path, 0, 0, 0, 0, 0)
+        return 0
+    end
+    return 1
+
+fn fdg_read_cache cache_path key_hex out_path emit_fmt
+    // WHY: Validates magic "FDG1", 64-hex key, payload length, AND payload SHA-256
+    // before atomically restoring the cached binary artifact to `out_path`.
+    if file_exists(cache_path) == 0 return 0 end
+    fd = syscall(2, cache_path, 0, 0, 0, 0, 0) // O_RDONLY
+    if fd < 0 return 0 end
+    st_b = buf_new(160)
+    fstat_rc = syscall(5, fd, buf_ptr(st_b), 0, 0, 0, 0) // SYS_fstat
+    f_sz = 0
+    if fstat_rc == 0
+        f_sz = mem_read(buf_ptr(st_b), 48)
+    end
+    buf_free(st_b)
+    if f_sz < 140
+        syscall(3, fd, 0, 0, 0, 0, 0)
+        return 0
+    end
+    c_buf = fdg_read_fd_into_buf(fd, f_sz)
+    syscall(3, fd, 0, 0, 0, 0, 0)
+    if c_buf == 0 return 0 end
+    cp = buf_ptr(c_buf)
+
+    if mem_byte_read(cp, 0) != 70 or mem_byte_read(cp, 1) != 68 or mem_byte_read(cp, 2) != 71 or mem_byte_read(cp, 3) != 49
+        buf_free(c_buf)
+        return 0
+    end
+    if len(key_hex) != 64
+        buf_free(c_buf)
+        return 0
+    end
+    ki = 0
+    while ki < 64
+        if (mem_byte_read(cp, 4 + ki) & 255) != (mem_byte_read(key_hex, ki) & 255)
+            buf_free(c_buf)
+            return 0
+        end
+        ki = ki + 1
+    end
+    plen = mem_read(cp, 68)
+    if plen <= 0 or 140 + plen != f_sz
+        buf_free(c_buf)
+        return 0
+    end
+
+    actual_pay_hex = fdg_sha256_hex_generic(cp, 140, plen)
+    pi = 0
+    while pi < 64
+        if (mem_byte_read(cp, 76 + pi) & 255) != (mem_byte_read(actual_pay_hex, pi) & 255)
+            buf_free(c_buf)
+            return 0
+        end
+        pi = pi + 1
+    end
+
+    mode_bits = 493 // 0755 for executables / shared libs
+    if emit_fmt == 11 // FORMAT_OBJ()
+        mode_bits = 420 // 0644
+    end
+    pid = syscall(39, 0, 0, 0, 0, 0, 0)
+    tmp_out = out_path + ".tmp." + str(pid)
+    ok = fdg_write_ptr_atomic(tmp_out, out_path, cp + 140, plen, mode_bits)
+    buf_free(c_buf)
+    if ok == 1
+        return plen
+    end
+    return 0
+
+fn fdg_write_cache cache_dir cache_path key_hex out_path
+    if file_exists(out_path) == 0 return 0 end
+    fdg_ensure_dir(cache_dir)
+    fd = syscall(2, out_path, 0, 0, 0, 0, 0)
+    if fd < 0 return 0 end
+    st_b = buf_new(160)
+    fstat_rc = syscall(5, fd, buf_ptr(st_b), 0, 0, 0, 0)
+    plen = 0
+    if fstat_rc == 0
+        plen = mem_read(buf_ptr(st_b), 48)
+    end
+    buf_free(st_b)
+    if plen <= 0
+        syscall(3, fd, 0, 0, 0, 0, 0)
+        return 0
+    end
+    pay_buf = fdg_read_fd_into_buf(fd, plen)
+    syscall(3, fd, 0, 0, 0, 0, 0)
+    if pay_buf == 0 return 0 end
+    pp = buf_ptr(pay_buf)
+
+    pay_hex = fdg_sha256_hex_generic(pp, 0, plen)
+    if len(key_hex) != 64 or len(pay_hex) != 64
+        buf_free(pay_buf)
+        return 0
+    end
+
+    c_buf = buf_new(140 + plen)
+    cp = buf_ptr(c_buf)
+    mem_byte_write(cp, 0, 70) // 'F'
+    mem_byte_write(cp, 1, 68) // 'D'
+    mem_byte_write(cp, 2, 71) // 'G'
+    mem_byte_write(cp, 3, 49) // '1'
+    ki = 0
+    while ki < 64
+        mem_byte_write(cp, 4 + ki, mem_byte_read(key_hex, ki) & 255)
+        ki = ki + 1
+    end
+    mem_write(cp, 68, plen)
+    pi = 0
+    while pi < 64
+        mem_byte_write(cp, 76 + pi, mem_byte_read(pay_hex, pi) & 255)
+        pi = pi + 1
+    end
+    oi = 0
+    while oi + 8 <= plen
+        mem_write(cp + 140, oi, mem_read(pp, oi))
+        oi = oi + 8
+    end
+    while oi < plen
+        mem_byte_write(cp + 140, oi, mem_byte_read(pp, oi))
+        oi = oi + 1
+    end
+    buf_free(pay_buf)
+
+    pid = syscall(39, 0, 0, 0, 0, 0, 0)
+    tmp_c = cache_path + ".tmp." + str(pid)
+    ok = fdg_write_ptr_atomic(tmp_c, cache_path, cp, 140 + plen, 420)
+    buf_free(c_buf)
+    return ok

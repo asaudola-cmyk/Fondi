@@ -1,0 +1,550 @@
+//============================================================================
+//Fondi 0.0.01 Standard Library — RFC 9106 Argon2id Key Derivation Function
+//Module: utso/std/argon2id.fd
+//============================================================================
+////WHY: Full RFC 9106 Argon2id KDF in pure Fondi: RFC 7693 Blake2b-64, variable-
+//length H' expansion, 1024-byte memory blocks, 8x16 Blake2b G round permutation,
+//data-independent pass-0 slice 0..1 addressing + data-dependent indexing, and
+//final XOR + H' tag output.
+
+//── 64-bit unsigned helpers (guaranteed logical shr via u64 params) ──────────
+
+fn _a2_rotr64_32(x: u64) -> u64
+    return (x >> 32) | (x << 32)
+end
+
+fn _a2_rotr64_24(x: u64) -> u64
+    return (x >> 24) | (x << 40)
+end
+
+fn _a2_rotr64_16(x: u64) -> u64
+    return (x >> 16) | (x << 48)
+end
+
+fn _a2_rotr64_63(x: u64) -> u64
+    return (x >> 63) | (x << 1)
+end
+
+fn _a2_mul_lo32_2(a: u64, b: u64) -> u64
+    alo: u64 = a & 0xffffffff
+    blo: u64 = b & 0xffffffff
+    prod: u64 = alo * blo
+    return prod << 1
+end
+
+fn _a2_load_le64(buf: i64, off: i64) -> u64
+    return mem_read(buf, off)
+end
+
+fn _a2_store_le64(buf: i64, off: i64, val: u64) -> i64
+    mem_write(buf, off, val)
+    return 0
+end
+
+fn _a2_pack_le64_from_list(bs: list, off: i64) -> u64
+    res: u64 = 0
+    i = 0
+    n = len(bs)
+    while i < 8
+        if off + i < n
+            bv: u64 = bs[off + i] & 255
+            res = res | (bv << (i * 8))
+        end
+        i = i + 1
+    end
+    return res
+end
+
+fn _a2_append_u32_le(dst: list, v: i64) -> i64
+    push(dst, v & 255)
+    push(dst, (v >> 8) & 255)
+    push(dst, (v >> 16) & 255)
+    push(dst, (v >> 24) & 255)
+    return 0
+end
+
+fn _a2_append_str_bytes(dst: list, s: str) -> i64
+    n = len(s)
+    i = 0
+    while i < n
+        push(dst, mem_byte_read(s, i) & 255)
+        i = i + 1
+    end
+    return 0
+end
+
+//── RFC 7693 Blake2b (unkeyed, 1 <= out_len <= 64) ───────────────────────────
+
+fn _a2_b2b_iv_get(idx: i64) -> u64
+    if idx == 0 return 0x6a09e667f3bcc908 end
+    if idx == 1 return 0xbb67ae8584caa73b end
+    if idx == 2 return 0x3c6ef372fe94f82b end
+    if idx == 3 return 0xa54ff53a5f1d36f1 end
+    if idx == 4 return 0x510e527fade682d1 end
+    if idx == 5 return 0x9b05688c2b3e6c1f end
+    if idx == 6 return 0x1f83d9abfb41bd6b end
+    return 0x5be0cd19137e2179
+end
+
+fn _a2_b2b_g(vp: i64, a: i64, b: i64, c: i64, d: i64, x: u64, y: u64) -> i64
+    va: u64 = mem_read(vp, a * 8)
+    vb: u64 = mem_read(vp, b * 8)
+    vc: u64 = mem_read(vp, c * 8)
+    vd: u64 = mem_read(vp, d * 8)
+
+    va = va + vb + x
+    vd = _a2_rotr64_32(vd ^ va)
+    vc = vc + vd
+    vb = _a2_rotr64_24(vb ^ vc)
+    va = va + vb + y
+    vd = _a2_rotr64_16(vd ^ va)
+    vc = vc + vd
+    vb = _a2_rotr64_63(vb ^ vc)
+
+    mem_write(vp, a * 8, va)
+    mem_write(vp, b * 8, vb)
+    mem_write(vp, c * 8, vc)
+    mem_write(vp, d * 8, vd)
+    return 0
+end
+
+fn _a2_b2b_compress(hp: i64, mp: i64, vp: i64, t_bytes: u64, is_last: i64) -> i64
+    sigma = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+        11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
+        7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
+        9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
+        2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
+        12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11,
+        13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
+        6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
+        10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0,
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3
+    ]
+    i = 0
+    while i < 8
+        mem_write(vp, i * 8, mem_read(hp, i * 8))
+        mem_write(vp, (i + 8) * 8, _a2_b2b_iv_get(i))
+        i = i + 1
+    end
+    v12: u64 = mem_read(vp, 12 * 8) ^ t_bytes
+    mem_write(vp, 12 * 8, v12)
+    if is_last != 0
+        v14: u64 = mem_read(vp, 14 * 8) ^ 0xffffffffffffffff
+        mem_write(vp, 14 * 8, v14)
+    end
+    r = 0
+    while r < 12
+        sb = r * 16
+        _a2_b2b_g(vp, 0, 4, 8, 12, mem_read(mp, sigma[sb + 0] * 8), mem_read(mp, sigma[sb + 1] * 8))
+        _a2_b2b_g(vp, 1, 5, 9, 13, mem_read(mp, sigma[sb + 2] * 8), mem_read(mp, sigma[sb + 3] * 8))
+        _a2_b2b_g(vp, 2, 6, 10, 14, mem_read(mp, sigma[sb + 4] * 8), mem_read(mp, sigma[sb + 5] * 8))
+        _a2_b2b_g(vp, 3, 7, 11, 15, mem_read(mp, sigma[sb + 6] * 8), mem_read(mp, sigma[sb + 7] * 8))
+        _a2_b2b_g(vp, 0, 5, 10, 15, mem_read(mp, sigma[sb + 8] * 8), mem_read(mp, sigma[sb + 9] * 8))
+        _a2_b2b_g(vp, 1, 6, 11, 12, mem_read(mp, sigma[sb + 10] * 8), mem_read(mp, sigma[sb + 11] * 8))
+        _a2_b2b_g(vp, 2, 7, 8, 13, mem_read(mp, sigma[sb + 12] * 8), mem_read(mp, sigma[sb + 13] * 8))
+        _a2_b2b_g(vp, 3, 4, 9, 14, mem_read(mp, sigma[sb + 14] * 8), mem_read(mp, sigma[sb + 15] * 8))
+        r = r + 1
+    end
+    i = 0
+    while i < 8
+        hi: u64 = mem_read(hp, i * 8) ^ mem_read(vp, i * 8) ^ mem_read(vp, (i + 8) * 8)
+        mem_write(hp, i * 8, hi)
+        i = i + 1
+    end
+    return 0
+end
+
+fn _a2_blake2b(out_len: i64, msg_bytes: list) -> list
+    // Workspace: ws(0..63)=hp, ws+64(0..127)=mp, ws+192(0..127)=vp (320B total)
+    ws = alloc(320)
+    i = 0
+    while i < 8
+        mem_write(ws, i * 8, _a2_b2b_iv_get(i))
+        i = i + 1
+    end
+    ol_u: u64 = out_len & 255
+    p0: u64 = mem_read(ws, 0) ^ (0x01010000 | ol_u)
+    mem_write(ws, 0, p0)
+
+    n = len(msg_bytes)
+    pos = 0
+    if n == 0
+        j = 0
+        while j < 16
+            mem_write(ws + 64, j * 8, 0)
+            j = j + 1
+        end
+        _a2_b2b_compress(ws, ws + 64, ws + 192, 0, 1)
+    else
+        while pos < n
+            rem = n - pos
+            take = 128
+            is_last = 0
+            if rem <= 128
+                take = rem
+                is_last = 1
+            end
+            j = 0
+            while j < 16
+                mem_write(ws + 64, j * 8, 0)
+                j = j + 1
+            end
+            k = 0
+            while k < take
+                mem_byte_write(ws + 64, k, msg_bytes[pos + k] & 255)
+                k = k + 1
+            end
+            pos = pos + take
+            t_u: u64 = pos
+            _a2_b2b_compress(ws, ws + 64, ws + 192, t_u, is_last)
+        end
+    end
+
+    out = list()
+    k = 0
+    while k < out_len
+        push(out, mem_byte_read(ws, k) & 255)
+        k = k + 1
+    end
+    free(ws)
+    return out
+end
+
+//── RFC 9106 Variable-Length Hash H'(X, tau) ─────────────────────────────────
+
+fn _a2_h_prime(tau: i64, x_bytes: list) -> list
+    inp = list()
+    _a2_append_u32_le(inp, tau)
+    i = 0
+    xn = len(x_bytes)
+    while i < xn
+        push(inp, x_bytes[i] & 255)
+        i = i + 1
+    end
+    if tau <= 64
+        return _a2_blake2b(tau, inp)
+    end
+    out = list()
+    v = _a2_blake2b(64, inp)
+    i = 0
+    while i < 32
+        push(out, v[i])
+        i = i + 1
+    end
+    r = ((tau + 31) / 32) - 2
+    iter = 2
+    while iter <= r
+        v = _a2_blake2b(64, v)
+        i = 0
+        while i < 32
+            push(out, v[i])
+            i = i + 1
+        end
+        iter = iter + 1
+    end
+    last_len = tau - (32 * r)
+    v_last = _a2_blake2b(last_len, v)
+    i = 0
+    while i < last_len
+        push(out, v_last[i])
+        i = i + 1
+    end
+    return out
+end
+
+//── RFC 9106 Argon2 Compression Permutation P & Block Mixing G(X, Y) ─────────
+
+fn _a2_gb(vp: i64, a: i64, b: i64, c: i64, d: i64) -> i64
+    va: u64 = mem_read(vp, a * 8)
+    vb: u64 = mem_read(vp, b * 8)
+    vc: u64 = mem_read(vp, c * 8)
+    vd: u64 = mem_read(vp, d * 8)
+
+    va = va + vb + _a2_mul_lo32_2(va, vb)
+    vd = _a2_rotr64_32(vd ^ va)
+    vc = vc + vd + _a2_mul_lo32_2(vc, vd)
+    vb = _a2_rotr64_24(vb ^ vc)
+    va = va + vb + _a2_mul_lo32_2(va, vb)
+    vd = _a2_rotr64_16(vd ^ va)
+    vc = vc + vd + _a2_mul_lo32_2(vc, vd)
+    vb = _a2_rotr64_63(vb ^ vc)
+
+    mem_write(vp, a * 8, va)
+    mem_write(vp, b * 8, vb)
+    mem_write(vp, c * 8, vc)
+    mem_write(vp, d * 8, vd)
+    return 0
+end
+
+fn _a2_perm_16(vp: i64) -> i64
+    _a2_gb(vp, 0, 4, 8, 12)
+    _a2_gb(vp, 1, 5, 9, 13)
+    _a2_gb(vp, 2, 6, 10, 14)
+    _a2_gb(vp, 3, 7, 11, 15)
+    _a2_gb(vp, 0, 5, 10, 15)
+    _a2_gb(vp, 1, 6, 11, 12)
+    _a2_gb(vp, 2, 7, 8, 13)
+    _a2_gb(vp, 3, 4, 9, 14)
+    return 0
+end
+
+fn _a2_compress_block(dst_p: i64, x_p: i64, y_p: i64, xor_dst: i64, ws_p: i64) -> i64
+    // ws_p: R(0..1023) + Q(1024..2047) + tmp16(2048..2175) = 2176B
+    i = 0
+    while i < 128
+        rv: u64 = mem_read(x_p, i * 8) ^ mem_read(y_p, i * 8)
+        mem_write(ws_p, i * 8, rv)
+        mem_write(ws_p + 1024, i * 8, rv)
+        i = i + 1
+    end
+
+    // Row-wise P on 8 rows of 16 u64 words
+    row = 0
+    while row < 8
+        row_off = row * 128
+        j = 0
+        while j < 16
+            mem_write(ws_p + 2048, j * 8, mem_read(ws_p + 1024, row_off + (j * 8)))
+            j = j + 1
+        end
+        _a2_perm_16(ws_p + 2048)
+        j = 0
+        while j < 16
+            mem_write(ws_p + 1024, row_off + (j * 8), mem_read(ws_p + 2048, j * 8))
+            j = j + 1
+        end
+        row = row + 1
+    end
+
+    // Column-wise P on 8 columns of 8 pairs of u64 words
+    col = 0
+    while col < 8
+        c_off = col * 16
+        r = 0
+        while r < 8
+            src_off = (r * 128) + c_off
+            mem_write(ws_p + 2048, (r * 2) * 8, mem_read(ws_p + 1024, src_off))
+            mem_write(ws_p + 2048, ((r * 2) + 1) * 8, mem_read(ws_p + 1024, src_off + 8))
+            r = r + 1
+        end
+        _a2_perm_16(ws_p + 2048)
+        r = 0
+        while r < 8
+            dst_off = (r * 128) + c_off
+            mem_write(ws_p + 1024, dst_off, mem_read(ws_p + 2048, (r * 2) * 8))
+            mem_write(ws_p + 1024, dst_off + 8, mem_read(ws_p + 2048, ((r * 2) + 1) * 8))
+            r = r + 1
+        end
+        col = col + 1
+    end
+
+    i = 0
+    while i < 128
+        zv: u64 = mem_read(ws_p + 1024, i * 8) ^ mem_read(ws_p, i * 8)
+        if xor_dst != 0
+            zv = zv ^ mem_read(dst_p, i * 8)
+        end
+        mem_write(dst_p, i * 8, zv)
+        i = i + 1
+    end
+    return 0
+end
+
+fn _a2_index_alpha(j1: u64, area_len: u64) -> i64
+    x: u64 = (j1 * j1) >> 32
+    y: u64 = (area_len * x) >> 32
+    res: u64 = area_len - 1 - y
+    return res
+end
+
+fn _a2_gen_addr_block(addr_p: i64, zero_p: i64, ws_p: i64, pass_r: i64, lane_l: i64, slice_s: i64, m_prime: i64, time_t: i64, ctr: i64) -> i64
+    // Input block for address generation (1024B zeroed except first 7 u64 words)
+    i = 0
+    while i < 128
+        mem_write(ws_p + 2176, i * 8, 0)
+        i = i + 1
+    end
+    mem_write(ws_p + 2176, 0, pass_r)
+    mem_write(ws_p + 2176, 8, lane_l)
+    mem_write(ws_p + 2176, 16, slice_s)
+    mem_write(ws_p + 2176, 24, m_prime)
+    mem_write(ws_p + 2176, 32, time_t)
+    mem_write(ws_p + 2176, 40, 2) // Argon2id type = 2
+    mem_write(ws_p + 2176, 48, ctr)
+    _a2_compress_block(ws_p + 3200, zero_p, ws_p + 2176, 0, ws_p)
+    _a2_compress_block(addr_p, zero_p, ws_p + 3200, 0, ws_p)
+    return 0
+end
+
+fn _a2_hex_nibble(n: i64) -> i64
+    v = n & 15
+    if v < 10
+        return 48 + v
+    end
+    return 87 + v
+end
+
+fn argon2id_hash_bytes(password: str, salt: str, time_cost: i64, mem_kib: i64, tag_len: i64) -> list
+    // WHY: RFC 9106 single-lane (p=1) Argon2id with minimum 8 KiB (4-slice aligned).
+    t = time_cost
+    if t < 1
+        t = 1
+    end
+    m = mem_kib
+    if m < 8
+        m = 8
+    end
+    tlen = tag_len
+    if tlen < 4
+        tlen = 32
+    end
+    seg_len = m / 4
+    m_prime = seg_len * 4
+
+    // Compute H_0 = Blake2b-64(p || tau || m || t || v=0x13 || y=2 || len(P) || P || len(S) || S || 0 || 0)
+    h0_in = list()
+    _a2_append_u32_le(h0_in, 1)
+    _a2_append_u32_le(h0_in, tlen)
+    _a2_append_u32_le(h0_in, m)
+    _a2_append_u32_le(h0_in, t)
+    _a2_append_u32_le(h0_in, 19)
+    _a2_append_u32_le(h0_in, 2)
+    _a2_append_u32_le(h0_in, len(password))
+    _a2_append_str_bytes(h0_in, password)
+    _a2_append_u32_le(h0_in, len(salt))
+    _a2_append_str_bytes(h0_in, salt)
+    _a2_append_u32_le(h0_in, 0)
+    _a2_append_u32_le(h0_in, 0)
+    h0 = _a2_blake2b(64, h0_in)
+
+    mem_p = alloc(m_prime * 1024)
+    // Scratch: ws(2176B) + addr_in(1024B) + addr_mid(1024B) + addr_out(1024B) + zero(1024B) = 6272B
+    ws_p = alloc(6272)
+    zi = 0
+    while zi < 128
+        mem_write(ws_p + 5248, zi * 8, 0)
+        zi = zi + 1
+    end
+
+    // Initial B[0] and B[1]
+    b0_seed = list()
+    b1_seed = list()
+    hi = 0
+    while hi < 64
+        push(b0_seed, h0[hi])
+        push(b1_seed, h0[hi])
+        hi = hi + 1
+    end
+    _a2_append_u32_le(b0_seed, 0)
+    _a2_append_u32_le(b0_seed, 0)
+    _a2_append_u32_le(b1_seed, 1)
+    _a2_append_u32_le(b1_seed, 0)
+
+    b0 = _a2_h_prime(1024, b0_seed)
+    b1 = _a2_h_prime(1024, b1_seed)
+    bi = 0
+    while bi < 1024
+        mem_byte_write(mem_p, bi, b0[bi] & 255)
+        mem_byte_write(mem_p, 1024 + bi, b1[bi] & 255)
+        bi = bi + 1
+    end
+
+    // Main Argon2id memory-mixing loop
+    pass_r = 0
+    while pass_r < t
+        slice_s = 0
+        while slice_s < 4
+            data_indep = 0
+            if pass_r == 0 and slice_s < 2
+                data_indep = 1
+            end
+            addr_ctr = 0
+            start_idx = 0
+            if pass_r == 0 and slice_s == 0
+                start_idx = 2
+                if data_indep == 1
+                    addr_ctr = 1
+                    _a2_gen_addr_block(ws_p + 4224, ws_p + 5248, ws_p, pass_r, 0, slice_s, m_prime, t, addr_ctr)
+                end
+            end
+            idx = start_idx
+            while idx < seg_len
+                cur_offset = (slice_s * seg_len) + idx
+                prev_offset = cur_offset - 1
+                if prev_offset < 0
+                    prev_offset = m_prime - 1
+                end
+                j1: u64 = 0
+                if data_indep == 1
+                    a_slot = cur_offset % 128
+                    if a_slot == 0 or addr_ctr == 0
+                        addr_ctr = addr_ctr + 1
+                        _a2_gen_addr_block(ws_p + 4224, ws_p + 5248, ws_p, pass_r, 0, slice_s, m_prime, t, addr_ctr)
+                    end
+                    aw: u64 = mem_read(ws_p + 4224, a_slot * 8)
+                    j1 = aw & 0xffffffff
+                else
+                    pw: u64 = mem_read(mem_p + (prev_offset * 1024), 0)
+                    j1 = pw & 0xffffffff
+                end
+
+                area_len = 0
+                start_pos = 0
+                if pass_r == 0
+                    area_len = cur_offset - 1
+                    start_pos = 0
+                else
+                    area_len = m_prime - seg_len + idx - 1
+                    start_pos = ((slice_s + 1) % 4) * seg_len
+                end
+                if area_len < 1
+                    area_len = 1
+                end
+                area_u: u64 = area_len
+                rel = _a2_index_alpha(j1, area_u)
+                ref_idx = (start_pos + rel) % m_prime
+
+                xor_flag = 0
+                if pass_r > 0
+                    xor_flag = 1
+                end
+                _a2_compress_block(mem_p + (cur_offset * 1024), mem_p + (prev_offset * 1024), mem_p + (ref_idx * 1024), xor_flag, ws_p)
+                idx = idx + 1
+            end
+            slice_s = slice_s + 1
+        end
+        pass_r = pass_r + 1
+    end
+
+    // Finalize: C = B[m_prime - 1], tag = H'(tag_len, C)
+    c_off = (m_prime - 1) * 1024
+    c_bytes = list()
+    ci = 0
+    while ci < 1024
+        push(c_bytes, mem_byte_read(mem_p, c_off + ci) & 255)
+        ci = ci + 1
+    end
+
+    free(ws_p)
+    free(mem_p)
+    return _a2_h_prime(tlen, c_bytes)
+end
+
+fn argon2id_hash_hex(password: str, salt: str, time_cost: i64, mem_kib: i64, tag_len: i64) -> str
+    tag = argon2id_hash_bytes(password, salt, time_cost, mem_kib, tag_len)
+    out = buf_new((len(tag) * 2) + 1)
+    i = 0
+    n = len(tag)
+    while i < n
+        b = tag[i] & 255
+        buf_write_byte(out, _a2_hex_nibble(b >> 4))
+        buf_write_byte(out, _a2_hex_nibble(b & 15))
+        i = i + 1
+    end
+    s = buf_to_str(out)
+    buf_free(out)
+    return s
+end

@@ -1,0 +1,129 @@
+{
+  "name": "fondi-language",
+  "displayName": "Fondi Language Support",
+  "description": "Language support for Fondi 0.0.01 (bilingual English and Bengali native systems programming language)",
+  "version": "0.0.1",
+  "publisher": "fondi-lang",
+  "author": {
+    "name": "Fondi Language Project",
+    "url": "https://github.com/asaudola-cmyk/Fondi"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/asaudola-cmyk/Fondi.git"
+  },
+  "homepage": "https://github.com/asaudola-cmyk/Fondi",
+  "license": "MIT",
+  "icon": "icons/icon.png",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets"
+  ],
+  "keywords": [
+    "fondi",
+    "ফন্দি",
+    "bengali",
+    "language",
+    "compiler",
+    "multilingual",
+    "systems"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:fondi"
+  ],
+  "contributes": {
+    "iconThemes": [
+      {
+        "id": "fondi-icons",
+        "label": "Fondi File Icons",
+        "path": "./icons/fondi-icon-theme.json"
+      }
+    ],
+    "languages": [
+      {
+        "id": "fondi",
+        "aliases": [
+          "Fondi",
+          "fondi",
+          "ফন্দি"
+        ],
+        "extensions": [
+          ".fd",
+          ".ফন্দি",
+          ".fondi"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "fondi",
+        "scopeName": "source.fondi",
+        "path": "./syntaxes/fondi.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "fondi",
+        "path": "./snippets/fondi.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "fondi.restartLsp",
+        "title": "Fondi: Restart Language Server (fondi-lsp)",
+        "category": "Fondi"
+      },
+      {
+        "command": "fondi.runFile",
+        "title": "Fondi: Compile & Run Active File",
+        "category": "Fondi"
+      },
+      {
+        "command": "fondi.buildFile",
+        "title": "Fondi: Build Executable Binary (fondic)",
+        "category": "Fondi"
+      },
+      {
+        "command": "fondi.formatFile",
+        "title": "Fondi: Format Active File (fondi-fmt)",
+        "category": "Fondi"
+      },
+      {
+        "command": "fondi.inspect",
+        "title": "Fondi: Open Binary Inspector (fondi-inspect)",
+        "category": "Fondi"
+      },
+      {
+        "command": "fondi.kavachCheck",
+        "title": "Fondi: Verify With Kavach (--kavach)",
+        "category": "Fondi"
+      },
+      {
+        "command": "fondi.proveFile",
+        "title": "Fondi: Static Refinement Proof (--prove)",
+        "category": "Fondi"
+      }
+    ],
+    "configuration": {
+      "type": "object",
+      "title": "Fondi Language Server",
+      "properties": {
+        "fondi.lsp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable Fondi Language Server (fondi-lsp) integration"
+        },
+        "fondi.lsp.path": {
+          "type": "string",
+          "default": "bin/fondi-lsp",
+          "description": "Path to the fondi-lsp executable"
+        }
+      }
+    }
+  }
+}

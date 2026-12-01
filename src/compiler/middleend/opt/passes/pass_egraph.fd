@@ -1,0 +1,427 @@
+//==============================================================================
+// FONDI E-GRAPH EQUALITY SATURATION PASS (pass_egraph.fd)
+// 100% Pure Fondi / Fondi | Zero C | Zero External Solvers
+////WHY: Performs bounded equality saturation (max_nodes = 512, max_iters = 6)
+//     per basic block over pure integer SSA arithmetic & bitwise DAGs:
+//     1. Commutative/associative congruence closure (hashconsing).
+//     2. Inverse & cancellation rewrites: (x ^ y) ^ y -> x, (x + y) - y -> x,
+//        (x - y) + y -> x, (x + c1) + c2 -> x + (c1 + c2), etc.
+//     3. Safe power-of-two mul -> shl strength reduction (1 <= k <= 62).
+//     4. Strictly skips float (f64) and string/dynamic values to preserve NaN
+//        and pointer/tag invariants.
+//==============================================================================
+
+include "src/compiler/middleend/ir/ir_function.fd"
+
+fn egraph_is_pure_int_op op
+    if op == OP_ADD or op == OP_SUB or op == OP_MUL or op == OP_AND or op == OP_OR or op == OP_XOR or op == OP_SHL or op == OP_SHR
+        return 1
+    end
+    return 0
+
+fn egraph_is_commutative op
+    if op == OP_ADD or op == OP_MUL or op == OP_AND or op == OP_OR or op == OP_XOR
+        return 1
+    end
+    return 0
+
+fn egraph_is_int_val v
+    if v == 0 return 0 end
+    vt = v.vtype
+    if vt == "f64" or vt == "float" or vt == "str" or vt == "string"
+        return 0
+    end
+    return 1
+
+fn egraph_pow2_exp n
+    if n <= 1 return 0 - 1 end
+    if (n & (n - 1)) != 0 return 0 - 1 end
+    k = 0
+    cur = n
+    while cur > 1
+        cur = cur / 2
+        k = k + 1
+    end
+    if k >= 1 and k <= 62
+        return k
+    end
+    return 0 - 1
+
+fn egraph_uf_find parents x
+    cur = x
+    while get(parents, cur) != cur
+        p = get(parents, cur)
+        gp = get(parents, p)
+        list_set(parents, cur, gp)
+        cur = p
+    end
+    return cur
+
+fn egraph_val_key v
+    if v == 0 return "null" end
+    if v.kind == VAL_KIND_CONST
+        return "C:" + str(v.const_val)
+    end
+    return "V:" + v.id
+
+fn egraph_intern_leaf ec_parents ec_best_val ec_is_const ec_const_val val_to_ec val_obj
+    // WHY: Maps any external or leaf SSAValue/constant to a canonical e-class id <= 511.
+    vk = egraph_val_key(val_obj)
+    if has_key(val_to_ec, vk) == 1
+        return egraph_uf_find(ec_parents, val_to_ec[vk])
+    end
+    nid = ec_parents.len()
+    if nid >= 512
+        return 0 - 1
+    end
+    push(ec_parents, nid)
+    push(ec_best_val, val_obj)
+    if val_obj.kind == VAL_KIND_CONST
+        push(ec_is_const, 1)
+        push(ec_const_val, val_obj.const_val)
+    else
+        push(ec_is_const, 0)
+        push(ec_const_val, 0)
+    end
+    val_to_ec[vk] = nid
+    return nid
+
+fn egraph_intern_const ec_parents ec_best_val ec_is_const ec_const_val val_to_ec cval vtype
+    cv = ssa_value_new_const(cval, vtype)
+    return egraph_intern_leaf(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, cv)
+
+fn egraph_union ec_parents ec_best_val ec_is_const ec_const_val a_in b_in
+    // WHY: Merges two e-classes while keeping constants as highest-priority canonical representatives
+    // and preserving earliest-defined SSAValue (lowest e-class id) for dominance safety.
+    a = egraph_uf_find(ec_parents, a_in)
+    b = egraph_uf_find(ec_parents, b_in)
+    if a == b return 0 end
+    if a < 0 or b < 0 return 0 end
+    winner = a
+    loser = b
+    if b < a
+        winner = b
+        loser = a
+    end
+    // Prefer known integer constant over computed non-constant value
+    if get(ec_is_const, loser) == 1 and get(ec_is_const, winner) == 0
+        list_set(ec_is_const, winner, 1)
+        list_set(ec_const_val, winner, get(ec_const_val, loser))
+        list_set(ec_best_val, winner, get(ec_best_val, loser))
+    end
+    list_set(ec_parents, loser, winner)
+    return 1
+
+fn egraph_node_sig op l_ec r_ec
+    a = l_ec
+    b = r_ec
+    if egraph_is_commutative(op) == 1 and b < a
+        tmp = a
+        a = b
+        b = tmp
+    end
+    return str(op) + "|" + str(a) + "|" + str(b)
+
+fn egraph_eval_const op l r
+    if op == OP_ADD return l + r end
+    if op == OP_SUB return l - r end
+    if op == OP_MUL return l * r end
+    if op == OP_AND return l & r end
+    if op == OP_OR return l | r end
+    if op == OP_XOR return l ^ r end
+    if op == OP_SHL
+        sh = r & 63
+        return l << sh
+    end
+    if op == OP_SHR
+        sh2 = r & 63
+        return l >> sh2
+    end
+    return 0
+
+fn egraph_run_block bb
+    // WHY: Saturates one basic block cleanly within bounded 512 e-nodes and 6 iterations.
+    if bb == 0 or bb.instructions.len() == 0 return 0 end
+
+    ec_parents = list()
+    ec_best_val = list()
+    ec_is_const = list()
+    ec_const_val = list()
+    val_to_ec = dict()
+
+    node_op = list()
+    node_l = list()
+    node_r = list()
+    node_ec = list()
+
+    tracked_idx = list()
+    tracked_ec = list()
+
+    ii = 0
+    ni_len = bb.instructions.len()
+    while ii < ni_len and ec_parents.len() < 480
+        inst = get(bb.instructions, ii)
+        if inst != 0 and inst.is_dead == 0 and inst.result != 0 and len(inst.operands) == 2
+            if egraph_is_pure_int_op(inst.op) == 1 and egraph_is_int_val(inst.result) == 1
+                l_v = get(inst.operands, 0)
+                r_v = get(inst.operands, 1)
+                if egraph_is_int_val(l_v) == 1 and egraph_is_int_val(r_v) == 1
+                    l_ec = egraph_intern_leaf(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, l_v)
+                    r_ec = egraph_intern_leaf(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, r_v)
+                    res_ec = egraph_intern_leaf(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, inst.result)
+                    if l_ec >= 0 and r_ec >= 0 and res_ec >= 0
+                        push(node_op, inst.op)
+                        push(node_l, l_ec)
+                        push(node_r, r_ec)
+                        push(node_ec, res_ec)
+                        push(tracked_idx, ii)
+                        push(tracked_ec, res_ec)
+                    end
+                end
+            end
+        end
+        ii = ii + 1
+    end
+
+    if node_op.len() == 0 return 0 end
+
+    // Bounded equality saturation loop (up to 6 iterations, bounded at 512 e-classes)
+    iter = 0
+    changed = 1
+    while changed == 1 and iter < 6
+        changed = 0
+        hmap = dict()
+        ni = 0
+        ncnt = node_op.len()
+        while ni < ncnt
+            op = get(node_op, ni)
+            l = egraph_uf_find(ec_parents, get(node_l, ni))
+            r = egraph_uf_find(ec_parents, get(node_r, ni))
+            ec = egraph_uf_find(ec_parents, get(node_ec, ni))
+            list_set(node_l, ni, l)
+            list_set(node_r, ni, r)
+            list_set(node_ec, ni, ec)
+
+            // 1. Congruence hashconsing (subsumes local commutative GVN)
+            sig = egraph_node_sig(op, l, r)
+            if has_key(hmap, sig) == 1
+                prev_ec = hmap[sig]
+                if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, prev_ec) == 1
+                    changed = 1
+                end
+            else
+                hmap[sig] = ec
+            end
+
+            ec = egraph_uf_find(ec_parents, ec)
+            lc_flag = get(ec_is_const, l)
+            rc_flag = get(ec_is_const, r)
+            lv = get(ec_const_val, l)
+            rv = get(ec_const_val, r)
+
+            // 2. Constant evaluation inside e-classes
+            if lc_flag == 1 and rc_flag == 1
+                cv = egraph_eval_const(op, lv, rv)
+                c_ec = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, cv, "i64_int")
+                if c_ec >= 0 and egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, c_ec) == 1
+                    changed = 1
+                end
+            end
+
+            // 3. Identity & absorbing laws (commutative pairs canonicalized so r holds constant)
+            if rc_flag == 1
+                if (op == OP_ADD or op == OP_SUB or op == OP_OR or op == OP_XOR or op == OP_SHL or op == OP_SHR) and rv == 0
+                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, l) == 1
+                        changed = 1
+                    end
+                elif op == OP_MUL and rv == 1
+                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, l) == 1
+                        changed = 1
+                    end
+                elif (op == OP_MUL or op == OP_AND) and rv == 0
+                    z_ec = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, 0, "i64_int")
+                    if z_ec >= 0 and egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, z_ec) == 1
+                        changed = 1
+                    end
+                elif op == OP_AND and rv == (0 - 1)
+                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, l) == 1
+                        changed = 1
+                    end
+                elif op == OP_OR and rv == (0 - 1)
+                    m_ec = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, 0 - 1, "i64_int")
+                    if m_ec >= 0 and egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, m_ec) == 1
+                        changed = 1
+                    end
+                end
+            end
+            if lc_flag == 1 and egraph_is_commutative(op) == 1
+                if (op == OP_ADD or op == OP_OR or op == OP_XOR) and lv == 0
+                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, r) == 1
+                        changed = 1
+                    end
+                elif op == OP_MUL and lv == 1
+                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, r) == 1
+                        changed = 1
+                    end
+                elif (op == OP_MUL or op == OP_AND) and lv == 0
+                    z_ec2 = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, 0, "i64_int")
+                    if z_ec2 >= 0 and egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, z_ec2) == 1
+                        changed = 1
+                    end
+                elif op == OP_AND and lv == (0 - 1)
+                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, r) == 1
+                        changed = 1
+                    end
+                end
+            end
+
+            // 4. Self-cancellation / idempotence
+            if l == r
+                if op == OP_SUB or op == OP_XOR
+                    z_ec3 = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, 0, "i64_int")
+                    if z_ec3 >= 0 and egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, z_ec3) == 1
+                        changed = 1
+                    end
+                elif op == OP_AND or op == OP_OR
+                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, l) == 1
+                        changed = 1
+                    end
+                end
+            end
+
+            // 5. Two-step inverse & associative constant rewrites across existing e-nodes
+            nj = 0
+            while nj < ncnt
+                inner_op = get(node_op, nj)
+                il = egraph_uf_find(ec_parents, get(node_l, nj))
+                ir = egraph_uf_find(ec_parents, get(node_r, nj))
+                iec = egraph_uf_find(ec_parents, get(node_ec, nj))
+                if iec == l
+                    if op == OP_XOR and inner_op == OP_XOR
+                        if ir == r
+                            if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, il) == 1 changed = 1 end
+                        elif il == r
+                            if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, ir) == 1 changed = 1 end
+                        end
+                    elif op == OP_SUB and inner_op == OP_ADD
+                        if ir == r
+                            if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, il) == 1 changed = 1 end
+                        elif il == r
+                            if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, ir) == 1 changed = 1 end
+                        end
+                    elif op == OP_ADD and inner_op == OP_SUB and ir == r
+                        if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, il) == 1 changed = 1 end
+                    elif rc_flag == 1 and inner_op == op and get(ec_is_const, ir) == 1 and egraph_is_commutative(op) == 1 and node_op.len() < 500
+                        // Associative constant folding: (x op c1) op c2 -> x op (c1 op c2)
+                        comb_c = egraph_eval_const(op, get(ec_const_val, ir), rv)
+                        comb_ec = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, comb_c, "i64_int")
+                        if comb_ec >= 0
+                            sig_f = egraph_node_sig(op, il, comb_ec)
+                            if has_key(hmap, sig_f) == 1
+                                if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, hmap[sig_f]) == 1
+                                    changed = 1
+                                end
+                            elif (op == OP_ADD and comb_c == 0) or (op == OP_XOR and comb_c == 0) or (op == OP_OR and comb_c == 0) or (op == OP_MUL and comb_c == 1)
+                                if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, il) == 1
+                                    changed = 1
+                                end
+                            elif (op == OP_MUL and comb_c == 0) or (op == OP_AND and comb_c == 0)
+                                zc_ec = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, 0, "i64_int")
+                                if zc_ec >= 0 and egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, zc_ec) == 1
+                                    changed = 1
+                                end
+                            end
+                        end
+                    end
+                elif iec == r and egraph_is_commutative(op) == 1
+                    if op == OP_XOR and inner_op == OP_XOR
+                        if ir == l
+                            if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, il) == 1 changed = 1 end
+                        elif il == l
+                            if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, ir) == 1 changed = 1 end
+                        end
+                    elif op == OP_ADD and inner_op == OP_SUB and ir == l
+                        if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, il) == 1 changed = 1 end
+                    end
+                end
+                nj = nj + 1
+            end
+
+            ni = ni + 1
+        end
+        iter = iter + 1
+    end
+
+    // Extract best representatives & strength-reduce x * (2^k) -> x << k cleanly
+    hits = 0
+    dead_indices = dict()
+    ti = 0
+    while ti < tracked_idx.len()
+        idx_i = get(tracked_idx, ti)
+        ec_i = egraph_uf_find(ec_parents, get(tracked_ec, ti))
+        inst_t = get(bb.instructions, idx_i)
+        best_v = get(ec_best_val, ec_i)
+        if best_v != 0 and best_v != inst_t.result
+            // Keep SSA value type matching for non-constant replacements to avoid typed vreg confusion
+            if best_v.kind == VAL_KIND_CONST or best_v.vtype == inst_t.result.vtype
+                ssa_value_replace_all_uses_with(inst_t.result, best_v)
+                ssa_instr_remove_from_operands_use_lists(inst_t)
+                inst_t.is_dead = 1
+                dead_indices[str(idx_i)] = 1
+                hits = hits + 1
+                ti = ti + 1
+                continue
+            end
+        end
+        // Strength reduction for remaining live OP_MUL x * (2^k) -> OP_SHL x, k (1 <= k <= 62)
+        if inst_t.is_dead == 0 and inst_t.op == OP_MUL and len(inst_t.operands) == 2
+            ml = get(inst_t.operands, 0)
+            mr = get(inst_t.operands, 1)
+            k_sh = 0 - 1
+            keep_x = 0
+            drop_c = 0
+            if mr.kind == VAL_KIND_CONST
+                k_sh = egraph_pow2_exp(mr.const_val)
+                keep_x = ml
+                drop_c = mr
+            elif ml.kind == VAL_KIND_CONST
+                k_sh = egraph_pow2_exp(ml.const_val)
+                keep_x = mr
+                drop_c = ml
+            end
+            if k_sh >= 1 and k_sh <= 62
+                sh_c = ssa_value_new_const(k_sh, "i64_int")
+                ssa_value_remove_use(drop_c, inst_t)
+                inst_t.op = OP_SHL
+                list_set(inst_t.operands, 0, keep_x)
+                list_set(inst_t.operands, 1, sh_c)
+                ssa_value_add_use(sh_c, inst_t)
+                hits = hits + 1
+            end
+        end
+        ti = ti + 1
+    end
+
+    if hits > 0 and len(dead_indices) > 0
+        kept = list()
+        ki = 0
+        while ki < bb.instructions.len()
+            if has_key(dead_indices, str(ki)) == 0
+                push(kept, get(bb.instructions, ki))
+            end
+            ki = ki + 1
+        end
+        bb.instructions = kept
+    end
+    return hits
+
+fn pass_egraph_run fn_obj
+    // WHY: Runs bounded E-Graph equality saturation across every basic block of fn_obj.
+    if fn_obj == 0 return 0 end
+    total_hits = 0
+    bi = 0
+    while bi < len(fn_obj.blocks)
+        total_hits = total_hits + egraph_run_block(get(fn_obj.blocks, bi))
+        bi = bi + 1
+    end
+    return total_hits

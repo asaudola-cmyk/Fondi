@@ -1,0 +1,7 @@
+#![loose]
+//==============================================================================
+// FONDI PRIMITIVE: CRYPTOGRAPHIC PRIMITIVES (utso/crypto.fd)
+// 100% Native Silicon Cryptography | NIST SHA-256, Ed25519, ChaCha20
+//==============================================================================
+
+include "utso/crypto/crypto.fd"

@@ -1,0 +1,77 @@
+//============================================================================
+//Fondi 0.0.01 Standard Library — Monotonic & Epoch Clocks + EINTR-Safe Sleep
+//Module: utso/std/time.fd
+//============================================================================
+////WHY: Direct Linux SYS_clock_gettime (228) and SYS_nanosleep (35) with
+//EINTR (-4) retry, zero libc dependencies, guarded by [Clock, Silicon].
+
+fn _time_clock_gettime_ns(clk_id: i64) -> i64 uses [Clock, Silicon]
+    ts = syscall(9, 0, 4096, 3, 34, -1, 0)
+    if ts <= 0
+        return 0
+    end
+    mem_write(ts, 0, 0)
+    mem_write(ts, 8, 0)
+    rc = syscall(228, clk_id, ts, 0, 0, 0, 0)
+    sec = mem_read(ts, 0)
+    nsec = mem_read(ts, 8)
+    syscall(11, ts, 4096, 0, 0, 0, 0)
+    if rc < 0
+        return 0
+    end
+    return (sec * 1000000000) + nsec
+end
+
+fn time_monotonic_ns() -> i64 uses [Clock, Silicon]
+    // CLOCK_MONOTONIC = 1
+    return _time_clock_gettime_ns(1)
+end
+
+fn time_epoch_ns() -> i64 uses [Clock, Silicon]
+    // CLOCK_REALTIME = 0
+    return _time_clock_gettime_ns(0)
+end
+
+fn time_epoch_ms() -> i64 uses [Clock, Silicon]
+    ns = _time_clock_gettime_ns(0)
+    return ns / 1000000
+end
+
+fn time_sleep_ns(ns: i64) -> i64 uses [Clock, Silicon]
+    if ns <= 0
+        return 0
+    end
+    sec = ns / 1000000000
+    rem_ns = ns % 1000000000
+    buf = syscall(9, 0, 4096, 3, 34, -1, 0)
+    if buf <= 0
+        return -1
+    end
+    mem_write(buf, 0, sec)
+    mem_write(buf, 8, rem_ns)
+    mem_write(buf, 16, 0)
+    mem_write(buf, 24, 0)
+    rc = syscall(35, buf, buf + 16, 0, 0, 0, 0)
+    while rc == -4
+        r_sec = mem_read(buf, 16)
+        r_nsec = mem_read(buf, 24)
+        if r_sec <= 0 and r_nsec <= 0
+            rc = 0
+            break
+        end
+        mem_write(buf, 0, r_sec)
+        mem_write(buf, 8, r_nsec)
+        mem_write(buf, 16, 0)
+        mem_write(buf, 24, 0)
+        rc = syscall(35, buf, buf + 16, 0, 0, 0, 0)
+    end
+    syscall(11, buf, 4096, 0, 0, 0, 0)
+    return rc
+end
+
+fn time_sleep_ms(ms: i64) -> i64 uses [Clock, Silicon]
+    if ms <= 0
+        return 0
+    end
+    return time_sleep_ns(ms * 1000000)
+end

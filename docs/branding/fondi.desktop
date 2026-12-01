@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Fondi REPL
+Name[bn]=ফন্দি REPL
+Comment=Interactive Read-Eval-Print Loop for Fondi 0.0.01
+Exec=fondi-repl
+Icon=text-x-fondi
+Terminal=true
+Categories=Development;IDE;
+MimeType=text/x-fondi;

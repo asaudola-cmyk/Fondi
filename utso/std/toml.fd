@@ -1,0 +1,347 @@
+//============================================================================
+//Fondi 0.0.01 Standard Library — Pure TOML Manifest Parser
+//Module: utso/std/toml.fd
+//============================================================================
+////WHY: Parses Fondi manifest files (`[section]`, `key = "val"`,
+//`key = ["a", "b"]`, `#` comments, integers, booleans) with zero dependencies.
+
+struct TomlDoc
+    td_keys: list
+    td_vals: list
+    td_is_list: list
+    td_lists: list
+    td_sections: list
+    td_err: str
+end
+
+fn _toml_doc_new() -> TomlDoc
+    d = TomlDoc()
+    d.td_keys = list()
+    d.td_vals = list()
+    d.td_is_list = list()
+    d.td_lists = list()
+    d.td_sections = list()
+    d.td_err = ""
+    return d
+end
+
+fn _toml_is_ws(c: i64) -> i64
+    if c == 32 or c == 9
+        return 1
+    end
+    return 0
+end
+
+fn _toml_skip_ws_inline(src: str, pos: i64, n: i64) -> i64
+    p = pos
+    while p < n and _toml_is_ws(mem_byte_read(src, p) & 255) == 1
+        p = p + 1
+    end
+    return p
+end
+
+fn _toml_skip_ws_and_comments(src: str, pos: i64, n: i64) -> i64
+    p = pos
+    while p < n
+        c = mem_byte_read(src, p) & 255
+        if c == 32 or c == 9 or c == 10 or c == 13
+            p = p + 1
+        elif c == 35
+            while p < n and (mem_byte_read(src, p) & 255) != 10
+                p = p + 1
+            end
+        else
+            break
+        end
+    end
+    return p
+end
+
+fn _toml_parse_str(src: str, pos_box: list, n: i64) -> str
+    p = pos_box[0]
+    if p >= n
+        list_set(pos_box, 1, 1)
+        return ""
+    end
+    q = mem_byte_read(src, p) & 255
+    if q != 34 and q != 39
+        list_set(pos_box, 1, 1)
+        return ""
+    end
+    p = p + 1
+    out = buf_new(32)
+    while p < n
+        c = mem_byte_read(src, p) & 255
+        if c == q
+            list_set(pos_box, 0, p + 1)
+            res = buf_to_str(out)
+            buf_free(out)
+            return res
+        end
+        if q == 34 and c == 92 and p + 1 < n
+            p = p + 1
+            esc = mem_byte_read(src, p) & 255
+            if esc == 110
+                buf_write_byte(out, 10)
+            elif esc == 114
+                buf_write_byte(out, 13)
+            elif esc == 116
+                buf_write_byte(out, 9)
+            else
+                buf_write_byte(out, esc)
+            end
+            p = p + 1
+        else
+            buf_write_byte(out, c)
+            p = p + 1
+        end
+    end
+    buf_free(out)
+    list_set(pos_box, 1, 1)
+    return ""
+end
+
+fn _toml_parse_bare(src: str, pos_box: list, n: i64) -> str
+    p = pos_box[0]
+    s = p
+    while p < n
+        c = mem_byte_read(src, p) & 255
+        if c == 10 or c == 13 or c == 35 or c == 44 or c == 93 or c == 61
+            break
+        end
+        p = p + 1
+    end
+    e = p
+    while e > s and _toml_is_ws(mem_byte_read(src, e - 1) & 255) == 1
+        e = e - 1
+    end
+    list_set(pos_box, 0, p)
+    return str_sub(src, s, e)
+end
+
+fn _toml_set_scalar(doc: TomlDoc, full_key: str, val: str) -> i64
+    i = 0
+    n = len(doc.td_keys)
+    while i < n
+        if doc.td_keys[i] == full_key
+            list_set(doc.td_vals, i, val)
+            list_set(doc.td_is_list, i, 0)
+            return 0
+        end
+        i = i + 1
+    end
+    push(doc.td_keys, full_key)
+    push(doc.td_vals, val)
+    push(doc.td_is_list, 0)
+    push(doc.td_lists, list())
+    return 0
+end
+
+fn _toml_set_list(doc: TomlDoc, full_key: str, items: list) -> i64
+    i = 0
+    n = len(doc.td_keys)
+    while i < n
+        if doc.td_keys[i] == full_key
+            list_set(doc.td_vals, i, "")
+            list_set(doc.td_is_list, i, 1)
+            list_set(doc.td_lists, i, items)
+            return 0
+        end
+        i = i + 1
+    end
+    push(doc.td_keys, full_key)
+    push(doc.td_vals, "")
+    push(doc.td_is_list, 1)
+    push(doc.td_lists, items)
+    return 0
+end
+
+fn toml_parse(src: str) -> TomlDoc
+    doc = _toml_doc_new()
+    n = len(src)
+    pos_box = [0, 0]
+    cur_sec = ""
+    while 1 == 1
+        p = _toml_skip_ws_and_comments(src, pos_box[0], n)
+        list_set(pos_box, 0, p)
+        if p >= n
+            break
+        end
+        c = mem_byte_read(src, p) & 255
+        if c == 91
+            // [section] or [[array_table]]
+            p = p + 1
+            if p < n and (mem_byte_read(src, p) & 255) == 91
+                p = p + 1
+            end
+            p = _toml_skip_ws_inline(src, p, n)
+            s_start = p
+            while p < n and (mem_byte_read(src, p) & 255) != 93 and (mem_byte_read(src, p) & 255) != 10
+                p = p + 1
+            end
+            if p >= n or (mem_byte_read(src, p) & 255) != 93
+                doc.td_err = "unterminated section header"
+                return doc
+            end
+            s_end = p
+            while s_end > s_start and _toml_is_ws(mem_byte_read(src, s_end - 1) & 255) == 1
+                s_end = s_end - 1
+            end
+            cur_sec = str_sub(src, s_start, s_end)
+            push(doc.td_sections, cur_sec)
+            p = p + 1
+            if p < n and (mem_byte_read(src, p) & 255) == 93
+                p = p + 1
+            end
+            while p < n and (mem_byte_read(src, p) & 255) != 10
+                p = p + 1
+            end
+            list_set(pos_box, 0, p)
+        else
+            // key = value
+            k = ""
+            if c == 34 or c == 39
+                list_set(pos_box, 1, 0)
+                k = _toml_parse_str(src, pos_box, n)
+                if pos_box[1] != 0
+                    doc.td_err = "invalid quoted key"
+                    return doc
+                end
+            else
+                k_start = p
+                while p < n
+                    kc = mem_byte_read(src, p) & 255
+                    if kc == 61 or kc == 10 or kc == 13
+                        break
+                    end
+                    p = p + 1
+                end
+                k_end = p
+                while k_end > k_start and _toml_is_ws(mem_byte_read(src, k_end - 1) & 255) == 1
+                    k_end = k_end - 1
+                end
+                k = str_sub(src, k_start, k_end)
+                list_set(pos_box, 0, p)
+            end
+            p = _toml_skip_ws_inline(src, pos_box[0], n)
+            if p >= n or (mem_byte_read(src, p) & 255) != 61
+                doc.td_err = "expected '=' after key '" + k + "'"
+                return doc
+            end
+            p = _toml_skip_ws_inline(src, p + 1, n)
+            list_set(pos_box, 0, p)
+            full_key = k
+            if len(cur_sec) > 0
+                full_key = cur_sec + "." + k
+            end
+            if p < n and (mem_byte_read(src, p) & 255) == 91
+                // Array: ["a", "b", ...]
+                list_set(pos_box, 0, p + 1)
+                arr = list()
+                while 1 == 1
+                    ap = _toml_skip_ws_and_comments(src, pos_box[0], n)
+                    list_set(pos_box, 0, ap)
+                    if ap >= n
+                        doc.td_err = "unterminated array for key '" + full_key + "'"
+                        return doc
+                    end
+                    ac = mem_byte_read(src, ap) & 255
+                    if ac == 93
+                        list_set(pos_box, 0, ap + 1)
+                        break
+                    end
+                    item = ""
+                    if ac == 34 or ac == 39
+                        list_set(pos_box, 1, 0)
+                        item = _toml_parse_str(src, pos_box, n)
+                        if pos_box[1] != 0
+                            doc.td_err = "invalid string element in array"
+                            return doc
+                        end
+                    else
+                        item = _toml_parse_bare(src, pos_box, n)
+                    end
+                    push(arr, item)
+                    ap = _toml_skip_ws_and_comments(src, pos_box[0], n)
+                    if ap < n and (mem_byte_read(src, ap) & 255) == 44
+                        list_set(pos_box, 0, ap + 1)
+                    elif ap < n and (mem_byte_read(src, ap) & 255) == 93
+                        list_set(pos_box, 0, ap + 1)
+                        break
+                    else
+                        list_set(pos_box, 0, ap)
+                    end
+                end
+                _toml_set_list(doc, full_key, arr)
+            elif p < n and ((mem_byte_read(src, p) & 255) == 34 or (mem_byte_read(src, p) & 255) == 39)
+                list_set(pos_box, 1, 0)
+                sv = _toml_parse_str(src, pos_box, n)
+                if pos_box[1] != 0
+                    doc.td_err = "unterminated string for key '" + full_key + "'"
+                    return doc
+                end
+                _toml_set_scalar(doc, full_key, sv)
+            else
+                bv = _toml_parse_bare(src, pos_box, n)
+                _toml_set_scalar(doc, full_key, bv)
+            end
+            // Consume rest of line (trailing whitespace / comment)
+            rp = pos_box[0]
+            while rp < n and (mem_byte_read(src, rp) & 255) != 10
+                rp = rp + 1
+            end
+            list_set(pos_box, 0, rp)
+        end
+    end
+    return doc
+end
+
+fn _toml_join_key(section: str, key: str) -> str
+    if len(section) == 0
+        return key
+    end
+    return section + "." + key
+end
+
+fn toml_has(doc: TomlDoc, section: str, key: str) -> i64
+    fk = _toml_join_key(section, key)
+    i = 0
+    n = len(doc.td_keys)
+    while i < n
+        if doc.td_keys[i] == fk
+            return 1
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+fn toml_get(doc: TomlDoc, section: str, key: str) -> str
+    fk = _toml_join_key(section, key)
+    i = 0
+    n = len(doc.td_keys)
+    while i < n
+        if doc.td_keys[i] == fk
+            return doc.td_vals[i]
+        end
+        i = i + 1
+    end
+    return ""
+end
+
+fn toml_get_list(doc: TomlDoc, section: str, key: str) -> list
+    fk = _toml_join_key(section, key)
+    i = 0
+    n = len(doc.td_keys)
+    while i < n
+        if doc.td_keys[i] == fk and doc.td_is_list[i] == 1
+            return doc.td_lists[i]
+        end
+        i = i + 1
+    end
+    return list()
+end
+
+fn toml_sections(doc: TomlDoc) -> list
+    return doc.td_sections
+end

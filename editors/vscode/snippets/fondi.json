@@ -1,0 +1,67 @@
+{
+  "Fondi Function": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:name}(${2:params}) -> ${3:i64}",
+      "    ${0:return 0}",
+      "end"
+    ],
+    "description": "Define a typed Fondi function"
+  },
+  "Fondi Capability Function": {
+    "prefix": "fnuses",
+    "body": [
+      "fn ${1:main}() -> i64 uses [${2:Io}]",
+      "    say \"${3:hello}\"",
+      "    return 0",
+      "end"
+    ],
+    "description": "Define a Fondi function with explicit Kavach 2.0 capability effects"
+  },
+  "Bengali Function": {
+    "prefix": "ফ",
+    "body": [
+      "ফ ${1:নাম}(${2:প্যারাম}) -> পূর্ণ৬৪",
+      "    ${0:ফেরত ০}",
+      "শেষ"
+    ],
+    "description": "Define a Bengali Fondi function"
+  },
+  "Fondi Zone": {
+    "prefix": "zone",
+    "body": [
+      "zone ${1:scratch} allocator ${2:bump}",
+      "    ${0}",
+      "end"
+    ],
+    "description": "Open a structured memory zone block"
+  },
+  "Fondi Table (SoA)": {
+    "prefix": "table",
+    "body": [
+      "table ${1:Records} [${2:64}]",
+      "    ${3:id}: u64",
+      "    ${4:value}: i64",
+      "end"
+    ],
+    "description": "Define a cache-aligned Structure-of-Arrays table"
+  },
+  "Fondi Extern": {
+    "prefix": "extern",
+    "body": [
+      "@extern(\"${1:C}\")",
+      "fn ${2:c_fn}(${3:arg: i64}) -> ${4:i64}"
+    ],
+    "description": "Declare an external C ABI function"
+  },
+  "Fondi Test": {
+    "prefix": "test",
+    "body": [
+      "fn main() -> i64 uses [Io]",
+      "    ${0:say \"PASS\"}",
+      "    return 0",
+      "end"
+    ],
+    "description": "Create a Fondi executable entry point"
+  }
+}

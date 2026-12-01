@@ -1,0 +1,164 @@
+#![loose]
+//==============================================================================
+//FONDI 2.0 REGRESSION SUITE 1: Bilingual .fd Frontend, Soft Keywords, Defer & Match
+//File: tests/test_fondi_frontend_bilingual.fd
+//==============================================================================
+
+import "utso/io"
+import "utso/string"
+
+global g_f1_pass = 0
+global g_f1_fail = 0
+
+fn f1_check cond msg
+    if cond == 1
+        g_f1_pass = g_f1_pass + 1
+        return 1
+    end
+    say "  FAIL [Fondi Frontend]: " + msg
+    g_f1_fail = g_f1_fail + 1
+    return 0
+end
+
+fn f1_resolve_compiler
+    if file_exists("bin/fondic") == 1
+        return "bin/fondic"
+    end
+    if file_exists("bin/fondic") == 1
+        return "bin/fondic"
+    end
+    return "bin/fondic"
+end
+
+fn f1_run_cmd cmd a1 a2 a3 a4
+    argv_p = syscall(9, 0, 64, 3, 34, -1, 0)
+    mem_word_write(argv_p, 0, cmd)
+    idx = 1
+    if len(a1) > 0
+        mem_word_write(argv_p, idx * 8, a1)
+        idx = idx + 1
+    end
+    if len(a2) > 0
+        mem_word_write(argv_p, idx * 8, a2)
+        idx = idx + 1
+    end
+    if len(a3) > 0
+        mem_word_write(argv_p, idx * 8, a3)
+        idx = idx + 1
+    end
+    if len(a4) > 0
+        mem_word_write(argv_p, idx * 8, a4)
+        idx = idx + 1
+    end
+    mem_word_write(argv_p, idx * 8, 0)
+
+    env_p = syscall(9, 0, 16, 3, 34, -1, 0)
+    mem_word_write(env_p, 0, 0)
+    st_p = syscall(9, 0, 8, 3, 34, -1, 0)
+    mem_word_write(st_p, 0, 0)
+
+    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0
+        nfd = syscall(2, "/dev/null", 2, 0, 0, 0, 0)
+        if nfd >= 0
+            syscall(33, nfd, 1, 0, 0, 0, 0)
+            syscall(33, nfd, 2, 0, 0, 0, 0)
+            syscall(3, nfd, 0, 0, 0, 0, 0)
+        end
+        syscall(59, cmd, argv_p, env_p, 0, 0, 0)
+        syscall(60, 127, 0, 0, 0, 0, 0)
+    end
+    syscall(61, pid, st_p, 0, 0, 0, 0)
+    raw = mem_word_read(st_p, 0)
+    sig = raw & 127
+    rc = 0
+    if sig != 0
+        rc = 128 + sig
+    else
+        rc = (raw / 256) % 256
+    end
+    syscall(11, argv_p, 64, 0, 0, 0, 0)
+    syscall(11, env_p, 16, 0, 0, 0, 0)
+    syscall(11, st_p, 8, 0, 0, 0, 0)
+    return rc
+end
+
+fn main
+    say "── Fondi Regression 1: Bilingual .fd Frontend, Soft Keywords, Defer & Match ──"
+    cc = f1_resolve_compiler()
+    pid = syscall(39, 0, 0, 0, 0, 0, 0)
+
+    // 1. Compile & run flagship Example 01 (bilingual Bengali + English .fd)
+    bin_ex1 = "/tmp/fondi_r1_ex1_" + str(pid) + ".bin"
+    rc1 = f1_run_cmd(cc, "examples/01_hello_bilingual.fd", "-O2", "-o", bin_ex1)
+    f1_check(rc1 == 0, "compile examples/01_hello_bilingual.fd")
+    if rc1 == 0
+        ex1_rc = f1_run_cmd(bin_ex1, "", "", "", "")
+        f1_check(ex1_rc == 0, "execute examples/01_hello_bilingual.fd")
+    end
+    syscall(87, bin_ex1, 0, 0, 0, 0, 0)
+
+    // 2. Bilingual soft keywords + string interpolation + scalar match + LIFO defer inside .fd
+    fd_src = "/tmp/fondi_r1_bilingual_" + str(pid) + ".fd"
+    fd_bin = "/tmp/fondi_r1_bilingual_" + str(pid) + ".bin"
+    log_path = "/tmp/fondi_r1_defer_" + str(pid) + ".txt"
+    prog = "fn trace_defer_lifo(out_box: list) -> i64\n"
+    prog = prog + "    defer push(out_box, 3)\n"
+    prog = prog + "    defer push(out_box, 2)\n"
+    prog = prog + "    defer push(out_box, 1)\n"
+    prog = prog + "    return 10\n"
+    prog = prog + "end\n"
+    prog = prog + "কাজ শ্রেণী(মান: পূর্ণ৬৪) -> পূর্ণ৬৪\n"
+    prog = prog + "    যদি মান < 0\n"
+    prog = prog + "        ফেরত 99\n"
+    prog = prog + "    শেষ\n"
+    prog = prog + "    match মান\n"
+    prog = prog + "        case 0 => return 100\n"
+    prog = prog + "        case 7 => return 777\n"
+    prog = prog + "        _ => return 42\n"
+    prog = prog + "    end\n"
+    prog = prog + "শেষ\n"
+    prog = prog + "fn main() -> i64 uses [Io]\n"
+    prog = prog + "    agent = \"ফন্দি\"\n"
+    prog = prog + "    tag = 777\n"
+    prog = prog + "    msg = \"hi {agent} #{tag}\"\n"
+    prog = prog + "    // Soft keywords used safely as identifiers in .fd syntax:\n"
+    prog = prog + "    signal = 12\n"
+    prog = prog + "    zone_tag = signal + 30\n"
+    prog = prog + "    xs = list()\n"
+    prog = prog + "    r = trace_defer_lifo(xs)\n"
+    prog = prog + "    if r != 10 or len(xs) != 3\n"
+    prog = prog + "        return 2\n"
+    prog = prog + "    end\n"
+    prog = prog + "    if get(xs, 0) != 1 or get(xs, 1) != 2 or get(xs, 2) != 3\n"
+    prog = prog + "        return 3\n"
+    prog = prog + "    end\n"
+    prog = prog + "    if শ্রেণী(7) != 777 or শ্রেণী(0) != 100 or শ্রেণী(9) != 42\n"
+    prog = prog + "        return 4\n"
+    prog = prog + "    end\n"
+    prog = prog + "    if zone_tag != 42 or msg != \"hi ফন্দি #777\"\n"
+    prog = prog + "        return 5\n"
+    prog = prog + "    end\n"
+    prog = prog + "    return 0\n"
+    prog = prog + "end\n"
+
+    file_write(fd_src, prog)
+    rc2 = f1_run_cmd(cc, fd_src, "-O2", "-o", fd_bin)
+    f1_check(rc2 == 0, "compile bilingual defer/match/interp .fd program")
+    if rc2 == 0
+        run2 = f1_run_cmd(fd_bin, "", "", "", "")
+        f1_check(run2 == 0, "run bilingual defer/match/interp .fd program")
+    end
+    syscall(87, fd_src, 0, 0, 0, 0, 0)
+    syscall(87, fd_bin, 0, 0, 0, 0, 0)
+    syscall(87, log_path, 0, 0, 0, 0, 0)
+
+    say "Results: " + str(g_f1_pass) + " passed, " + str(g_f1_fail) + " failed"
+    if g_f1_fail > 0
+        return 1
+    end
+    say "PASS: test_fondi_frontend_bilingual"
+    return 0
+end
+
+main()

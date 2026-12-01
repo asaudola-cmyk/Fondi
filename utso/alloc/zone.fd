@@ -1,0 +1,224 @@
+//==============================================================================
+//Fondi 0.0.01 Standard Library — Alloc Tier: Scoped Zone Bump Allocator
+//Module: utso/alloc/zone.fd
+//==============================================================================
+//WHY: High-throughput compiler passes, request handlers, and frame allocators
+//need O(1) 8-byte aligned bump allocation with deterministic O(1) scoped
+//rewind (`zone_mark_save` / `zone_rewind`) and zero per-object free overhead.
+//Chained `ZoneSlab` blocks guarantee existing pointers remain stable on growth.
+//==============================================================================
+
+struct ZoneSlab
+    slab_ptr
+    cap_bytes
+    used_bytes
+    base_offset
+    next_slab
+
+struct ZoneAllocator
+    slab_ptr
+    cap_bytes
+    used_bytes
+    mark_pos
+    head_slab
+    cur_slab
+
+//WHY: Isolate raw heap allocation inside a silicon-crowned boundary so strict
+//.fd provenance and mathematical memory conservation stay explicit.
+fn silicon_zone_alloc_raw(sz)
+    p = alloc(sz)
+    return p
+
+fn silicon_zone_free_raw(p)
+    if p != 0
+        free(p)
+    end
+    return 0
+
+fn zone_align8(n)
+    if n <= 0
+        return 8
+    end
+    rem = n % 8
+    if rem == 0
+        return n
+    end
+    return n + (8 - rem)
+
+fn zone_slab_new(cap_bytes, base_offset)
+    cap = zone_align8(cap_bytes)
+    mem = silicon_zone_alloc_raw(cap)
+    if mem == 0
+        return 0
+    end
+    s = ZoneSlab()
+    s.slab_ptr = mem
+    s.cap_bytes = cap
+    s.used_bytes = 0
+    s.base_offset = base_offset
+    s.next_slab = 0
+    return s
+
+//WHY: Allocates a ZoneAllocator backed by an initial contiguous slab.
+//Callers passing cap_bytes <= 0 receive a 4096-byte page default.
+fn zone_new(cap_bytes)
+    cap = cap_bytes
+    if cap <= 0
+        cap = 4096
+    end
+    cap = zone_align8(cap)
+    head = zone_slab_new(cap, 0)
+    if head == 0
+        return 0
+    end
+    z = ZoneAllocator()
+    z.slab_ptr = head.slab_ptr
+    z.cap_bytes = head.cap_bytes
+    z.used_bytes = 0
+    z.mark_pos = 0
+    z.head_slab = head
+    z.cur_slab = head
+    return z
+
+//WHY: Advances to an existing pre-allocated slab (from prior growth before a
+//rewind) or chains a new 2x-sized slab without moving earlier allocations.
+fn zone_grow_and_alloc(z: ZoneAllocator, sz)
+    cur: ZoneSlab = z.cur_slab
+    while cur.next_slab != 0
+        nxt: ZoneSlab = cur.next_slab
+        nxt.base_offset = cur.base_offset + cur.used_bytes
+        nxt.used_bytes = 0
+        cur = nxt
+        if sz <= cur.cap_bytes
+            cur.used_bytes = sz
+            z.cur_slab = cur
+            z.slab_ptr = cur.slab_ptr
+            z.cap_bytes = cur.cap_bytes
+            z.used_bytes = cur.base_offset + sz
+            return cur.slab_ptr
+        end
+    end
+
+    new_cap = cur.cap_bytes * 2
+    if new_cap < sz
+        new_cap = sz
+    end
+    new_base = cur.base_offset + cur.used_bytes
+    ns: ZoneSlab = zone_slab_new(new_cap, new_base)
+    if ns == 0
+        return 0
+    end
+    ns.used_bytes = sz
+    cur.next_slab = ns
+    z.cur_slab = ns
+    z.slab_ptr = ns.slab_ptr
+    z.cap_bytes = ns.cap_bytes
+    z.used_bytes = new_base + sz
+    return ns.slab_ptr
+
+//WHY: Dispenses an 8-byte aligned slice in O(1) on the fast path.
+fn zone_alloc(z: ZoneAllocator, sz_bytes)
+    if z == 0 or sz_bytes < 0
+        return 0
+    end
+    cur: ZoneSlab = z.cur_slab
+    if cur == 0
+        return 0
+    end
+    sz = zone_align8(sz_bytes)
+    if cur.used_bytes + sz <= cur.cap_bytes
+        ptr = cur.slab_ptr + cur.used_bytes
+        cur.used_bytes = cur.used_bytes + sz
+        z.used_bytes = cur.base_offset + cur.used_bytes
+        return ptr
+    end
+    return zone_grow_and_alloc(z, sz)
+
+//WHY: Captures a monotonic logical watermark for scoped sub-arena unwind.
+fn zone_mark_save(z: ZoneAllocator)
+    if z == 0
+        return 0
+    end
+    z.mark_pos = z.used_bytes
+    return z.mark_pos
+
+//WHY: Restores the bump cursor to a previously saved mark across chained slabs
+//while retaining already-mapped slabs for zero-syscall reuse.
+fn zone_rewind(z: ZoneAllocator, saved_mark)
+    if z == 0
+        return 0
+    end
+    m = saved_mark
+    if m < 0
+        m = 0
+    end
+    if m >= z.used_bytes
+        return z.used_bytes
+    end
+    s: ZoneSlab = z.head_slab
+    while s != 0
+        slab_end = s.base_offset + s.used_bytes
+        if m <= slab_end
+            s.used_bytes = m - s.base_offset
+            z.cur_slab = s
+            z.slab_ptr = s.slab_ptr
+            z.cap_bytes = s.cap_bytes
+            z.used_bytes = m
+            z.mark_pos = m
+            tail: ZoneSlab = s.next_slab
+            while tail != 0
+                tail.used_bytes = 0
+                tail = tail.next_slab
+            end
+            return m
+        end
+        s = s.next_slab
+    end
+    return z.used_bytes
+
+fn zone_reset_all(z: ZoneAllocator)
+    if z == 0
+        return 0
+    end
+    zone_rewind(z, 0)
+    return 1
+
+fn zone_used(z: ZoneAllocator)
+    if z == 0
+        return 0
+    end
+    return z.used_bytes
+
+fn zone_free(z: ZoneAllocator)
+    if z == 0
+        return 0
+    end
+    s: ZoneSlab = z.head_slab
+    while s != 0
+        nxt: ZoneSlab = s.next_slab
+        p = s.slab_ptr
+        if p != 0
+            silicon_zone_free_raw(p)
+            s.slab_ptr = 0
+        end
+        s.cap_bytes = 0
+        s.used_bytes = 0
+        s.base_offset = 0
+        s.next_slab = 0
+        s = nxt
+    end
+    z.head_slab = 0
+    z.cur_slab = 0
+    z.slab_ptr = 0
+    z.cap_bytes = 0
+    z.used_bytes = 0
+    z.mark_pos = 0
+    return 1
+
+//WHY: Thin wrappers over runtime native scoped arena watermarks.
+fn zone_native_mark()
+    return arena_mark()
+
+fn zone_native_reset(m)
+    arena_reset(m)
+    return 1

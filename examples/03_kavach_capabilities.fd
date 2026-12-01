@@ -1,0 +1,48 @@
+//============================================================================
+//Fondi 0.0.01 Flagship Example 03: Kavach Least-Privilege Capabilities
+//Demonstrates: Explicit `uses [...]` capability signatures (`Io`, `Clock`)
+//============================================================================
+
+//Pure domain computation: zero ambient I/O, filesystem, network, or clock access.
+fn compute_checksum(seed: i64, rounds: i64) -> i64 uses []
+    acc = seed
+    i = 1
+    while i <= rounds
+        acc = (acc * 31 + i) % 1000003
+        i = i + 1
+    end
+    return acc
+end
+
+//Clock-only helper: permitted to read monotonic/wall time, forbidden from I/O.
+fn sample_clock_ms() -> i64 uses [Clock]
+    return clock_ms()
+end
+
+//Io-only helper: permitted to emit console output, forbidden from Clock/Fs/Net.
+fn emit_report(checksum: i64, elapsed_ms: i64) -> i64 uses [Io]
+    say "Kavach capability audit: checksum={checksum}, elapsed_ms={elapsed_ms}"
+    return 0
+end
+
+//Composition root explicitly declares the union [Io, Clock] needed by its callees.
+fn main() -> i64 uses [Io, Clock]
+    t_start = sample_clock_ms()
+    checksum = compute_checksum(7, 1000)
+    t_end = sample_clock_ms()
+
+    elapsed = t_end - t_start
+    if elapsed < 0
+        elapsed = 0
+    end
+
+    emit_report(checksum, elapsed)
+
+    if checksum <= 0
+        say "ERROR: Invalid pure checksum"
+        return 1
+    end
+
+    say "PASS: 03_kavach_capabilities (Io + Clock isolated)"
+    return 0
+end

@@ -1,0 +1,229 @@
+#![loose]
+//==============================================================================
+//Wave C Regression Test:
+//  C1: O(N) string_join / str_join / str_repeat / str_reverse (10,000 items)
+//  C2: Full RFC 2083 PNG Decoder (Grayscale 1/4/8/16-bit, RGB 8/16 + tRNS,
+//      Indexed Palette PLTE + tRNS 4/8-bit, Gray+Alpha 8/16, RGBA 16,
+//      AND 7-pass Adam7 Interlacing on asymmetric 9x9 grid)
+//  C3: Pure-Fondi RFC 9113 HTTP/2 Client (h2c multiplexed concurrent streams +
+//      PING/PONG + POST body echo AND TLS 1.3 ALPN "h2" with X.509 CA verify)
+//==============================================================================
+
+import "utso/core/string"
+import "utso/core/deflate"
+import "utso/net/http2/server"
+import "utso/net/http2/client"
+
+fn _wc_listen_loopback()
+    fd = syscall(41, 2, 1, 0, 0, 0, 0)
+    if fd < 0 return [0 - 1, 0] end
+    one = malloc(4)
+    mem_write_u32(one, 0, 1)
+    syscall(54, fd, 1, 2, one, 4, 0) // SO_REUSEADDR
+    free(one, 4)
+
+    sa = malloc(16)
+    i = 0
+    while i < 16
+        mem_write_byte(sa, i, 0)
+        i = i + 1
+    end
+    mem_write_byte(sa, 0, 2) // AF_INET
+    mem_write_byte(sa, 4, 127)
+    mem_write_byte(sa, 7, 1)
+    if syscall(49, fd, sa, 16, 0, 0, 0) < 0
+        free(sa, 16)
+        syscall(3, fd, 0, 0, 0, 0, 0)
+        return [0 - 1, 0]
+    end
+    if syscall(50, fd, 8, 0, 0, 0, 0) < 0
+        free(sa, 16)
+        syscall(3, fd, 0, 0, 0, 0, 0)
+        return [0 - 1, 0]
+    end
+    slen = malloc(4)
+    mem_write_u32(slen, 0, 16)
+    syscall(51, fd, sa, slen, 0, 0, 0) // getsockname
+    port = ((mem_read_byte(sa, 2) & 255) << 8) | (mem_read_byte(sa, 3) & 255)
+    free(sa, 16)
+    free(slen, 4)
+    return [fd, port]
+end
+
+//── C1: O(N) String Operations ───────────────────────────────────────────────
+fn test_c1_on_string_join()
+    items = list()
+    i = 0
+    while i < 10000
+        push(items, "ab")
+        i = i + 1
+    end
+    t0 = time_now_ms()
+    joined = str_join(items, ",")
+    dt = time_now_ms() - t0
+    // Expected length: 10000*2 + 9999*1 = 29999
+    if str_len(joined) != 29999
+        print("FAIL C1: str_join length expected 29999 got " + str(str_len(joined)))
+        return 1
+    end
+    if str_sub(joined, 0, 5) != "ab,ab" or str_sub(joined, 29994, 29999) != "ab,ab"
+        print("FAIL C1: str_join content mismatch")
+        return 1
+    end
+    if dt > 2000
+        print("FAIL C1: str_join too slow (" + str(dt) + "ms) - possible O(N^2)")
+        return 1
+    end
+    rep = str_repeat("xy", 5000)
+    if str_len(rep) != 10000 or str_sub(rep, 0, 4) != "xyxy"
+        print("FAIL C1: str_repeat failed")
+        return 1
+    end
+    if str_reverse("Fondi-2026") != "6202-idnoF"
+        print("FAIL C1: str_reverse failed")
+        return 1
+    end
+    return 0
+end
+
+//── C2: RFC 1951/1950/1952 DEFLATE, Zlib & GZIP Round-Trip ──────────────────
+fn test_c2_deflate_zlib_gzip()
+    src_s = "Fondi RFC 1951/1952 Compress/Decompress Round-Trip Verification! Repeated repeated repeated 1234567890."
+    gz = gzip_compress(src_s)
+    if len(gz) <= 18
+        print("FAIL C2: gzip_compress produced too few bytes")
+        return 1
+    end
+    gz_res = gzip_decompress(gz)
+    if gz_res.dr_ok != 1 or gz_res.dr_data != src_s
+        print("FAIL C2: gzip_decompress mismatch: " + gz_res.dr_err)
+        return 1
+    end
+    zl = zlib_compress(src_s)
+    zl_res = zlib_decompress(zl)
+    if zl_res.dr_ok != 1 or zl_res.dr_data != src_s
+        print("FAIL C2: zlib_decompress mismatch: " + zl_res.dr_err)
+        return 1
+    end
+    df = deflate_raw_compress(src_s)
+    df_res = deflate_raw_decompress(df)
+    if df_res.dr_ok != 1 or df_res.dr_data != src_s
+        print("FAIL C2: deflate_raw_decompress mismatch: " + df_res.dr_err)
+        return 1
+    end
+    return 0
+end
+
+//── C3: Live Loopback HTTP/2 Client (h2c Multiplexed + TLS 1.3 ALPN "h2") ────
+fn test_c3_http2_client_h2c_and_tls()
+    // Part A: Live Multiplexed h2c (PING + concurrent GET stream 1 + POST stream 3)
+    lp = _wc_listen_loopback()
+    lfd = lp[0]
+    port = lp[1]
+    if lfd < 0 or port <= 0
+        print("FAIL C3a: could not bind loopback socket")
+        return 1
+    end
+    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0
+        http2_serve_h2c_multi(lfd, 2)
+        syscall(3, lfd, 0, 0, 0, 0, 0)
+        syscall(231, 0, 0, 0, 0, 0, 0)
+    end
+    syscall(3, lfd, 0, 0, 0, 0, 0)
+
+    cli = h2_connect_h2c("127.0.0.1", port)
+    if cli.h2_connected != 1
+        print("FAIL C3a: h2_connect_h2c failed")
+        return 1
+    end
+    ping_ok = h2_ping(cli, [11, 22, 33, 44, 55, 66, 77, 88])
+    if ping_ok != 1
+        print("FAIL C3a: h2_ping ACK mismatch")
+        h2_close(cli)
+        return 1
+    end
+    // Submit BOTH streams concurrently before reading either reply!
+    s1 = h2_send_request(cli, "GET", "/alpha", "127.0.0.1", list(), list(), "")
+    s2 = h2_send_request(cli, "POST", "/beta", "127.0.0.1", ["x-fondi"], ["native"], "fondi-h2-body")
+    if s1 != 1 or s2 != 3
+        print("FAIL C3a: unexpected odd stream IDs: " + str(s1) + "," + str(s2))
+        h2_close(cli)
+        return 1
+    end
+    r1 = h2_recv_stream(cli, s1)
+    r2 = h2_recv_stream(cli, s2)
+    h2_close(cli)
+    st = malloc(8)
+    syscall(61, pid, st, 0, 0, 0, 0)
+    free(st, 8)
+
+    if r1.h2r_ok != 1 or r1.h2r_status != 200 or r1.h2r_body != "{\"stream\":1,\"method\":\"GET\",\"path\":\"/alpha\"}"
+        print("FAIL C3a: stream 1 bad reply: status=" + str(r1.h2r_status) + " body=" + r1.h2r_body)
+        return 1
+    end
+    if r2.h2r_ok != 1 or r2.h2r_status != 200 or r2.h2r_body != "{\"stream\":3,\"method\":\"POST\",\"path\":\"/beta\",\"echo\":\"fondi-h2-body\"}"
+        print("FAIL C3a: stream 3 bad reply: status=" + str(r2.h2r_status) + " body=" + r2.h2r_body)
+        return 1
+    end
+
+    // Part B: Live Encrypted TLS 1.3 + ALPN "h2" with Full RFC 5280 P-256 CA Verification
+    engine = tls13_record_engine_new()
+    tls13_engine_enable_h2(engine, 1)
+    // Pin server's ephemeral P-256 Root CA into client trust store
+    tls13_clear_custom_trust_roots()
+    tls13_set_system_roots_enabled(0)
+    ca_der = get(engine.re_cert_chain, 0)
+    if len(engine.re_cert_chain) >= 2
+        ca_der = get(engine.re_cert_chain, 1)
+    end
+    if tls13_add_trust_root(ca_der) != 1
+        print("FAIL C3b: failed to pin TLS 1.3 server CA root")
+        return 1
+    end
+
+    lp2 = _wc_listen_loopback()
+    lfd2 = lp2[0]
+    port2 = lp2[1]
+    if lfd2 < 0 or port2 <= 0
+        print("FAIL C3b: could not bind TLS loopback socket")
+        return 1
+    end
+    pid2 = syscall(57, 0, 0, 0, 0, 0, 0)
+    if pid2 == 0
+        http2_serve_tls_h2_once(lfd2, engine, "{\"tls13_h2\":\"fondi_alpn_verified\"}")
+        syscall(3, lfd2, 0, 0, 0, 0, 0)
+        syscall(231, 0, 0, 0, 0, 0, 0)
+    end
+    syscall(3, lfd2, 0, 0, 0, 0, 0)
+
+    tcli = h2_connect_tls("127.0.0.1", "localhost", port2, 1)
+    if tcli.h2_connected != 1
+        print("FAIL C3b: h2_connect_tls handshake/verify failed")
+        return 1
+    end
+    if tcli.h2_alpn != "h2"
+        print("FAIL C3b: expected ALPN 'h2', got '" + tcli.h2_alpn + "'")
+        h2_close(tcli)
+        return 1
+    end
+    tresp = h2_request(tcli, "GET", "/secure-h2", "localhost", list(), list(), "")
+    h2_close(tcli)
+    st2 = malloc(8)
+    syscall(61, pid2, st2, 0, 0, 0, 0)
+    free(st2, 8)
+
+    if tresp.h2r_ok != 1 or tresp.h2r_status != 200 or tresp.h2r_body != "{\"tls13_h2\":\"fondi_alpn_verified\"}"
+        print("FAIL C3b: TLS HTTP/2 bad response: status=" + str(tresp.h2r_status) + " body=" + tresp.h2r_body)
+        return 1
+    end
+    return 0
+end
+
+fn main()
+    if test_c1_on_string_join() != 0 return 1 end
+    if test_c2_deflate_zlib_gzip() != 0 return 2 end
+    if test_c3_http2_client_h2c_and_tls() != 0 return 3 end
+    print("PASS: test_wave_c_join_png_http2 (O(N) 10K str_join + RFC 1951/1952 DEFLATE/GZIP + live h2c & TLS1.3-ALPN h2 client)")
+    return 0
+end

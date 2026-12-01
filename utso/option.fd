@@ -1,0 +1,6 @@
+//==============================================================================
+// FONDI PRIMITIVE: OPTION MONAD & TAGGED UNION (utso/option.fd)
+// 100% Pure Silicon Machine Code | Some(v) / None Type Safety
+//==============================================================================
+
+include "utso/core/option.fd"

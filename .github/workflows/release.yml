@@ -1,0 +1,48 @@
+name: Fondi 0.0.01 Manual Release Packaging
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach artifacts to (remains manual-only)"
+        required: true
+        default: "v0.0.01"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release-bundles:
+    name: "Build Deterministic Release Archives (Manual Dispatch Only)"
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Packaging Utilities
+        run: sudo apt-get update && sudo apt-get install -y zip
+
+      - name: Run 3-Stage Deterministic -O2 Bootstrap & Build All Archives
+        run: |
+          chmod +x src/boot/fondi-seed
+          ./src/boot/fondi-seed src/compiler/driver_cli.fd -o /tmp/s1 && chmod +x /tmp/s1
+          /tmp/s1 src/compiler/driver_cli.fd -O2 -o /tmp/s2 && chmod +x /tmp/s2
+          /tmp/s2 src/compiler/driver_cli.fd -O2 -o /tmp/s3 && chmod +x /tmp/s3
+          cmp /tmp/s2 /tmp/s3
+          mkdir -p bin dist
+          cp /tmp/s3 bin/fondic && chmod +x bin/fondic
+          make release
+          (cd dist && sha256sum fondi-0.0.01-* fondi-language-0.0.1.vsix fondi_kernel.bin > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: fondi-0.0.01-release-bundles
+          path: |
+            dist/fondi-0.0.01-linux-x86_64.tar.gz
+            dist/fondi-0.0.01-windows-x86_64.zip
+            dist/fondi-language-0.0.1.vsix
+            dist/fondi_kernel.bin
+            dist/SHA256SUMS.txt

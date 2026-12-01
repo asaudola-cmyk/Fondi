@@ -1,0 +1,57 @@
+//============================================================================
+//Fondi 0.0.01 Flagship Example 06: BLAKE3 + SwissMap + SsoString
+//Demonstrates: `std/blake3`, `alloc/map_swiss`, `alloc/string_sso`
+//============================================================================
+
+import "std/blake3"
+import "alloc/map_swiss"
+import "alloc/string_sso"
+
+fn main() -> i64
+    // 1. Official BLAKE3 test vector for ASCII "abc"
+    digest = blake3_hex("abc")
+    expected = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    if digest != expected
+        say "ERROR: BLAKE3(\"abc\") mismatch: got {digest}"
+        return 1
+    end
+
+    // 2. Small-String Optimization (<= 23 bytes inline vs > 23 bytes heap)
+    short_key = sso_from_str("abc")
+    long_digest = sso_from_str(digest)
+    is_short_inline = sso_is_inline(short_key)
+    is_long_inline = sso_is_inline(long_digest)
+    short_len = sso_len(short_key)
+    long_len = sso_len(long_digest)
+
+    if is_short_inline != 1 or is_long_inline != 0 or short_len != 3 or long_len != 64
+        sso_free(short_key)
+        sso_free(long_digest)
+        say "ERROR: SsoString storage invariant failed"
+        return 1
+    end
+
+    // 3. SwissTable open-addressed hash map lookup
+    index_map = swiss_new(16)
+    key_abc = sso_to_str(short_key)
+    key_hex = sso_to_str(long_digest)
+    swiss_put(index_map, key_abc, 101)
+    swiss_put(index_map, key_hex, 202)
+
+    got_abc = swiss_get_or(index_map, "abc", 0)
+    got_hex = swiss_get_or(index_map, expected, 0)
+    map_count = swiss_len(index_map)
+
+    sso_free(short_key)
+    sso_free(long_digest)
+    swiss_free(index_map)
+
+    if got_abc != 101 or got_hex != 202 or map_count != 2
+        say "ERROR: SwissMap lookup invariant failed"
+        return 1
+    end
+
+    say "blake3(\"abc\") = {digest}"
+    say "PASS: 06_blake3_and_swiss_map (inline={is_short_inline}, heap_digest={long_len}B, map_len={map_count}, v1={got_abc}, v2={got_hex})"
+    return 0
+end

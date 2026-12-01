@@ -1,0 +1,112 @@
+//============================================================================
+//Fondi 0.0.01 Standard Library — Direct Kernel Standard I/O
+//Module: utso/std/io.fd
+//============================================================================
+////WHY: Provides EINTR-safe, short-write-safe stdout/stderr/fd output without
+//libc stdio buffering, guarded by Kavach [Io, Silicon] capabilities.
+
+fn fd_write_all(fd: i64, ptr: i64, length: i64) -> i64 uses [Io, Silicon]
+    // WHY: Retries partial writes and EINTR (-4) until all bytes are flushed.
+    if fd < 0 or ptr == 0 or length <= 0
+        return 0
+    end
+    written = 0
+    while written < length
+        n = syscall(1, fd, ptr + written, length - written, 0, 0, 0)
+        if n == -4
+            continue
+        end
+        if n <= 0
+            return -1
+        end
+        written = written + n
+    end
+    return written
+end
+
+fn fd_write_str(fd: i64, s: str) -> i64 uses [Io, Silicon]
+    n = len(s)
+    if n == 0
+        return 0
+    end
+    written = 0
+    while written < n
+        // WHY: Passing slice/offset directly avoids aliasing raw string header.
+        chunk = s
+        if written > 0
+            chunk = str_sub(s, written, n)
+        end
+        w = syscall(1, fd, chunk, len(chunk), 0, 0, 0)
+        if w == -4
+            continue
+        end
+        if w <= 0
+            return -1
+        end
+        written = written + w
+    end
+    return written
+end
+
+fn fd_print(s: str) -> i64 uses [Io, Silicon]
+    return fd_write_str(1, s)
+end
+
+fn fd_println(s: str) -> i64 uses [Io, Silicon]
+    r1 = fd_write_str(1, s)
+    if r1 < 0
+        return r1
+    end
+    r2 = fd_write_str(1, "\n")
+    if r2 < 0
+        return r2
+    end
+    return r1 + r2
+end
+
+fn fd_eprint(s: str) -> i64 uses [Io, Silicon]
+    return fd_write_str(2, s)
+end
+
+fn fd_eprintln(s: str) -> i64 uses [Io, Silicon]
+    r1 = fd_write_str(2, s)
+    if r1 < 0
+        return r1
+    end
+    r2 = fd_write_str(2, "\n")
+    if r2 < 0
+        return r2
+    end
+    return r1 + r2
+end
+
+fn fd_read_all(fd: i64, max_bytes: i64) -> str uses [Io, Silicon]
+    if fd < 0 or max_bytes <= 0
+        return ""
+    end
+    tmp = syscall(9, 0, 4096, 3, 34, -1, 0)
+    if tmp <= 0
+        return ""
+    end
+    out = buf_new(4096)
+    total = 0
+    while total < max_bytes
+        want = max_bytes - total
+        if want > 4096
+            want = 4096
+        end
+        nr = syscall(0, fd, tmp, want, 0, 0, 0)
+        if nr == -4
+            continue
+        end
+        if nr <= 0
+            break
+        end
+        buf_write_mem(out, tmp, nr)
+        total = total + nr
+    end
+    syscall(11, tmp, 4096, 0, 0, 0, 0)
+    res = buf_to_str(out)
+    buf_free(out)
+    return res
+end

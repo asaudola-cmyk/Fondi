@@ -1,0 +1,28 @@
+// utso/core/version.fd — Fondi 0.0.01 Version Information
+
+VERSION_NAME     = "0.0.01"
+VERSION_CODE     = "0.0.01"
+CODENAME         = "Fondi 0.0.01"
+RUNTIME_VERSION  = "0.0.01"
+RUNTIME_ENGINE   = "fondic"
+LANGUAGE         = "Fondi"
+AUTHOR           = "Fondi Language Project"
+LICENSE          = "MIT"
+UNICODE_SUPPORT  = 1
+GLOBAL_STANDARD  = 1
+
+fn version_string() -> string
+    return LANGUAGE + " " + VERSION_NAME + " (" + CODENAME + ")"
+end
+
+fn runtime_string() -> string
+    return RUNTIME_ENGINE + " " + RUNTIME_VERSION + " (Native Toolchain)"
+end
+
+fn print_version_info() -> i64 uses [Io]
+    say "Fondi 0.0.01"
+    say "Runtime: fondic 0.0.01 (Native Toolchain)"
+    say "Global Standard: enabled"
+    say "Unicode: enabled"
+    return 0
+end

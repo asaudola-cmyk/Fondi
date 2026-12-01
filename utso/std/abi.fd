@@ -1,0 +1,104 @@
+//============================================================================
+//Fondi 0.0.01 Standard Library — Structured C-ABI & FFI Descriptor Helpers
+//Module: utso/std/abi.fd
+//============================================================================
+////WHY: Provides System V AMD64 FFI call-frame specification descriptors and
+//NUL-terminated C-string marshalling bounded by Kavach [Abi] capability.
+
+struct CAbiSpec
+    abi_name: str
+    abi_callconv: str
+    abi_gpr_count: i64
+    abi_xmm_count: i64
+    abi_stack_bytes: i64
+    abi_ret_kind: i64
+    abi_is_variadic: i64
+end
+
+fn c_abi_spec_new(name: str, gpr_count: i64, xmm_count: i64, ret_kind: i64) -> CAbiSpec uses [Abi]
+    spec = CAbiSpec()
+    spec.abi_name = name
+    spec.abi_callconv = "sysv_amd64"
+    g = gpr_count
+    if g < 0
+        g = 0
+    end
+    x = xmm_count
+    if x < 0
+        x = 0
+    end
+    spec.abi_gpr_count = g
+    spec.abi_xmm_count = x
+    // WHY: First 6 GPR args go into rdi,rsi,rdx,rcx,r8,r9; extras require 16-byte stack alignment.
+    extra = 0
+    if g > 6
+        extra = (g - 6) * 8
+    end
+    if x > 8
+        extra = extra + ((x - 8) * 8)
+    end
+    if (extra % 16) != 0
+        extra = extra + 8
+    end
+    spec.abi_stack_bytes = extra
+    spec.abi_ret_kind = ret_kind
+    spec.abi_is_variadic = 0
+    return spec
+end
+
+fn c_abi_spec_valid(spec: CAbiSpec) -> i64 uses [Abi]
+    if len(spec.abi_name) == 0
+        return 0
+    end
+    if spec.abi_gpr_count < 0 or spec.abi_xmm_count < 0
+        return 0
+    end
+    if (spec.abi_stack_bytes % 16) != 0
+        return 0
+    end
+    return 1
+end
+
+fn c_strlen(cstr_ptr: i64) -> i64 uses [Abi]
+    if cstr_ptr <= 0
+        return 0
+    end
+    i = 0
+    while (mem_byte_read(cstr_ptr, i) & 255) != 0
+        i = i + 1
+    end
+    return i
+end
+
+fn cstr_from_str(s: str) -> i64 uses [Abi]
+    n = len(s)
+    buf = alloc(n + 1)
+    if buf <= 0
+        return 0
+    end
+    i = 0
+    while i < n
+        mem_byte_write(buf, i, mem_byte_read(s, i) & 255)
+        i = i + 1
+    end
+    mem_byte_write(buf, n, 0)
+    return buf
+end
+
+fn cstr_free(cstr_ptr: i64) -> i64 uses [Abi]
+    if cstr_ptr <= 0
+        return 0
+    end
+    return free(cstr_ptr)
+end
+
+fn str_from_cstr(cstr_ptr: i64) -> str uses [Abi]
+    if cstr_ptr <= 0
+        return ""
+    end
+    n = c_strlen(cstr_ptr)
+    if n <= 0
+        return ""
+    end
+    return bytes_to_str(cstr_ptr, n)
+end

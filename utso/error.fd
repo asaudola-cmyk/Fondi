@@ -1,0 +1,6 @@
+//==============================================================================
+// FONDI PRIMITIVE: SYSTEM ERROR & ASSERTION ENGINE (utso/error.fd)
+// 100% Pure Silicon Machine Code | Diagnostic Codes & Kernel Signals
+//==============================================================================
+
+include "utso/core/error.fd"

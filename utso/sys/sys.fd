@@ -1,0 +1,19 @@
+@! ============================================================================
+@! FONDI FREESTANDING CORE RUNTIME SUBSYSTEM (utso/sys/sys.fd)
+@! 100% Written in Pure Fondi Language — Absolute Zero-Libc Independence
+@! Domain: utso/sys (Freestanding Core Runtime Engineer)
+@! ============================================================================
+
+//WHY: Consolidated to canonical utso/os/syscalls kernel gateway.
+import "utso/os/syscalls"
+import "utso/sys/runtime"
+import "utso/sys/memory"
+
+@fn sys_version()
+  // WHY: Official brand string for freestanding Fondi core runtime engine.
+  return "Fondi Core Runtime Engine v1.0.0 (Zero-Libc Freestanding)"
+@end
+
+@fn sys_is_fondi()
+  return 1
+@end

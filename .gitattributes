@@ -1,0 +1,37 @@
+# ==============================================================================
+# Fondi 0.0.01 Programming Language — Git Attributes
+# Standards configuration for GitHub Linguist, line endings, and binaries
+# ==============================================================================
+
+# Auto-detect text files and normalize line endings to LF
+* text=auto eol=lf
+
+# Fondi Source Code files (*.fd, *.fondi, *.ফন্দি)
+*.fd text eol=lf linguist-language=Fondi
+*.fondi text eol=lf linguist-language=Fondi
+*.ফন্দি text eol=lf linguist-language=Fondi
+
+# Documentation and Project Specifications
+*.md text eol=lf
+*.txt text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# Shell & Automation scripts (Vendored tooling — excluded from language statistics)
+*.sh text eol=lf linguist-vendored=true
+scripts/* linguist-vendored=true
+
+# Canonical Bootstrap Binary Seed & Graphic Assets
+src/boot/fondi-seed binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.svg text eol=lf
+*.woff binary
+*.woff2 binary
+*.iso binary
+*.vsix binary

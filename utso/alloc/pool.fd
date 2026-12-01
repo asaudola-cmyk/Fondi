@@ -1,0 +1,165 @@
+//==============================================================================
+//Fondi 0.0.01 Standard Library — Alloc Tier: Fixed-Size Generational Slab Pool
+//Module: utso/alloc/pool.fd
+//==============================================================================
+//WHY: Fixed-size object pools provide O(1) allocation and O(1) recycling with
+//zero fragmentation. Packing a 31-bit generation tag alongside the 32-bit slot
+//index prevents ABA / use-after-free bugs in O(1) without heap overhead.
+//==============================================================================
+
+struct SlabPool
+    slot_size
+    cap
+    mem_ptr
+    free_stack
+    gen_arr
+    active_count
+
+fn silicon_pool_alloc_raw(sz)
+    p = alloc(sz)
+    return p
+
+fn silicon_pool_free_raw(p)
+    if p != 0
+        free(p)
+    end
+    return 0
+
+fn silicon_pool_list_new()
+    arr = list()
+    return arr
+
+fn silicon_pool_write64(ptr, byte_off, val)
+    mem_write(ptr, byte_off, val)
+    return 0
+
+fn pool_align8(n)
+    if n < 8
+        return 8
+    end
+    rem = n % 8
+    if rem == 0
+        return n
+    end
+    return n + (8 - rem)
+
+//WHY: Creates a fixed-capacity pool of 8-byte aligned slots.
+//gen_arr[i] encodes `(generation << 1) | active_bit`, starting at gen=1, active=0.
+fn pool_new(slot_size, cap)
+    sz = pool_align8(slot_size)
+    c = cap
+    if c <= 0
+        c = 64
+    end
+    mem = silicon_pool_alloc_raw(sz * c)
+    if mem == 0
+        return 0
+    end
+    fs = silicon_pool_list_new()
+    ga = silicon_pool_list_new()
+    i = 0
+    while i < c
+        push(fs, c - 1 - i)
+        push(ga, 2)
+        i = i + 1
+    end
+    p = SlabPool()
+    p.slot_size = sz
+    p.cap = c
+    p.mem_ptr = mem
+    p.free_stack = fs
+    p.gen_arr = ga
+    p.active_count = 0
+    return p
+
+fn pool_alloc_slot_idx(p: SlabPool)
+    if p == 0 or p.mem_ptr == 0
+        return 0 - 1
+    end
+    if len(p.free_stack) == 0
+        return 0 - 1
+    end
+    idx = pop(p.free_stack)
+    st = get(p.gen_arr, idx)
+    gen = (st >> 1) & 0x7FFFFFFF
+    if gen <= 0
+        gen = 1
+    end
+    list_set(p.gen_arr, idx, (gen << 1) | 1)
+    p.active_count = p.active_count + 1
+    return idx
+
+//WHY: O(1) raw slot allocation returning physical pointer or 0 when exhausted.
+fn pool_alloc(p: SlabPool)
+    idx = pool_alloc_slot_idx(p)
+    if idx < 0
+        return 0
+    end
+    ptr = p.mem_ptr + (idx * p.slot_size)
+    silicon_pool_write64(ptr, 0, 0)
+    return ptr
+
+//WHY: O(1) generational handle allocation: `(gen << 32) | idx` (always > 0).
+fn pool_alloc_handle(p: SlabPool)
+    idx = pool_alloc_slot_idx(p)
+    if idx < 0
+        return 0
+    end
+    ptr = p.mem_ptr + (idx * p.slot_size)
+    silicon_pool_write64(ptr, 0, 0)
+    st = get(p.gen_arr, idx)
+    gen = (st >> 1) & 0x7FFFFFFF
+    return (gen << 32) | (idx & 0xFFFFFFFF)
+
+fn pool_slot_ptr(p: SlabPool, idx)
+    if p == 0 or p.mem_ptr == 0 or idx < 0 or idx >= p.cap
+        return 0
+    end
+    return p.mem_ptr + (idx * p.slot_size)
+
+//WHY: Validates both active occupancy and generation counter in O(1).
+fn pool_is_valid(p: SlabPool, handle)
+    if p == 0 or p.mem_ptr == 0 or handle <= 0
+        return 0
+    end
+    idx = handle & 0xFFFFFFFF
+    gen = (handle >> 32) & 0x7FFFFFFF
+    if idx < 0 or idx >= p.cap or gen <= 0
+        return 0
+    end
+    st = get(p.gen_arr, idx)
+    if (st & 1) == 1 and ((st >> 1) & 0x7FFFFFFF) == gen
+        return 1
+    end
+    return 0
+
+//WHY: Rejects stale/double-free handles; bumps generation before pushing slot back.
+fn pool_free_handle(p: SlabPool, handle)
+    if pool_is_valid(p, handle) == 0
+        return 0
+    end
+    idx = handle & 0xFFFFFFFF
+    gen = (handle >> 32) & 0x7FFFFFFF
+    next_gen = gen + 1
+    if next_gen >= 0x7FFFFFFF
+        next_gen = 1
+    end
+    list_set(p.gen_arr, idx, (next_gen << 1) | 0)
+    push(p.free_stack, idx)
+    p.active_count = p.active_count - 1
+    return 1
+
+fn pool_destroy(p: SlabPool)
+    if p == 0
+        return 0
+    end
+    mp = p.mem_ptr
+    if mp != 0
+        silicon_pool_free_raw(mp)
+        p.mem_ptr = 0
+    end
+    p.free_stack = silicon_pool_list_new()
+    p.gen_arr = silicon_pool_list_new()
+    p.cap = 0
+    p.active_count = 0
+    return 1

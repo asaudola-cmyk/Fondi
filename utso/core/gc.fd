@@ -1,0 +1,7 @@
+#![loose]
+@! ============================================================================
+@! FONDI CORE MEMORY ENGINE RE-EXPORT GATEWAY (utso/core/gc.fd)
+@! Bridges the standard library utso/core/gc to runtime/fondi_gc.fd
+@! ============================================================================
+
+import "runtime/fondi_gc"

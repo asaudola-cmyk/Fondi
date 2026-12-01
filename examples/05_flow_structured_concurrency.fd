@@ -1,0 +1,52 @@
+//============================================================================
+//Fondi 0.0.01 Flagship Example 05: Structured Concurrency with `std/flow`
+//Demonstrates: `import "std/flow"`, `flow { ... }`, `FlowChan`, `FlowGroup`
+//============================================================================
+
+import "std/flow"
+
+fn square_task(n: i64) -> i64
+    return n * n
+end
+
+fn cube_task(n: i64) -> i64
+    return n * n * n
+end
+
+fn main() -> i64 uses [Io, Silicon]
+    ch = flow_chan_new(8)
+    completed = 0
+
+    flow {
+        grp = flow_group_new()
+        t1 = flow_group_spawn(grp, &square_task, 3)
+        t2 = flow_group_spawn(grp, &square_task, 4)
+        t3 = flow_group_spawn(grp, &square_task, 5)
+        t4 = flow_group_spawn(grp, &cube_task, 3)
+
+        completed = flow_group_join(grp)
+
+        flow_chan_send(ch, t1.ft_result)
+        flow_chan_send(ch, t2.ft_result)
+        flow_chan_send(ch, t3.ft_result)
+        flow_chan_send(ch, t4.ft_result)
+    }
+
+    queued = flow_chan_len(ch)
+    r1 = flow_chan_recv(ch)
+    r2 = flow_chan_recv(ch)
+    r3 = flow_chan_recv(ch)
+    r4 = flow_chan_recv(ch)
+
+    flow_chan_close(ch)
+    flow_chan_free(ch)
+
+    total = r1 + r2 + r3 + r4
+    if completed != 4 or queued != 4 or total != 77
+        say "ERROR: Unexpected flow pipeline output"
+        return 1
+    end
+
+    say "PASS: 05_flow_structured_concurrency (tasks={completed}, results=[{r1},{r2},{r3},{r4}], sum={total})"
+    return 0
+end

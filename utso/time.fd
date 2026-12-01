@@ -1,0 +1,6 @@
+//==============================================================================
+// FONDI PRIMITIVE: SYSTEM TIME & CLOCKS (utso/time.fd)
+// 100% Native Linux Kernel Monotonic Clock & Timestamp APIs
+//==============================================================================
+
+include "utso/core/time.fd"

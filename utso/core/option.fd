@@ -1,0 +1,277 @@
+//==============================================================================
+// FONDI ALGEBRAIC OPTION TYPE (utso/core/option.fd)
+// 100% Pure Direct Silicon Machine Code | 0% C | 0% Libc | 0% External Helpers
+//   Zero-overhead, panic-safe monadic container for nullable state representation.
+//   Null-guarded: passing raw 0/none literal is safely recognized as empty None.
+//   Fully safe for Bare-Metal Ring-0 Unikernel and high-throughput systems.
+//==============================================================================
+
+import "utso/core/error"
+
+@struct Option
+  is_some: i64
+  value: i64
+  opt_tag: i64
+@end
+
+@fn OPTION_MAGIC_TAG() return 1330664497 @end // "OPT1" disambiguates Option from raw 0/false/null
+
+@fn option_some(val)
+  // WHY: Constructs an explicitly tagged Option representing presence (even when val == 0 / false!)
+  opt = { is_some: 1, value: val, opt_tag: 1330664497 }
+  return opt
+@end
+
+@fn some(val)
+  // WHY: Canonical shorthand for option_some
+  return option_some(val)
+@end
+
+@fn option_none()
+  // WHY: Constructs an explicitly tagged Option representing absence
+  opt = { is_some: 0, value: 0, opt_tag: 1330664497 }
+  return opt
+@end
+
+@fn option_is_valid(opt)
+  @if opt == 0 return 0 @end
+  @if opt.opt_tag == 1330664497 return 1 @end
+  return 0
+@end
+
+@fn none_option()
+  // WHY: Shorthand alias avoiding collision with built-in 'none' literal (0)
+  return option_none()
+@end
+
+@fn is_some(opt)
+  // WHY: Returns 1 if Option is non-null and is_some == 1, 0 otherwise
+  @if opt == 0
+    return 0
+  @end
+  @if opt.is_some == 1
+    return 1
+  @end
+  return 0
+@end
+
+@fn is_none(opt)
+  // WHY: Returns 1 if Option is null (0) or has is_some == 0, 0 otherwise
+  @if opt == 0
+    return 1
+  @end
+  @if opt.is_some == 0
+    return 1
+  @end
+  return 0
+@end
+
+@fn unwrap_option(opt)
+  // WHY: Extracts the encapsulated value from Option; aborts if empty or null
+  @if is_none(opt) == 1
+    panic("unwrap_option called on None Option")
+  @end
+  return opt.value
+@end
+
+@fn unwrap_option_or(opt, default_val)
+  // WHY: Extracts value if present; safely falls back to default_val without panicking
+  @if is_some(opt) == 1
+    return opt.value
+  @end
+  return default_val
+@end
+
+@fn option_map(opt, mapped_val)
+  // WHY: If Option has a value, encapsulates mapped_val into a new Option; propagates None
+  @if is_some(opt) == 1
+    return option_some(mapped_val)
+  @end
+  return option_none()
+@end
+
+@fn option_map_fn(opt, transform_fn)
+  // WHY: True higher-order monadic functor map taking a Fondi closure/function pointer!
+  @if is_some(opt) == 1
+    return option_some(transform_fn(opt.value))
+  @end
+  return option_none()
+@end
+
+@fn option_and_then(opt1, opt2)
+  // WHY: Monadic flat_map: returns opt2 if opt1 is Some; propagates None
+  @if is_some(opt1) == 1
+    return opt2
+  @end
+  return option_none()
+@end
+
+@fn option_and_then_fn(opt, bind_fn)
+  // WHY: True higher-order monadic bind invoking closure bind_fn(val) -> Option
+  @if is_some(opt) == 1
+    return bind_fn(opt.value)
+  @end
+  return option_none()
+@end
+
+@fn option_or(opt1, opt2)
+  // WHY: Returns opt1 if it is Some; otherwise returns opt2
+  @if is_some(opt1) == 1
+    return opt1
+  @end
+  return opt2
+@end
+
+@fn option_to_result(opt, err_msg_str)
+  // WHY: Converts Option to Result: Some(v) -> ok(v), None -> err(err_msg_str)
+  @if is_some(opt) == 1
+    return ok(opt.value)
+  @end
+  return err(err_msg_str)
+@end
+
+@fn option_to_str(opt)
+  // WHY: Canonical string representation for diagnostics and debugging
+  @if is_some(opt) == 1
+    return "Some(" + to_str(opt.value) + ")"
+  @end
+  return "None"
+@end
+
+//==============================================================================
+//🇧🇩 ফন্দির নিজস্ব খাঁটি দ্বিভাষিক ইন্টারফেস (Bengali Native Aliases)
+//==============================================================================
+
+@fn কিছু(মান)
+  // WHY: কিছু(মান) দিয়ে Option এর মান ধারণ করা হয়
+  return option_some(মান)
+@end
+
+@fn নাই()
+  // WHY: নাই() দিয়ে শূন্য মান নির্দেশ করা হয় (Option container)
+  return option_none()
+@end
+
+@fn আছে_কি(অপশন)
+  // WHY: অপশনে মান আছে কিনা তা পরীক্ষা করে
+  return is_some(অপশন)
+@end
+
+@fn নাই_কি(অপশন)
+  // WHY: অপশনে মান অনুপস্থিত কিনা তা পরীক্ষা করে
+  return is_none(অপশন)
+@end
+
+@fn খোল_বা_ফেরত(অপশন, ডিফল্ট_মান)
+  // WHY: অপশনের ভেতর থেকে মান বের করে, না থাকলে ডিফল্ট_মান ফেরত দেয়
+  return unwrap_option_or(অপশন, ডিফল্ট_মান)
+@end
+
+//==============================================================================
+// Fondi Typed option Extensions (Merged into utso/core/option.fd)
+//==============================================================================
+
+
+struct IntOption
+    is_some: i64
+    val: i64
+end
+
+struct StrOption
+    is_some: i64
+    val: str
+end
+
+struct PtrOption
+    is_some: i64
+    ptr: i64
+end
+
+fn some_i64(val: i64) -> IntOption
+    // WHY: Explicit tag (is_some = 1) distinguishes Some(0) from None without sentinel ambiguity.
+    return IntOption(1, val)
+end
+
+fn none_i64() -> IntOption
+    // WHY: Explicit absence constructor avoids raw 0 sentinel confusion.
+    return IntOption(0, 0)
+end
+
+fn some_str(val: str) -> StrOption
+    // WHY: Explicit tag (is_some = 1) distinguishes Some("") from None.
+    return StrOption(1, val)
+end
+
+fn none_str() -> StrOption
+    // WHY: Canonical empty StrOption with empty payload.
+    return StrOption(0, "")
+end
+
+fn some_ptr(p: i64) -> PtrOption
+    // WHY: Guards against zero-address pointers by collapsing p == 0 to absent PtrOption.
+    if p == 0
+        return PtrOption(0, 0)
+    end
+    return PtrOption(1, p)
+end
+
+fn none_ptr() -> PtrOption
+    // WHY: Canonical absent PtrOption holding zero address.
+    return PtrOption(0, 0)
+end
+
+fn opt_i64_is_some(opt: IntOption) -> i64
+    // WHY: Explicit tag check prevents treating payload 0 as absent.
+    if opt.is_some == 1
+        return 1
+    end
+    return 0
+end
+
+fn opt_i64_unwrap_or(opt: IntOption, default_val: i64) -> i64
+    // WHY: Total extraction avoids panics when handling absent values.
+    if opt.is_some == 1
+        return opt.val
+    end
+    return default_val
+end
+
+fn opt_i64_map_add(opt: IntOption, delta: i64) -> IntOption
+    // WHY: Functorial offset transform preserves absence without branching in callers.
+    if opt.is_some == 1
+        return IntOption(1, opt.val + delta)
+    end
+    return IntOption(0, 0)
+end
+
+fn opt_str_is_some(opt: StrOption) -> i64
+    // WHY: Explicit tag check distinguishes Some("") from None.
+    if opt.is_some == 1
+        return 1
+    end
+    return 0
+end
+
+fn opt_str_unwrap_or(opt: StrOption, default_val: str) -> str
+    // WHY: Safe fallback extraction for optional string payloads.
+    if opt.is_some == 1
+        return opt.val
+    end
+    return default_val
+end
+
+fn opt_ptr_is_some(opt: PtrOption) -> i64
+    // WHY: Requires both tag == 1 and non-zero address for valid pointer presence.
+    if opt.is_some == 1 and opt.ptr != 0
+        return 1
+    end
+    return 0
+end
+
+fn opt_ptr_unwrap_or(opt: PtrOption, default_ptr: i64) -> i64
+    // WHY: Safe fallback extraction for optional raw memory addresses.
+    if opt.is_some == 1 and opt.ptr != 0
+        return opt.ptr
+    end
+    return default_ptr
+end

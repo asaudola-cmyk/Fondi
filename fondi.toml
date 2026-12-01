@@ -1,0 +1,12 @@
+[package]
+name = "fondi"
+version = "0.0.01"
+edition = "fondi-2026"
+description = "Fondi 0.0.01 Bilingual Native Systems Language — Unified utso/ Core Repository"
+license = "MIT"
+entry = "src/compiler/driver_cli.fd"
+
+[security]
+allowed_capabilities = ["Io", "Fs", "Net", "Clock", "Process", "Env", "Abi", "Silicon", "Random"]
+
+[dependencies]

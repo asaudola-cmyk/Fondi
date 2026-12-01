@@ -1,0 +1,172 @@
+#![loose]
+//==============================================================================
+//FONDI 2.0 REGRESSION SUITE 2: Zone Allocator, SoA Table, SSO, SwissMap & --prove
+//File: tests/test_fondi_zone_table_refinement.fd
+//==============================================================================
+
+import "alloc/zone"
+import "alloc/table"
+import "alloc/string_sso"
+import "alloc/map_swiss"
+
+global g_f2_pass = 0
+global g_f2_fail = 0
+
+fn f2_check cond msg
+    if cond == 1
+        g_f2_pass = g_f2_pass + 1
+        return 1
+    end
+    say "  FAIL [Fondi Zone/Refinement]: " + msg
+    g_f2_fail = g_f2_fail + 1
+    return 0
+end
+
+fn f2_resolve_compiler
+    if file_exists("bin/fondic") == 1
+        return "bin/fondic"
+    end
+    return "bin/fondic"
+end
+
+fn f2_run_cmd cmd a1 a2 a3 a4
+    argv_p = syscall(9, 0, 64, 3, 34, -1, 0)
+    mem_word_write(argv_p, 0, cmd)
+    idx = 1
+    if len(a1) > 0
+        mem_word_write(argv_p, idx * 8, a1)
+        idx = idx + 1
+    end
+    if len(a2) > 0
+        mem_word_write(argv_p, idx * 8, a2)
+        idx = idx + 1
+    end
+    if len(a3) > 0
+        mem_word_write(argv_p, idx * 8, a3)
+        idx = idx + 1
+    end
+    if len(a4) > 0
+        mem_word_write(argv_p, idx * 8, a4)
+        idx = idx + 1
+    end
+    mem_word_write(argv_p, idx * 8, 0)
+    env_p = syscall(9, 0, 16, 3, 34, -1, 0)
+    mem_word_write(env_p, 0, 0)
+    st_p = syscall(9, 0, 8, 3, 34, -1, 0)
+    mem_word_write(st_p, 0, 0)
+
+    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0
+        nfd = syscall(2, "/dev/null", 2, 0, 0, 0, 0)
+        if nfd >= 0
+            syscall(33, nfd, 1, 0, 0, 0, 0)
+            syscall(33, nfd, 2, 0, 0, 0, 0)
+            syscall(3, nfd, 0, 0, 0, 0, 0)
+        end
+        syscall(59, cmd, argv_p, env_p, 0, 0, 0)
+        syscall(60, 127, 0, 0, 0, 0, 0)
+    end
+    syscall(61, pid, st_p, 0, 0, 0, 0)
+    raw = mem_word_read(st_p, 0)
+    sig = raw & 127
+    rc = 0
+    if sig != 0
+        rc = 128 + sig
+    else
+        rc = (raw / 256) % 256
+    end
+    syscall(11, argv_p, 64, 0, 0, 0, 0)
+    syscall(11, env_p, 16, 0, 0, 0, 0)
+    syscall(11, st_p, 8, 0, 0, 0, 0)
+    return rc
+end
+
+fn main
+    say "── Fondi Regression 2: Zone, SoA Table, SSO, SwissMap & --prove ──"
+
+    // 1. Zone allocator + mark/rewind
+    z = zone_new(4096)
+    mk = zone_mark_save(z)
+    p1 = zone_alloc(z, 64)
+    p2 = zone_alloc(z, 128)
+    mem_write(p1, 0, 123456)
+    mem_write(p2, 0, 654321)
+    f2_check(mem_read(p1, 0) == 123456 and mem_read(p2, 0) == 654321, "zone_alloc reads back stored words")
+    f2_check(zone_used(z) >= 192, "zone_used tracks allocated bytes")
+    zone_rewind(z, mk)
+    f2_check(zone_used(z) == 0, "zone_rewind restores exact zero offset")
+    zone_free(z)
+
+    // 2. SoA TableI64 columnar scan & dot product
+    tbl = soa_table_new(2, 4)
+    i = 1
+    while i <= 10
+        soa_push_row2(tbl, i, i * 2)
+        i = i + 1
+    end
+    f2_check(soa_sum_col(tbl, 0) == 55, "soa_sum_col(1..10) == 55")
+    f2_check(soa_dot_cols(tbl, 0, 1) == 770, "soa_dot_cols(i, 2i for 1..10) == 770")
+    f2_check(soa_filter_gt_count(tbl, 1, 12) == 4, "soa_filter_gt_count > 12 == 4")
+    soa_free(tbl)
+
+    // 3. String SSO (inline <=23B vs heap >23B)
+    s_short = sso_from_str("Fondi 2.0")
+    s_long = sso_from_str("Fondi 2.0 Systems Compiler Toolchain")
+    f2_check(sso_is_inline(s_short) == 1, "short string stored inline in SSO")
+    f2_check(sso_is_inline(s_long) == 0, "long string overflows to heap SSO")
+    f2_check(sso_to_str(s_short) == "Fondi 2.0", "short SSO roundtrip")
+    f2_check(sso_to_str(s_long) == "Fondi 2.0 Systems Compiler Toolchain", "long SSO roundtrip")
+    sso_free(s_short)
+    sso_free(s_long)
+
+    // 4. SwissMap insertion, rehash across 64 keys, lookup, delete
+    m = swiss_new(8)
+    k = 0
+    while k < 64
+        swiss_put(m, "key_" + str(k), k * 11 + 5)
+        k = k + 1
+    end
+    f2_check(swiss_len(m) == 64, "SwissMap holds 64 entries after rehash")
+    f2_check(swiss_get_or(m, "key_42", -1) == 467, "SwissMap lookup key_42 == 467")
+    swiss_remove(m, "key_42")
+    f2_check(swiss_has(m, "key_42") == 0, "SwissMap removed key_42 tombstone works")
+    swiss_free(m)
+
+    // 5. --prove positive & negative refinement checks
+    cc = f2_resolve_compiler()
+    pid = syscall(39, 0, 0, 0, 0, 0, 0)
+    ok_bin = "/tmp/fondi_r2_ok_" + str(pid) + ".bin"
+    rc_ok = f2_run_cmd(cc, "examples/04_refinement_types_and_proof.fd", "--prove", "-o", ok_bin)
+    f2_check(rc_ok == 0, "--prove accepts valid Port/Percent example")
+    if rc_ok == 0
+        run_ok = f2_run_cmd(ok_bin, "", "", "", "")
+        f2_check(run_ok == 0, "valid --prove binary executes cleanly")
+    end
+    syscall(87, ok_bin, 0, 0, 0, 0, 0)
+
+    bad_src = "/tmp/fondi_r2_bad_" + str(pid) + ".fd"
+    bad_bin = "/tmp/fondi_r2_bad_" + str(pid) + ".bin"
+    file_write(bad_src, "type Port = i64 where self >= 1 and self <= 65535\nfn main() -> i64\n    bad_p: Port = 70000\n    return bad_p\nend\n")
+    rc_bad = f2_run_cmd(cc, bad_src, "--prove", "-o", bad_bin)
+    f2_check(rc_bad != 0, "--prove rejects out-of-range Port = 70000 fail-closed")
+    syscall(87, bad_src, 0, 0, 0, 0, 0)
+    syscall(87, bad_bin, 0, 0, 0, 0, 0)
+
+    // 6. Negative zone-escape check under --kavach
+    esc_src = "/tmp/fondi_r2_esc_" + str(pid) + ".fd"
+    esc_obj = "/tmp/fondi_r2_esc_" + str(pid) + ".o"
+    file_write(esc_src, "fn leak() -> i64\n    x = 0\n    zone z\n        x = alloc(64)\n        return x\n    end\n    return 0\nend\nfn main() -> i64\n    return leak()\nend\n")
+    rc_esc = f2_run_cmd(cc, esc_src, "--kavach", "--emit=obj", esc_obj)
+    f2_check(rc_esc != 0, "--kavach rejects zone-allocated pointer returned outside zone")
+    syscall(87, esc_src, 0, 0, 0, 0, 0)
+    syscall(87, esc_obj, 0, 0, 0, 0, 0)
+
+    say "Results: " + str(g_f2_pass) + " passed, " + str(g_f2_fail) + " failed"
+    if g_f2_fail > 0
+        return 1
+    end
+    say "PASS: test_fondi_zone_table_refinement"
+    return 0
+end
+
+main()

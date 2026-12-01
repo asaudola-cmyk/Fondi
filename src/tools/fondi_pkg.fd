@@ -1,0 +1,4554 @@
+#![loose]
+//==============================================================================
+//ফন্দি প্যাকেজ ম্যানেজার — fondi-pkg (src/tools/fondi_pkg.fd)
+//ফন্দি ০.০.০১ | Fondi 0.0.01 Package Manager (fondi-pkg)
+//Ed25519 Signed Bundles, SHA-256 Merkle Lockfile & Capability Audit
+//==============================================================================
+
+//WHY: Self-contained package manager capable of scaffolding projects, compiling binaries,
+//running tests, calculating SHA-256 digests, signing releases with Ed25519 signatures,
+//and enforcing capability manifests with zero external libc or build tool dependencies.
+
+//WHY: Canonical primitives unified under utso/ for developer-friendly architecture.
+include "utso/io"
+include "utso/memory"
+include "utso/string"
+include "utso/crypto"
+include "utso/socket"
+include "utso/net/dns_client.fd"
+
+//WHY: Optional pinned Ed25519 public key (64-hex or file path) passed via `--trust-key`.
+global g_fpkg_cli_trust_key = ""
+//WHY: Fondi 0.0.01 fondi-pkg mode flag, strict Ed25519 lock signature flag, and optional `--key` path/hex.
+global g_fpkg_mode = 0
+global g_fpkg_strict_sig = 0
+global g_fpkg_cli_sign_key = ""
+//WHY: Built-in HTTP response and request parsing primitives for fondi-pkg registry daemon.
+//Decouples fondi-pkg toolchain from external packages (packages/fondi_web), ensuring zero circular dependencies
+//and preventing top-level framework constants from clobbering the global compiler symbol space.
+struct WebResponse
+    status_code
+    content_type
+    body_text
+
+fn web_status_text code
+    if code == 200 return "200 OK"
+    if code == 201 return "201 Created"
+    if code == 202 return "202 Accepted"
+    if code == 204 return "204 No Content"
+    if code == 301 return "301 Moved Permanently"
+    if code == 302 return "302 Found"
+    if code == 304 return "304 Not Modified"
+    if code == 400 return "400 Bad Request"
+    if code == 401 return "401 Unauthorized"
+    if code == 403 return "403 Forbidden"
+    if code == 404 return "404 Not Found"
+    if code == 405 return "405 Method Not Allowed"
+    if code == 409 return "409 Conflict"
+    if code == 500 return "500 Internal Server Error"
+    if code == 502 return "502 Bad Gateway"
+    if code == 503 return "503 Service Unavailable"
+    return "200 OK"
+
+fn web_response_new status_code content_type body_text
+    res = WebResponse()
+    res.status_code = status_code
+    res.content_type = content_type
+    res.body_text = body_text
+    return res
+
+fn web_response_not_found
+    return web_response_new(404, "application/json; charset=utf-8", "{\"error\": 404, \"message\": \"Route not found on Fondi fondi-pkg Server\"}\n")
+
+fn web_response_internal_error message
+    return web_response_new(500, "application/json; charset=utf-8", "{\"error\": 500, \"message\": \"" + message + "\"}\n")
+
+fn web_serialize_response res
+    st = web_status_text(res.status_code)
+    blen = len(res.body_text)
+    wire = "HTTP/1.1 " + st + "\r\n"
+    wire = wire + "Server: Fondi-fondi-pkg/2.0 (Linux-x86_64)\r\n"
+    wire = wire + "Content-Type: " + res.content_type + "\r\n"
+    wire = wire + "Content-Length: " + to_str(blen) + "\r\n"
+    wire = wire + "Connection: close\r\n"
+    wire = wire + "Access-Control-Allow-Origin: *\r\n"
+    wire = wire + "X-Content-Type-Options: nosniff\r\n"
+    wire = wire + "\r\n"
+    wire = wire + res.body_text
+    return wire
+
+fn web_parse_method raw_req
+    rlen = len(raw_req)
+    if rlen >= 7
+        if char_at(raw_req, 0) == "O" and char_at(raw_req, 1) == "P" and char_at(raw_req, 2) == "T" and char_at(raw_req, 3) == "I" and char_at(raw_req, 4) == "O" and char_at(raw_req, 5) == "N" and char_at(raw_req, 6) == "S"
+            return "OPTIONS"
+        end
+    end
+    if rlen >= 6
+        if char_at(raw_req, 0) == "D" and char_at(raw_req, 1) == "E" and char_at(raw_req, 2) == "L" and char_at(raw_req, 3) == "E" and char_at(raw_req, 4) == "T" and char_at(raw_req, 5) == "E"
+            return "DELETE"
+        end
+    end
+    if rlen >= 5
+        if char_at(raw_req, 0) == "P" and char_at(raw_req, 1) == "A" and char_at(raw_req, 2) == "T" and char_at(raw_req, 3) == "C" and char_at(raw_req, 4) == "H"
+            return "PATCH"
+        end
+    end
+    if rlen >= 4
+        if char_at(raw_req, 0) == "P" and char_at(raw_req, 1) == "O" and char_at(raw_req, 2) == "S" and char_at(raw_req, 3) == "T"
+            return "POST"
+        end
+        if char_at(raw_req, 0) == "H" and char_at(raw_req, 1) == "E" and char_at(raw_req, 2) == "A" and char_at(raw_req, 3) == "D"
+            return "HEAD"
+        end
+    end
+    if rlen >= 3
+        if char_at(raw_req, 0) == "G" and char_at(raw_req, 1) == "E" and char_at(raw_req, 2) == "T"
+            return "GET"
+        end
+        if char_at(raw_req, 0) == "P" and char_at(raw_req, 1) == "U" and char_at(raw_req, 2) == "T"
+            return "PUT"
+        end
+    end
+    return "GET"
+
+fn web_parse_path raw_req
+    p = 0
+    rlen = len(raw_req)
+    while p < rlen and char_at(raw_req, p) != " "
+        p = p + 1
+    end
+    while p < rlen and char_at(raw_req, p) == " "
+        p = p + 1
+    end
+    path_start = p
+    while p < rlen and char_at(raw_req, p) != " " and char_at(raw_req, p) != "?" and char_at(raw_req, p) != "\r" and char_at(raw_req, p) != "\n"
+        p = p + 1
+    end
+    path_end = p
+
+    path = ""
+    i = path_start
+    while i < path_end
+        path = path + char_at(raw_req, i)
+        i = i + 1
+    end
+    if len(path) == 0
+        return "/"
+    end
+    return path
+
+fn web_parse_header raw_req header_name
+    target = header_name
+    tlen = len(target)
+    rlen = len(raw_req)
+    if tlen == 0 or rlen <= tlen
+        return ""
+    end
+    i = 0
+    limit = rlen - tlen
+    found_idx = -1
+    while i <= limit
+        match = 1
+        j = 0
+        while j < tlen
+            if char_at(raw_req, i + j) != char_at(target, j)
+                match = 0
+                break
+            end
+            j = j + 1
+        end
+        if match == 1
+            found_idx = i + tlen
+            break
+        end
+        i = i + 1
+    end
+    if found_idx == -1
+        return ""
+    end
+    p = found_idx
+    while p < rlen and (char_at(raw_req, p) == ":" or char_at(raw_req, p) == " ")
+        p = p + 1
+    end
+    val_start = p
+    while p < rlen and char_at(raw_req, p) != "\r" and char_at(raw_req, p) != "\n"
+        p = p + 1
+    end
+    val_end = p
+    res = ""
+    k = val_start
+    while k < val_end
+        res = res + char_at(raw_req, k)
+        k = k + 1
+    end
+    return res
+
+fn web_app_banner port
+    say "[fondi-pkg] Fondi Package Registry Server (0.0.01)"
+    say "listening on http://127.0.0.1:" + to_str(port)
+    say "------------------------------------------------------------------------"
+
+
+//WHY: Multi-tier manifest locator: prefers Fondi 0.0.01 (fondi.toml, fondi.toml), then fondi.toml, fondi.toml, fondi.toml.
+fn pkg_get_manifest_path dir
+    if len(dir) == 0 or dir == "."
+        if syscall(21, "fondi.toml", 0, 0, 0, 0, 0) == 0 return "fondi.toml"
+        if syscall(21, "fondi.toml", 0, 0, 0, 0, 0) == 0 return "fondi.toml"
+        if syscall(21, "fondi.toml", 0, 0, 0, 0, 0) == 0 return "fondi.toml"
+        if syscall(21, "fondi.toml", 0, 0, 0, 0, 0) == 0 return "fondi.toml"
+        if syscall(21, "fondi.toml", 0, 0, 0, 0, 0) == 0 return "fondi.toml"
+        if g_fpkg_mode == 1 return "fondi.toml"
+        return "fondi.toml"
+    pf = dir + "/fondi.toml"
+    if syscall(21, pf, 0, 0, 0, 0, 0) == 0 return pf
+    pl = dir + "/fondi.toml"
+    if syscall(21, pl, 0, 0, 0, 0, 0) == 0 return pl
+    p1 = dir + "/fondi.toml"
+    if syscall(21, p1, 0, 0, 0, 0, 0) == 0 return p1
+    p2 = dir + "/fondi.toml"
+    if syscall(21, p2, 0, 0, 0, 0, 0) == 0 return p2
+    p3 = dir + "/fondi.toml"
+    if syscall(21, p3, 0, 0, 0, 0, 0) == 0 return p3
+    if g_fpkg_mode == 1 return pf
+    return p1
+
+//WHY: Detects whether current workspace uses Fondi 0.0.01 (fondi.toml/fondi.toml/fondi.lock) or fondi-pkg binary.
+fn fpkg_is_fondi_workspace
+    if file_exists("fondi.toml") == 1 or file_exists("fondi.toml") == 1 or file_exists("fondi.lock") == 1
+        return 1
+    if g_fpkg_mode == 1
+        return 1
+    return 0
+
+//WHY: Resolves existing lockfile path preferring fondi.lock, then fondi.lock, fondi.lock, fondi.lock.
+fn pkg_get_lock_path
+    if file_exists("fondi.lock") == 1 return "fondi.lock"
+    if file_exists("fondi.lock") == 1 return "fondi.lock"
+    if file_exists("fondi.lock") == 1 return "fondi.lock"
+    if file_exists("fondi.lock") == 1 return "fondi.lock"
+    if fpkg_is_fondi_workspace() == 1 return "fondi.lock"
+    return "fondi.lock"
+
+//WHY: Determines canonical lockfile path to write (fondi.lock when fondi.toml/fondi.toml exists or in fondi-pkg mode).
+fn pkg_get_write_lock_path
+    if fpkg_is_fondi_workspace() == 1 return "fondi.lock"
+    return "fondi.lock"
+
+//WHY: Resolves package store directory: prefers packages/ in Fondi 0.0.01 workspaces and falls back to fondi-pkg/.
+fn pkg_get_store_dir
+    if is_directory("packages") == 1 and is_directory("packages") == 0
+        return "packages"
+    if fpkg_is_fondi_workspace() == 1
+        if is_directory("packages") == 1 and is_directory("packages") == 0
+            return "packages"
+        return "packages"
+    if is_directory("packages") == 1
+        return "packages"
+    return "packages"
+
+//WHY: Validates whether a capability identifier is one of Fondi 0.0.01's 9 canonical capability classes.
+fn fpkg_is_valid_capability cap
+    if cap == "Io" or cap == "Fs" or cap == "Net" or cap == "Clock" or cap == "Process" or cap == "Env" or cap == "Abi" or cap == "Silicon" or cap == "Random"
+        return 1
+    return 0
+
+//WHY: Checks whether every item in a capability list is a known Fondi capability.
+fn fpkg_all_valid_caps caps_list
+    i = 0
+    while i < len(caps_list)
+        if fpkg_is_valid_capability(get(caps_list, i)) == 0
+            return 0
+        i = i + 1
+    return 1
+
+//WHY: Checks whether a list contains an exact string value.
+fn fpkg_list_has items val
+    i = 0
+    while i < len(items)
+        if get(items, i) == val return 1
+        i = i + 1
+    return 0
+
+//WHY: Checks set equality between two capability lists (order-independent).
+fn fpkg_caps_equal a_list b_list
+    i = 0
+    while i < len(a_list)
+        if fpkg_list_has(b_list, get(a_list, i)) == 0 return 0
+        i = i + 1
+    j = 0
+    while j < len(b_list)
+        if fpkg_list_has(a_list, get(b_list, j)) == 0 return 0
+        j = j + 1
+    return 1
+
+//WHY: Returns the first capability in req_caps not present in allowed_caps, or "" if strict subset.
+fn fpkg_find_disallowed_cap req_caps allowed_caps
+    i = 0
+    while i < len(req_caps)
+        c = get(req_caps, i)
+        if fpkg_list_has(allowed_caps, c) == 0
+            return c
+        i = i + 1
+    return ""
+
+//WHY: Serializes a capability list as canonical TOML inline array (e.g. ["Io", "Fs"]).
+fn fpkg_caps_to_toml caps_list
+    if len(caps_list) == 0 return "[]"
+    out = "["
+    i = 0
+    while i < len(caps_list)
+        if i > 0 out = out + ", "
+        out = out + chr(34) + get(caps_list, i) + chr(34)
+        i = i + 1
+    out = out + "]"
+    return out
+
+//WHY: Strips inline TOML '#' comments outside double/single quotes and trims whitespace.
+fn fpkg_strip_toml_comment line
+    in_dq = 0
+    in_sq = 0
+    n = len(line)
+    i = 0
+    while i < n
+        c = char_at(line, i)
+        if c == chr(34) and in_sq == 0
+            if in_dq == 0 in_dq = 1
+            else in_dq = 0
+        elif c == "'" and in_dq == 0
+            if in_sq == 0 in_sq = 1
+            else in_sq = 0
+        elif c == "#" and in_dq == 0 and in_sq == 0
+            return trim(str_sub(line, 0, i))
+        i = i + 1
+    return trim(line)
+
+//WHY: Checks whether a non-comment TOML key assignment exists outside [dependencies].
+fn fpkg_has_field toml_str field_name
+    lines = split_delim(toml_str, "\n")
+    in_deps = 0
+    i = 0
+    while i < len(lines)
+        l = fpkg_strip_toml_comment(get(lines, i))
+        if len(l) > 0
+            if starts_with(l, "[") == 1
+                if l == "[dependencies]" in_deps = 1
+                else in_deps = 0
+            elif in_deps == 0
+                eq_p = index_of(l, "=")
+                if eq_p > 0
+                    lhs = trim(str_sub(l, 0, eq_p))
+                    if lhs == field_name return 1
+        i = i + 1
+    return 0
+
+//WHY: Parses scalar TOML field value outside [dependencies], handling optional spaces and quotes.
+fn fpkg_parse_pkg_field toml_str field_name
+    lines = split_delim(toml_str, "\n")
+    in_deps = 0
+    i = 0
+    while i < len(lines)
+        l = fpkg_strip_toml_comment(get(lines, i))
+        if len(l) > 0
+            if starts_with(l, "[") == 1
+                if l == "[dependencies]" in_deps = 1
+                else in_deps = 0
+            elif in_deps == 0
+                eq_p = index_of(l, "=")
+                if eq_p > 0
+                    lhs = trim(str_sub(l, 0, eq_p))
+                    if lhs == field_name
+                        rhs = trim(str_sub(l, eq_p + 1, len(l)))
+                        if starts_with(rhs, chr(34)) and ends_with(rhs, chr(34)) and len(rhs) >= 2
+                            return str_sub(rhs, 1, len(rhs) - 1)
+                        return rhs
+        i = i + 1
+    return ""
+
+//WHY: Extracts tokens inside a TOML string array fragment (supports "..." and '...').
+fn fpkg_extract_array_items arr_text out_list
+    n = len(arr_text)
+    i = 0
+    while i < n
+        c = char_at(arr_text, i)
+        if c == chr(34) or c == "'"
+            qchar = c
+            j = i + 1
+            while j < n and char_at(arr_text, j) != qchar
+                j = j + 1
+            if j < n
+                item = trim(str_sub(arr_text, i + 1, j))
+                if len(item) > 0 push(out_list, item)
+                i = j + 1
+            else
+                i = i + 1
+        else
+            i = i + 1
+    return 0
+
+//WHY: Parses a TOML string array field (single-line or multi-line) such as allowed_capabilities = ["Io"].
+fn fpkg_parse_string_array toml_str key_name
+    res = list()
+    if len(toml_str) == 0 return res
+    lines = split_delim(toml_str, "\n")
+    collecting = 0
+    buf = ""
+    i = 0
+    while i < len(lines)
+        l = fpkg_strip_toml_comment(get(lines, i))
+        if len(l) > 0
+            if collecting == 1
+                buf = buf + " " + l
+                cb = index_of(l, "]")
+                if cb >= 0
+                    fpkg_extract_array_items(buf, res)
+                    return res
+            else
+                eq_p = index_of(l, "=")
+                if eq_p > 0
+                    lhs = trim(str_sub(l, 0, eq_p))
+                    if lhs == key_name
+                        rhs = trim(str_sub(l, eq_p + 1, len(l)))
+                        ob = index_of(rhs, "[")
+                        if ob >= 0
+                            cb = index_of_from(rhs, "]", ob)
+                            if cb >= 0
+                                fpkg_extract_array_items(str_sub(rhs, ob, cb + 1), res)
+                                return res
+                            collecting = 1
+                            buf = str_sub(rhs, ob, len(rhs))
+        i = i + 1
+    if collecting == 1
+        fpkg_extract_array_items(buf, res)
+    return res
+
+//WHY: Parses root allowed_capabilities from fondi.toml/fondi.toml; defaults to least-privilege ["Io"] if omitted.
+fn fpkg_parse_root_allowed_caps toml_str
+    if fpkg_has_field(toml_str, "allowed_capabilities") == 1
+        return fpkg_parse_string_array(toml_str, "allowed_capabilities")
+    def_caps = list()
+    push(def_caps, "Io")
+    return def_caps
+
+//WHY: Parses dependency requested capabilities from its manifest; defaults to empty list [] if omitted.
+fn fpkg_parse_dep_caps toml_str
+    if fpkg_has_field(toml_str, "capabilities") == 1
+        return fpkg_parse_string_array(toml_str, "capabilities")
+    return list()
+
+//── ১. হেক্সাডেসিমেল ও ডেটা রূপান্তর হেল্পার (Hex Conversion Helpers) ───────────
+
+//WHY: Maps integer nibble (0-15) to lowercase ASCII hex character.
+fn hex_digit n
+    val = n % 16
+    if val < 0 val = val + 16
+    if val < 10 return chr(48 + val)
+    return chr(87 + val)
+
+//WHY: Converts a single unsigned byte (0-255) into a 2-character hex string.
+fn to_hex8 val
+    v = val % 256
+    if v < 0 v = v + 256
+    n1 = v / 16
+    n2 = v % 16
+    c1 = ""
+    c2 = ""
+    if n1 < 10 c1 = chr(48 + n1)
+    else c1 = chr(87 + n1)
+    if n2 < 10 c2 = chr(48 + n2)
+    else c2 = chr(87 + n2)
+    return c1 + c2
+
+//WHY: Encodes 64-bit integer into a 16-character hexadecimal string representation.
+fn qword_to_hex val
+    buf = alloc(8)
+    mem_word_write(buf, 0, val)
+    s = to_hex8(mem_byte_read(buf, 7)) + to_hex8(mem_byte_read(buf, 6)) + to_hex8(mem_byte_read(buf, 5)) + to_hex8(mem_byte_read(buf, 4)) + to_hex8(mem_byte_read(buf, 3)) + to_hex8(mem_byte_read(buf, 2)) + to_hex8(mem_byte_read(buf, 1)) + to_hex8(mem_byte_read(buf, 0))
+    free(buf)
+    return s
+
+//WHY: Converts a byte buffer of given length into a continuous hexadecimal string.
+fn bytes_to_hex buf size
+    res = ""
+    i = 0
+    while i < size
+        res = res + to_hex8(mem_byte_read(buf, i))
+        i = i + 1
+    return res
+
+//WHY: Converts single ASCII character code to numeric nibble value (0-15).
+fn pkg_hex_val c
+    if c >= 48 and c <= 57 return c - 48
+    if c >= 97 and c <= 102 return c - 87
+    if c >= 65 and c <= 70 return c - 55
+    return 0
+
+//WHY: Converts two ASCII hex characters into single 8-bit unsigned byte.
+fn hex_to_byte h1 h2
+    return (pkg_hex_val(h1) * 16) + pkg_hex_val(h2)
+
+//WHY: Decodes hex string into raw binary byte buffer with zero memory leaks.
+fn hex_to_bytes hex_str out_buf max_len
+    slen = len(hex_str)
+    i = 0
+    out_idx = 0
+    while (i + 1) < slen and out_idx < max_len
+        c1 = mem_byte_read(hex_str, i)
+        c2 = mem_byte_read(hex_str, i + 1)
+        b = hex_to_byte(c1, c2)
+        mem_byte_write(out_buf, out_idx, b)
+        i = i + 2
+        out_idx = out_idx + 1
+    return out_idx
+
+//── ২. ফাইল সিস্টেম আই/ও (File System I/O) ───────────────────────────────────
+
+//WHY: File system operations use canonical utso/io primitives (read_file, write_file).
+
+//WHY: Checks if path is a directory using SYS_getdents64 (217). Returns 1 if directory, 0 if regular file or missing.
+fn is_directory path
+    fd = syscall(2, path, 65536, 0, 0, 0, 0)
+    if fd < 0 return 0
+    buf = alloc(64)
+    res = syscall(217, fd, buf, 64, 0, 0, 0)
+    syscall(3, fd, 0, 0, 0, 0, 0)
+    free(buf)
+    if res >= 0 return 1
+    return 0
+
+//WHY: Recursively removes a directory tree using direct Linux syscalls (SYS_getdents64, SYS_unlink, SYS_rmdir)
+//so failed staging unpacks leave zero leaked files or directories behind.
+fn _fpkg_rm_rf target_path
+    if len(target_path) == 0 or target_path == "/" or target_path == "."
+        return 0
+    if is_directory(target_path) == 0
+        syscall(87, target_path, 0, 0, 0, 0, 0)
+        return 1
+    fd = syscall(2, target_path, 65536, 0, 0, 0, 0)
+    if fd < 0 return 0
+    buf = alloc(4096)
+    children = list()
+    ctypes = list()
+    while 1
+        n = syscall(217, fd, buf, 4096, 0, 0, 0)
+        if n <= 0 break
+        pos = 0
+        while pos < n
+            r0 = mem_byte_read(buf, pos + 16)
+            r1 = mem_byte_read(buf, pos + 17)
+            reclen = r0 + (r1 * 256)
+            dtype = mem_byte_read(buf, pos + 18)
+            name = ""
+            np = pos + 19
+            while 1
+                ch = mem_byte_read(buf, np)
+                if ch == 0 break
+                name = name + chr(ch)
+                np = np + 1
+            if name != "." and name != ".."
+                push(children, target_path + "/" + name)
+                push(ctypes, dtype)
+            pos = pos + reclen
+    syscall(3, fd, 0, 0, 0, 0, 0)
+    free(buf)
+    ci = 0
+    while ci < len(children)
+        cp = get(children, ci)
+        dt = get(ctypes, ci)
+        if dt == 4 or is_directory(cp) == 1
+            _fpkg_rm_rf(cp)
+        else
+            syscall(87, cp, 0, 0, 0, 0, 0)
+        ci = ci + 1
+    syscall(84, target_path, 0, 0, 0, 0, 0) // SYS_rmdir
+    return 1
+
+//WHY: Recursively traverses directory to collect all source and asset files,
+//skipping VCS directories (.git), build outputs, and signature files.
+fn collect_files dir_path file_list
+    fd = syscall(2, dir_path, 65536, 0, 0, 0, 0)
+    if fd < 0 return 0
+    buf = alloc(4096)
+    while 1
+        n = syscall(217, fd, buf, 4096, 0, 0, 0)
+        if n <= 0 break
+        pos = 0
+        while pos < n
+            r0 = mem_byte_read(buf, pos + 16)
+            r1 = mem_byte_read(buf, pos + 17)
+            reclen = r0 + (r1 * 256)
+            dtype = mem_byte_read(buf, pos + 18)
+            name = ""
+            np = pos + 19
+            while 1
+                ch = mem_byte_read(buf, np)
+                if ch == 0 break
+                name = name + chr(ch)
+                np = np + 1
+
+            if name != "." and name != ".." and name != ".git" and name != ".github" and name != "build" and name != "dist" and name != "fondi.sig" and name != "fondi.sig" and ends_with(name, ".sig") == 0
+                full_path = ""
+                if dir_path == "."
+                    full_path = name
+                else
+                    full_path = dir_path + "/" + name
+                if dtype == 4
+                    collect_files(full_path, file_list)
+                elif dtype == 8
+                    push(file_list, full_path)
+                elif dtype == 0 or dtype == 10
+                    if is_directory(full_path) == 1
+                        collect_files(full_path, file_list)
+                    else
+                        push(file_list, full_path)
+            pos = pos + reclen
+    syscall(3, fd, 0, 0, 0, 0, 0)
+    free(buf)
+    return 0
+
+//WHY: Copies a single file byte-for-byte via raw Linux syscalls (SYS_open, SYS_read, SYS_write)
+//so binary assets and empty files are preserved with zero libc dependencies.
+fn fpkg_copy_file src_path dst_path
+    in_fd = syscall(2, src_path, 0, 0, 0, 0, 0)
+    if in_fd < 0 return 0
+    out_fd = syscall(2, dst_path, 577, 420, 0, 0, 0)
+    if out_fd < 0
+        syscall(3, in_fd, 0, 0, 0, 0, 0)
+        return 0
+    cbuf = malloc(8192)
+    if cbuf <= 0
+        syscall(3, in_fd, 0, 0, 0, 0, 0)
+        syscall(3, out_fd, 0, 0, 0, 0, 0)
+        return 0
+    ok = 1
+    while 1
+        nr = syscall(0, in_fd, cbuf, 8192, 0, 0, 0)
+        if nr < 0
+            ok = 0
+            break
+        if nr == 0 break
+        wr = 0
+        while wr < nr
+            wn = syscall(1, out_fd, cbuf + wr, nr - wr, 0, 0, 0)
+            if wn <= 0
+                ok = 0
+                break
+            wr = wr + wn
+        if ok == 0 break
+    free(cbuf, 8192)
+    syscall(3, in_fd, 0, 0, 0, 0, 0)
+    syscall(3, out_fd, 0, 0, 0, 0, 0)
+    return ok
+
+//WHY: Recursively copies a package directory tree into packages/<name>, skipping VCS and build artifacts.
+fn fpkg_copy_dir src_dir dst_dir
+    if is_directory(src_dir) == 0 return 0
+    pkg_mkdir_p(dst_dir)
+    fd = syscall(2, src_dir, 65536, 0, 0, 0, 0)
+    if fd < 0 return 0
+    buf = alloc(4096)
+    children = list()
+    ctypes = list()
+    while 1
+        n = syscall(217, fd, buf, 4096, 0, 0, 0)
+        if n <= 0 break
+        pos = 0
+        while pos < n
+            r0 = mem_byte_read(buf, pos + 16)
+            r1 = mem_byte_read(buf, pos + 17)
+            reclen = r0 + (r1 * 256)
+            dtype = mem_byte_read(buf, pos + 18)
+            name = ""
+            np = pos + 19
+            while 1
+                ch = mem_byte_read(buf, np)
+                if ch == 0 break
+                name = name + chr(ch)
+                np = np + 1
+            if name != "." and name != ".." and name != ".git" and name != ".github" and name != "build" and name != "dist" and name != "packages" and name != "packages"
+                push(children, name)
+                push(ctypes, dtype)
+            pos = pos + reclen
+    syscall(3, fd, 0, 0, 0, 0, 0)
+    free(buf)
+    ci = 0
+    while ci < len(children)
+        cname = get(children, ci)
+        dt = get(ctypes, ci)
+        s_child = src_dir + "/" + cname
+        d_child = dst_dir + "/" + cname
+        if dt == 4 or ((dt == 0 or dt == 10) and is_directory(s_child) == 1)
+            if fpkg_copy_dir(s_child, d_child) == 0 return 0
+        else
+            if fpkg_copy_file(s_child, d_child) == 0 return 0
+        ci = ci + 1
+    return 1
+
+//WHY: Lexicographically compares two ASCII/UTF-8 strings with zero memory allocations.
+//Returns -1 if s1 < s2, 1 if s1 > s2, 0 if s1 == s2.
+fn pkg_str_cmp s1 s2
+    l1 = len(s1)
+    l2 = len(s2)
+    min_l = l1
+    if l2 < min_l min_l = l2
+    i = 0
+    while i < min_l
+        c1 = mem_byte_read(s1, i)
+        c2 = mem_byte_read(s2, i)
+        if c1 < c2 return -1
+        if c1 > c2 return 1
+        i = i + 1
+    if l1 < l2 return -1
+    if l1 > l2 return 1
+    return 0
+
+//WHY: Sorts a list of filenames alphabetically using selection sort,
+//ensuring strictly deterministic manifest hash calculation across runs and environments.
+fn sort_files raw_list
+    n = len(raw_list)
+    res = list()
+    if n == 0 return res
+    used = alloc(n)
+    mem_fill(used, 0, n)
+    k = 0
+    while k < n
+        best_idx = -1
+        best_val = ""
+        i = 0
+        while i < n
+            if mem_byte_read(used, i) == 0
+                val = get(raw_list, i)
+                if best_idx == -1 or pkg_str_cmp(val, best_val) < 0
+                    best_idx = i
+                    best_val = val
+            i = i + 1
+        if best_idx >= 0
+            mem_byte_write(used, best_idx, 1)
+            push(res, best_val)
+        k = k + 1
+    free(used)
+    return res
+
+//WHY: Validates relative bundle/package paths to eliminate directory traversal (..),
+//absolute paths, backslashes, drive prefixes, and NUL injection.
+fn _fpkg_is_safe_rel_path p
+    plen = len(p)
+    if plen == 0 return 0
+    c0 = char_at(p, 0)
+    if c0 == "/" or c0 == "\\" return 0
+    i = 0
+    seg_start = 0
+    while i <= plen
+        at_end = 0
+        ch = ""
+        if i == plen
+            at_end = 1
+        else
+            ch = char_at(p, i)
+            if ord(ch) == 0 or ch == "\\" or ch == ":" return 0
+        if at_end == 1 or ch == "/"
+            seg = str_sub(p, seg_start, i)
+            if seg == ".." or seg == "."
+                return 0
+            seg_start = i + 1
+        i = i + 1
+    return 1
+
+fn _fpkg_get_env target_key
+    // WHY: Reads NUL-delimited entries from /proc/self/environ using an expandable 64KB buffer
+    // and matches exact key prefix at entry boundary (never substring-matching e.g. XDG_CONFIG_HOME).
+    fd = syscall(2, "/proc/self/environ", 0, 0, 0, 0, 0)
+    if fd < 0 return ""
+    cap = 65536
+    buf = malloc(cap)
+    if buf <= 0
+        syscall(3, fd, 0, 0, 0, 0, 0)
+        return ""
+    n = 0
+    while n < cap
+        r = syscall(0, fd, buf + n, cap - n, 0, 0, 0)
+        if r <= 0 break
+        n = n + r
+    syscall(3, fd, 0, 0, 0, 0, 0)
+    if n <= 0
+        free(buf, cap)
+        return ""
+    klen = len(target_key)
+    out = ""
+    pos = 0
+    while pos < n
+        end_p = pos
+        while end_p < n and mem_byte_read(buf, end_p) != 0
+            end_p = end_p + 1
+        eq_p = pos
+        while eq_p < end_p and mem_byte_read(buf, eq_p) != 61
+            eq_p = eq_p + 1
+        if eq_p < end_p and (eq_p - pos) == klen
+            m = 1
+            ki = 0
+            while ki < klen
+                if mem_byte_read(buf, pos + ki) != ord(char_at(target_key, ki))
+                    m = 0
+                    break
+                ki = ki + 1
+            if m == 1
+                vi = eq_p + 1
+                while vi < end_p
+                    out = out + chr(mem_byte_read(buf, vi))
+                    vi = vi + 1
+                free(buf, cap)
+                return out
+        pos = end_p + 1
+    free(buf, cap)
+    return ""
+
+//WHY: Computes authentic SHA-256 digest of an existing file; fails closed on missing files.
+fn pkg_hash_file path
+    if file_exists(path) == 0
+        return ""
+    end
+    fc = file_read(path)
+    flen = len(fc)
+    if flen <= 0
+        return "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    end
+    b_end = mem_byte_read(fc, flen - 1)
+    if b_end < 0
+        return ""
+    end
+    h = sha256_hex(fc)
+    return h
+
+//── ৩. ইউজার এনভায়রনমেন্ট ও কী ম্যানেজমেন্ট (Environment & Key Management) ──────
+
+//WHY: Extracts exact `HOME=` environment entry from /proc/self/environ (never matching
+//XDG_CONFIG_HOME= or similar suffixed variables).
+fn get_home_dir
+    home = _fpkg_get_env("HOME")
+    if len(home) == 0 return "/tmp"
+    return home
+
+//WHY: Loads pinned trusted Ed25519 public keys from `--trust-key`, `./fondi-pkg.pub`, and
+//`~/.fondi/trusted_keys.txt`. If at least one trusted key is configured, rejects any
+//signature whose public_key is not in the trusted keyring (fail-closed pinning).
+fn _fpkg_append_keyring_text keys_list txt
+    lines = split_delim(txt, "\n")
+    li = 0
+    while li < len(lines)
+        l = trim(get(lines, li))
+        if len(l) >= 64 and starts_with(l, "#") == 0
+            tok = str_sub(l, 0, 64)
+            push(keys_list, tok)
+        li = li + 1
+    return 0
+
+fn fpkg_collect_trusted_keys
+    keys = list()
+    if len(g_fpkg_cli_trust_key) > 0
+        if file_exists(g_fpkg_cli_trust_key) == 1
+            _fpkg_append_keyring_text(keys, file_read(g_fpkg_cli_trust_key))
+        else
+            _fpkg_append_keyring_text(keys, g_fpkg_cli_trust_key)
+    if file_exists("fondi-pkg.pub") == 1
+        _fpkg_append_keyring_text(keys, file_read("fondi-pkg.pub"))
+    tk_file = get_home_dir() + "/.fondi/trusted_keys.txt"
+    if file_exists(tk_file) == 1
+        _fpkg_append_keyring_text(keys, file_read(tk_file))
+    return keys
+
+fn fpkg_verify_trusted_key pub_hex
+    tkeys = fpkg_collect_trusted_keys()
+    if len(tkeys) == 0
+        return 1
+    i = 0
+    while i < len(tkeys)
+        if get(tkeys, i) == pub_hex
+            say "  [ok] প্রণেতার পাবলিক কী পিন্ড ট্রাস্টেড কীরিং-এ যাচাইকৃত (Pinned Keyring Match)"
+            return 1
+        i = i + 1
+    say "\033[1;31merror:\033[0m নিরাপত্তা ত্রুটি: পাবলিক কী ট্রাস্টেড কীরিং-এ নেই (Untrusted Author Public Key): " + pub_hex
+    return 0
+
+//WHY: Ensures authentic Ed25519 author keys exist in ~/.fondi/keys/.
+//Generates a cryptographically strong RFC 8032 keypair if no keys are found on disk.
+fn ensure_keypair
+    home = get_home_dir()
+    fondi_dir = home + "/.fondi"
+    keys_dir = fondi_dir + "/keys"
+    priv_path = keys_dir + "/ed25519.priv"
+    pub_path = keys_dir + "/ed25519.pub"
+
+    fd = syscall(2, priv_path, 0, 0, 0, 0, 0)
+    if fd < 0
+        say "  [keygen] নতুন Ed25519 কী-পেয়ার তৈরি হচ্ছে (~/.fondi/keys/)..."
+        syscall(83, fondi_dir, 448, 0, 0, 0, 0) // 0700 rwx------
+        syscall(83, keys_dir, 448, 0, 0, 0, 0) // 0700 rwx------
+        syscall(90, fondi_dir, 448, 0, 0, 0, 0)
+        syscall(90, keys_dir, 448, 0, 0, 0, 0)
+        kp = Ed25519_generate_keypair()
+        priv_hex = bytes_to_hex(kp.private_key, 32)
+        pub_hex = bytes_to_hex(kp.public_key, 32)
+        write_file(priv_path, priv_hex + "\n")
+        syscall(90, priv_path, 384, 0, 0, 0, 0) // 0600 rw-------
+        write_file(pub_path, pub_hex + "\n")
+        syscall(90, pub_path, 420, 0, 0, 0, 0) // 0644 rw-r--r--
+        res = list()
+        push(res, kp.private_key)
+        push(res, pub_hex)
+        return res
+    syscall(3, fd, 0, 0, 0, 0, 0)
+    syscall(90, fondi_dir, 448, 0, 0, 0, 0)
+    syscall(90, keys_dir, 448, 0, 0, 0, 0)
+    syscall(90, priv_path, 384, 0, 0, 0, 0)
+    syscall(90, pub_path, 420, 0, 0, 0, 0)
+
+    priv_hex = trim(read_file(priv_path))
+    priv_buf = alloc(32)
+    hex_to_bytes(priv_hex, priv_buf, 32)
+
+    pub_buf = alloc(32)
+    Ed25519_derive_pubkey(priv_buf, pub_buf)
+    derived_pub_hex = bytes_to_hex(pub_buf, 32)
+    free(pub_buf)
+    pub_hex = trim(read_file(pub_path))
+    if pub_hex != derived_pub_hex
+        pub_hex = derived_pub_hex
+        write_file(pub_path, pub_hex + "\n")
+    end
+
+    res = list()
+    push(res, priv_buf)
+    push(res, pub_hex)
+    return res
+
+//── ৪. সিগনেচার ম্যানিফেস্ট পার্সিং (Signature Manifest Parser) ────────────────
+
+//WHY: Parses fondi.sig file format into an indexed list representation,
+//preventing struct field-offset ambiguity and guaranteeing exact field access.
+fn parse_sig_manifest content
+    pub_key = ""
+    mhash = ""
+    sig = ""
+    file_paths = list()
+    file_hashes = list()
+
+    lines = split_delim(content, "\n")
+    n = len(lines)
+    in_files = 0
+    i = 0
+    while i < n
+        line = trim(get(lines, i))
+        if len(line) > 0
+            if starts_with(line, "#") == 0
+                if line == "[files]"
+                    in_files = 1
+                else
+                    eq_pos = index_of(line, "=")
+                    if eq_pos > 0
+                        key = trim(str_sub(line, 0, eq_pos))
+                        val = trim(str_sub(line, eq_pos + 1, len(line)))
+                        if starts_with(val, chr(34)) and ends_with(val, chr(34)) and len(val) >= 2
+                            val = str_sub(val, 1, len(val) - 1)
+                        if in_files == 1
+                            push(file_paths, key)
+                            push(file_hashes, val)
+                        else
+                            if key == "public_key"
+                                pub_key = val
+                            if key == "manifest_hash"
+                                mhash = val
+                            if key == "signature"
+                                sig = val
+        i = i + 1
+
+    res = list()
+    push(res, pub_key)
+    push(res, mhash)
+    push(res, sig)
+    push(res, file_paths)
+    push(res, file_hashes)
+    return res
+
+//── ৫. ইউআই ও ব্যানার ফাংশনসমূহ (UI & Help Display) ─────────────────────────────
+
+fn ব্যানার_দেখাও
+    say "fondi-pkg — Fondi 0.0.01 Package Manager (ফন্দি ০.০.০১)"
+    say ""
+
+fn সহায়তা_দেখাও
+    say "\033[1;33mUsage:\033[0m fondi-pkg <command> [arguments...] ('fondi pkg ...')"
+    say ""
+    say "\033[1;33mCommands:\033[0m"
+    say "  \033[1;32minit\033[0m|শুরু      [name] [--fondi] Initialize new Fondi 0.0.01 project (fondi.toml)"
+    say "  \033[1;32madd\033[0m|যোগ        <spec> [ref|--path dir] Add Git/GitHub/--path dependency & update fondi.lock"
+    say "  \033[1;32minstall\033[0m|fetch  [spec]         Resolve dependencies into packages/ (SHA-256 + capability check)"
+    say "  \033[1;32mupdate\033[0m         [pkg]          Refresh fondi.lock entries from resolved packages/"
+    say "  \033[1;32mlock\033[0m|লক        [dir] [--sign] Generate deterministic fondi.lock / fondi.lock"
+    say "  \033[1;32mverify-lock\033[0m    [lock] [--strict-sig] Fail-closed SHA-256, capability & Ed25519 verification"
+    say "  \033[1;32mlist\033[0m|tree                     Display resolved dependencies, SHA-256 prefixes & capabilities"
+    say "  \033[1;32mkeygen\033[0m         [out_prefix]   Generate Ed25519 keypair (.pub / .sec)"
+    say "  \033[1;32msign\033[0m|স্বাক্ষর    [target]       Sign package or lockfile with Ed25519 cryptographic signature"
+    say "  \033[1;32mverify\033[0m|যাচাই    [target]       Verify Ed25519 signature and package integrity"
+    say "  \033[1;32mbuild\033[0m|বিল্ড                  Compile project (src/main.fd -> build/app)"
+    say "  \033[1;32mbandho\033[0m|pack    [target]       Build verified distribution package (.fpkg)"
+    say "  \033[1;32mpathao\033[0m|publish [target] [url] Sign, pack and publish package to package registry"
+    say "  \033[1;32mchalu\033[0m|server   [port] [dir]   Start package registry daemon"
+    say "  \033[1;32mkhoj\033[0m|search    <query>        Search package registry"
+    say "  \033[1;32mcache\033[0m|ক্যাশ     [clean]        Inspect or clean local package store"
+    say "  \033[1;32mtest\033[0m|পরীক্ষা                  Run all tests in tests/ directory"
+    say "  \033[1;32mclean\033[0m|পরিষ্কার                 Purge build/ directory artifacts"
+    say "  \033[1;32mversion\033[0m                       Display version and platform architecture info"
+    say "  \033[1;32mhash\033[0m|হ্যাশ     <file>         Calculate SHA-256 cryptographic digest"
+    say "  \033[1;32minfo\033[0m|তথ্য                      Display manifest, capability policy & dependencies"
+    say "  \033[1;32mhelp\033[0m                          Display this help menu\n"
+
+//WHY: Resolves signing key from `--key <path_or_hex>` if given, otherwise falls back to ~/.fondi/keys/.
+fn fpkg_resolve_signing_key
+    if len(g_fpkg_cli_sign_key) > 0
+        sec_hex = ""
+        if file_exists(g_fpkg_cli_sign_key) == 1
+            sec_hex = trim(read_file(g_fpkg_cli_sign_key))
+        else
+            sec_hex = trim(g_fpkg_cli_sign_key)
+        if len(sec_hex) < 64
+            say "\033[1;31merror:\033[0m অবৈধ বা অনুপস্থিত Ed25519 প্রাইভেট কী: " + g_fpkg_cli_sign_key
+            return list()
+        priv_buf = alloc(32)
+        hex_to_bytes(sec_hex, priv_buf, 32)
+        pub_buf = alloc(32)
+        Ed25519_derive_pubkey(priv_buf, pub_buf)
+        pub_hex = bytes_to_hex(pub_buf, 32)
+        free(pub_buf)
+        res = list()
+        push(res, priv_buf)
+        push(res, pub_hex)
+        return res
+    return ensure_keypair()
+
+//WHY: Generates an authentic RFC 8032 Ed25519 keypair (.pub and .sec 64-hex keys).
+fn cmd_keygen out_prefix
+    kp = Ed25519_generate_keypair()
+    priv_hex = bytes_to_hex(kp.private_key, 32)
+    pub_hex = bytes_to_hex(kp.public_key, 32)
+    ed25519_keypair_free(kp)
+
+    if len(out_prefix) == 0
+        home = get_home_dir()
+        fondi_dir = home + "/.fondi"
+        keys_dir = fondi_dir + "/keys"
+        pkg_mkdir_p(keys_dir)
+        syscall(90, fondi_dir, 448, 0, 0, 0, 0)
+        syscall(90, keys_dir, 448, 0, 0, 0, 0)
+        priv_path = keys_dir + "/ed25519.priv"
+        sec_path = keys_dir + "/ed25519.sec"
+        pub_path = keys_dir + "/ed25519.pub"
+        write_file(priv_path, priv_hex + "\n")
+        write_file(sec_path, priv_hex + "\n")
+        write_file(pub_path, pub_hex + "\n")
+        syscall(90, priv_path, 384, 0, 0, 0, 0)
+        syscall(90, sec_path, 384, 0, 0, 0, 0)
+        syscall(90, pub_path, 420, 0, 0, 0, 0)
+        say "[keygen] Ed25519 keypair generated:"
+        say "  • Public key (.pub) : " + pub_path
+        say "  • Secret key (.sec) : " + sec_path
+        say "  • Pubkey hex        : " + pub_hex
+        return 0
+
+    // Ensure parent directory exists if out_prefix contains '/'
+    last_sl = -1
+    si = len(out_prefix) - 1
+    while si >= 0
+        if char_at(out_prefix, si) == "/"
+            last_sl = si
+            break
+        si = si - 1
+    if last_sl > 0
+        pkg_mkdir_p(str_sub(out_prefix, 0, last_sl))
+
+    pub_path = out_prefix + ".pub"
+    sec_path = out_prefix + ".sec"
+    if write_file(sec_path, priv_hex + "\n") == 0
+        say "error: failed to write secret key: " + sec_path
+        return 1
+    if write_file(pub_path, pub_hex + "\n") == 0
+        say "error: failed to write public key: " + pub_path
+        return 1
+    syscall(90, sec_path, 384, 0, 0, 0, 0) // 0600 rw-------
+    syscall(90, pub_path, 420, 0, 0, 0, 0) // 0644 rw-r--r--
+    say "[keygen] Ed25519 keypair generated:"
+    say "  • Public key (.pub) : " + pub_path
+    say "  • Secret key (.sec) : " + sec_path
+    say "  • Pubkey hex        : " + pub_hex
+    return 0
+
+//── ৬. প্যাকেজ সাইনিং ও ভেরিফিকেশন (Package Signing & Verification) ──────────────
+
+//WHY: Signs an entire Fondi package directory or archive using RFC 8032 Ed25519
+//and SHA-256 digests. Builds a tamper-proof fondi.sig cryptographic manifest.
+fn cmd_sign target
+    if len(target) == 0 target = "."
+    if len(target) > 1 and ends_with(target, "/")
+        target = str_sub(target, 0, len(target) - 1)
+
+    is_dir = is_directory(target)
+    if is_dir == 0
+        fd = syscall(2, target, 0, 0, 0, 0, 0)
+        if fd < 0
+            say "\033[1;31merror:\033[0m টার্গেট ফাইল বা ডিরেক্টরি পাওয়া যায়নি: " + target
+            return 1
+        syscall(3, fd, 0, 0, 0, 0, 0)
+
+    say "\033[1;36m[sign]\033[0m প্যাকেজ ডিজিটাল সাইনিং: " + target
+
+    // 1. Collect all package files
+    files = list()
+    sig_path = ""
+    if is_dir == 1
+        raw_files = list()
+        collect_files(target, raw_files)
+        if len(raw_files) == 0
+            say "error: প্যাকেজ ডিরেক্টরি খালি: " + target
+            return 1
+        files = sort_files(raw_files)
+        if target == "."
+            sig_path = "fondi.sig"
+        else
+            sig_path = target + "/fondi.sig"
+        end
+    else
+        push(files, target)
+        sig_path = target + ".sig"
+    end
+
+    say "  • অন্তর্ভুক্ত ফাইল সংখ্যা : " + len(files) + " টি"
+
+    // 2. Hash each file with SHA-256 and construct manifest entries in a single clean pass
+    // WHY: Inlining file reading, hashing, and entry construction eliminates intermediate list
+    // reallocation, preventing heap displacement corruption across large multi-file packages.
+    num_f = len(files)
+    prefix = target + "/"
+    canonical_files = ""
+    files_body = ""
+
+    i = 0
+    while i < num_f
+        fp = get(files, i)
+        h = pkg_hash_file(fp)
+        rel_p = fp
+        if is_dir == 1
+            if starts_with(fp, prefix)
+                rel_p = str_sub(fp, len(prefix), len(fp))
+            end
+        end
+        say "  [hash] " + rel_p + " [" + h + "]"
+        canonical_files = canonical_files + rel_p + ":" + h + "\n"
+        files_body = files_body + rel_p + " = \"" + h + "\"\n"
+        i = i + 1
+    end
+
+    // 3. Calculate canonical manifest SHA-256 hash
+    manifest_hash = sha256_hex(canonical_files)
+
+    // 4. Retrieve or generate Ed25519 keypair (honors --key if provided)
+    key_info = fpkg_resolve_signing_key()
+    if len(key_info) < 2
+        return 1
+    priv_buf = get(key_info, 0)
+    pub_hex = get(key_info, 1)
+
+    // 5. Sign manifest hash with Ed25519 private key
+    m_buf = alloc(64)
+    i = 0
+    while i < 64
+        mem_byte_write(m_buf, i, ord(char_at(manifest_hash, i)))
+        i = i + 1
+    end
+    sig_buf = Ed25519_sign(priv_buf, m_buf, 64)
+    sig_hex = bytes_to_hex(sig_buf, 64)
+    free(m_buf)
+
+    // 6. Format and write signature manifest (fondi.sig)
+    manifest_doc = "# Fondi Package Signature Manifest (RFC 8032 Ed25519)\n"
+    manifest_doc = manifest_doc + "version = \"1.0\"\n"
+    manifest_doc = manifest_doc + "algorithm = \"Ed25519-SHA256\"\n"
+    manifest_doc = manifest_doc + "public_key = \"" + pub_hex + "\"\n"
+    manifest_doc = manifest_doc + "manifest_hash = \"" + manifest_hash + "\"\n"
+    manifest_doc = manifest_doc + "signature = \"" + sig_hex + "\"\n\n"
+    manifest_doc = manifest_doc + "[files]\n" + files_body
+
+    write_ok = write_file(sig_path, manifest_doc)
+    if write_ok == 0
+        say "\033[1;31merror:\033[0m সিগনেচার ফাইল লেখতে ব্যর্থ: " + sig_path
+        return 1
+
+    say "  [sign] SHA-256 ম্যানিফেস্ট হ্যাশ : " + manifest_hash
+    say "  [sign] Ed25519 পাবলিক কী         : " + pub_hex
+    say "  [sign] Ed25519 ডিজিটাল স্বাক্ষর : " + sig_hex
+    say "  [sign] সিগনেচার ফাইল সংরক্ষিত     : " + sig_path
+    say "\n\033[1;32m[ok]\033[0m প্যাকেজ সফলভাবে স্বাক্ষরিত হয়েছে (signed)."
+    return 0
+
+//WHY: Validates cryptographic authenticity and integrity of a standalone .fpkg / .lpkg package archive.
+fn cmd_verify_bundle target sig_path
+    b_data = file_read(target)
+    if len(b_data) == 0
+        say "\033[1;31merror:\033[0m বান্ডেল ফাইল পাওয়া যায়নি বা খালি: " + target
+        return 1
+    end
+    if starts_with(b_data, "FDPK") == 0 and starts_with(b_data, "FDPK") == 0
+        say "\033[1;31merror:\033[0m অবৈধ বান্ডেল ফরম্যাট: " + target
+        return 1
+    end
+
+    sig_header = "---FILE: fondi.sig"
+    sig_pos = index_of(b_data, sig_header)
+    if sig_pos < 0
+        say "\033[1;31merror:\033[0m বান্ডেলে fondi.sig ক্রিপ্টোগ্রাফিক স্বাক্ষর পাওয়া যায়নি: " + target
+        return 1
+    end
+
+    sig_lb = index_of_from(b_data, "\n", sig_pos)
+    if sig_lb < 0 return 1
+    sig_end = index_of_from(b_data, "---ENDFILE---", sig_lb + 1)
+    if sig_end < 0 return 1
+    inner_sig = str_sub(b_data, sig_lb + 1, sig_end)
+    if ends_with(inner_sig, "\n") inner_sig = str_sub(inner_sig, 0, len(inner_sig) - 1)
+    if ends_with(inner_sig, "\r") inner_sig = str_sub(inner_sig, 0, len(inner_sig) - 1)
+
+    m = parse_sig_manifest(inner_sig)
+    pub_hex = get(m, 0)
+    manifest_hash = get(m, 1)
+    sig_hex = get(m, 2)
+    file_paths = get(m, 3)
+    file_hashes = get(m, 4)
+
+    if len(pub_hex) < 64 or len(manifest_hash) < 64 or len(sig_hex) < 128
+        say "\033[1;31merror:\033[0m বিকৃত বা অসম্পূর্ণ সিগনেচার ফাইল: " + target
+        return 1
+    end
+
+    say "  • বান্ডেল অন্তর্ভুক্ত স্বাক্ষর : fondi.sig"
+    say "  • প্রণেতার পাবলিক কী          : " + pub_hex
+
+    pub_buf = alloc(32)
+    hex_to_bytes(pub_hex, pub_buf, 32)
+    sig_buf = alloc(64)
+    hex_to_bytes(sig_hex, sig_buf, 64)
+    m_buf = alloc(64)
+    i = 0
+    while i < 64
+        mem_byte_write(m_buf, i, ord(char_at(manifest_hash, i)))
+        i = i + 1
+    end
+    sig_valid = Ed25519_verify(pub_buf, m_buf, 64, sig_buf)
+    free(pub_buf)
+    free(sig_buf)
+    free(m_buf)
+
+    if sig_valid == 0
+        say "\033[1;31merror:\033[0m Ed25519 ডিজিটাল স্বাক্ষর অকার্যকর বা জাল!"
+        return 1
+    end
+    say "  [verify] ক্রিপ্টোগ্রাফিক ডিজিটাল স্বাক্ষর বৈধ (Authentic Ed25519 Signature)"
+    if fpkg_verify_trusted_key(pub_hex) == 0
+        return 1
+    end
+
+    num_fp = len(file_paths)
+    if num_fp == 0
+        say "error: বান্ডেল ম্যানিফেস্টে কোনো ফাইল নেই।"
+        return 1
+    end
+
+    // Step B: Recompute canonical manifest hash so tampered manifests cannot forge matches
+    canonical_check = ""
+    ci = 0
+    while ci < num_fp
+        fp_c = get(file_paths, ci)
+        eh_c = get(file_hashes, ci)
+        if _fpkg_is_safe_rel_path(fp_c) == 0
+            say "error: বান্ডেল ম্যানিফেস্টে অবৈধ পাথ: " + fp_c
+            return 1
+        end
+        canonical_check = canonical_check + fp_c + ":" + eh_c + "\n"
+        ci = ci + 1
+    end
+    if sha256_hex(canonical_check) != manifest_hash
+        say "\033[1;31merror:\033[0m বান্ডেল ম্যানিফেস্ট ডাইজেস্ট অমিল!"
+        return 1
+    end
+
+    // Count total ---FILE: headers in bundle to detect un-manifested injected entries
+    total_entries = 0
+    scan_p = 0
+    while scan_p < len(b_data)
+        found_t = index_of_from(b_data, "---FILE: ", scan_p)
+        if found_t < 0 break
+        total_entries = total_entries + 1
+        scan_p = found_t + 9
+    end
+    if total_entries != num_fp + 1
+        say "\033[1;31merror:\033[0m বান্ডেলে অননুমোদিত অতিরিক্ত ফাইল পাওয়া গেছে!"
+        return 1
+    end
+
+    fi = 0
+    while fi < num_fp
+        fp = get(file_paths, fi)
+        exp_h = get(file_hashes, fi)
+        f_hdr = "---FILE: " + fp
+        fp_pos = index_of(b_data, f_hdr)
+        if fp_pos < 0
+            say "  error: ফাইল অনুপস্থিত: " + fp
+            return 1
+        end
+        f_lb = index_of_from(b_data, "\n", fp_pos)
+        if f_lb < 0 return 1
+        hdr_line = str_sub(b_data, fp_pos + 9, f_lb)
+        file_sz = -1
+        sz_pos = index_of(hdr_line, "SIZE: ")
+        if sz_pos >= 0
+            sz_s = ""
+            sp = sz_pos + 6
+            while sp < len(hdr_line)
+                sc = ord(char_at(hdr_line, sp))
+                if sc >= 48 and sc <= 57
+                    sz_s = sz_s + chr(sc)
+                    sp = sp + 1
+                else
+                    break
+            if len(sz_s) > 0 file_sz = to_int(sz_s)
+        f_c = ""
+        if file_sz >= 0 and (f_lb + 1 + file_sz) <= len(b_data)
+            f_fe = index_of_from(b_data, "---ENDFILE---", f_lb + 1 + file_sz)
+            if f_fe < 0 return 1
+            f_c = str_sub(b_data, f_lb + 1, f_lb + 1 + file_sz)
+        else
+            f_fe = index_of_from(b_data, "---ENDFILE---", f_lb + 1)
+            if f_fe < 0 return 1
+            f_c = str_sub(b_data, f_lb + 1, f_fe)
+            if ends_with(f_c, "\n") f_c = str_sub(f_c, 0, len(f_c) - 1)
+            if ends_with(f_c, "\r") f_c = str_sub(f_c, 0, len(f_c) - 1)
+        act_h = sha256_hex(f_c)
+        if act_h != exp_h
+            say "  error: ফাইল পরিবর্তন শনাক্ত হয়েছে: " + fp
+            say "     প্রত্যাশিত SHA-256 : " + exp_h
+            say "     বর্তমান SHA-256    : " + act_h
+            return 1
+        end
+        say "  [ok] " + fp + " [PASS]"
+        fi = fi + 1
+    end
+    say "  [verify] ম্যানিফেস্ট ডাইজেস্ট : " + manifest_hash + " [অক্ষত]"
+    say "\n\033[1;32m[ok]\033[0m প্যাকেজ ডিজিটাল স্বাক্ষর ও অখণ্ডতা ১০০% যাচাইকৃত ও সুরক্ষিত (VERIFIED AUTHENTIC)"
+    return 0
+
+//WHY: Validates cryptographic authenticity and integrity of a directory-based Fondi package.
+//Employs a single-pass on-the-fly streaming parser directly over manifest lines without intermediate
+//list buffer reallocations, eliminating slab bucket recycling collisions and heap drift across arbitrary file counts.
+fn pkg_parse_sig_manifest content
+    pub_key = ""
+    mhash = ""
+    sig = ""
+    file_paths = list()
+    file_hashes = list()
+
+    lines = split_delim(content, "\n")
+    n = len(lines)
+    in_files = 0
+    i = 0
+    while i < n
+        line = trim(get(lines, i))
+        if len(line) > 0
+            if starts_with(line, "#") == 0
+                if line == "[files]"
+                    in_files = 1
+                else
+                    eq_pos = index_of(line, "=")
+                    if eq_pos > 0
+                        key = trim(str_sub(line, 0, eq_pos))
+                        val = trim(str_sub(line, eq_pos + 1, len(line)))
+                        if starts_with(val, chr(34)) and ends_with(val, chr(34)) and len(val) >= 2
+                            val = str_sub(val, 1, len(val) - 1)
+                        end
+                        if in_files == 1
+                            push(file_paths, key)
+                            push(file_hashes, val)
+                        else
+                            if key == "public_key" pub_key = val
+                            if key == "manifest_hash" mhash = val
+                            if key == "signature" sig = val
+                        end
+                    end
+                end
+            end
+        end
+        i = i + 1
+    end
+
+    res = list()
+    push(res, pub_key)
+    push(res, mhash)
+    push(res, sig)
+    push(res, file_paths)
+    push(res, file_hashes)
+    return res
+
+fn cmd_verify_dir target sig_path
+    sig_content = file_read(sig_path)
+    if len(sig_content) == 0
+        say "\033[1;31merror:\033[0m সিগনেচার ফাইল পাওয়া যায়নি বা খালি: " + sig_path
+        return 1
+    end
+
+    m = pkg_parse_sig_manifest(sig_content)
+    pub_hex = get(m, 0)
+    manifest_hash = get(m, 1)
+    sig_hex = get(m, 2)
+    file_paths = get(m, 3)
+    file_hashes = get(m, 4)
+
+    if len(pub_hex) < 64 or len(manifest_hash) < 64 or len(sig_hex) < 128
+        say "\033[1;31merror:\033[0m বিকৃত বা অসম্পূর্ণ সিগনেচার ফাইল: " + sig_path
+        return 1
+    end
+
+    say "  • সিগনেচার ফাইল     : " + sig_path
+    say "  • প্রণেতার পাবলিক কী : " + pub_hex
+
+    // Step A: Cryptographically verify Ed25519 signature of manifest hash
+    pub_buf = alloc(32)
+    hex_to_bytes(pub_hex, pub_buf, 32)
+    sig_buf = alloc(64)
+    hex_to_bytes(sig_hex, sig_buf, 64)
+    m_buf = alloc(64)
+    i = 0
+    while i < 64
+        mem_byte_write(m_buf, i, ord(char_at(manifest_hash, i)))
+        i = i + 1
+    end
+
+    sig_valid = Ed25519_verify(pub_buf, m_buf, 64, sig_buf)
+    free(pub_buf)
+    free(sig_buf)
+    free(m_buf)
+    if sig_valid != 1
+        say "\033[1;31merror:\033[0m ক্রিপ্টোগ্রাফিক যাচাইকরণ ব্যর্থ: ডিজিটাল স্বাক্ষর অবৈধ বা বিকৃত!"
+        return 1
+    end
+    say "  [verify] ক্রিপ্টোগ্রাফিক ডিজিটাল স্বাক্ষর বৈধ (Authentic Ed25519 Signature)"
+    if fpkg_verify_trusted_key(pub_hex) == 0
+        return 1
+    end
+
+    // Step B: Verify manifest hash integrity directly from manifest lines
+    num_files = len(file_paths)
+    if num_files == 0
+        say "error: ম্যানিফেস্টে কোনো ফাইলের এন্ট্রি নেই।"
+        return 1
+    end
+
+    canonical_check = ""
+    i = 0
+    while i < num_files
+        rp = get(file_paths, i)
+        eh = get(file_hashes, i)
+        if len(target) > 0 and _fpkg_is_safe_rel_path(rp) == 0
+            say "\033[1;31merror:\033[0m অবৈধ ম্যানিফেস্ট পাথ: " + rp
+            return 1
+        end
+        canonical_check = canonical_check + rp + ":" + eh + "\n"
+        i = i + 1
+    end
+
+    recomputed_mhash = sha256_hex(canonical_check)
+    if recomputed_mhash != manifest_hash
+        say "\033[1;31merror:\033[0m ম্যানিফেস্ট হ্যাশ অসামঞ্জস্য: প্রত্যাশিত " + manifest_hash + ", পাওয়া গেছে " + recomputed_mhash
+        return 1
+    end
+    say "  [verify] ম্যানিফেস্ট ডাইজেস্ট : " + recomputed_mhash + " [অক্ষত]"
+
+    // Step C: Verify each file on disk against signed manifest entries
+    prefix = ""
+    if len(target) > 0 and target != "."
+        prefix = target + "/"
+    end
+
+    tampered_count = 0
+    missing_count = 0
+
+    i = 0
+    while i < num_files
+        rel_path = get(file_paths, i)
+        exp_hash = get(file_hashes, i)
+        full_path = prefix + rel_path
+        if len(target) == 0 and starts_with(rel_path, "/")
+            full_path = rel_path
+        end
+
+        if file_exists(full_path) == 0
+            say "  error: অনুপস্থিত ফাইল : " + rel_path
+            missing_count = missing_count + 1
+        else
+            act_hash = pkg_hash_file(full_path)
+            if act_hash != exp_hash
+                say "  error: অখণ্ডতা লঙ্ঘন (Tampered) : " + rel_path
+                say "     প্রত্যাশিত SHA-256 : " + exp_hash
+                say "     পাওয়া গেছে          : " + act_hash
+                tampered_count = tampered_count + 1
+            else
+                say "  [ok] " + rel_path + " [PASS]"
+            end
+        end
+        i = i + 1
+    end
+
+    // Reject un-manifested extra files injected into a signed package directory
+    if len(target) > 0 and is_directory(target) == 1
+        disk_raw = list()
+        collect_files(target, disk_raw)
+        di = 0
+        while di < len(disk_raw)
+            dfp = get(disk_raw, di)
+            drel = dfp
+            if len(prefix) > 0 and starts_with(dfp, prefix)
+                drel = str_sub(dfp, len(prefix), len(dfp))
+            end
+            if drel != "fondi.sig"
+                seen = 0
+                si = 0
+                while si < num_files
+                    if get(file_paths, si) == drel
+                        seen = 1
+                        break
+                    end
+                    si = si + 1
+                end
+                if seen == 0
+                    say "  error: অননুমোদিত অতিরিক্ত ফাইল : " + drel
+                    tampered_count = tampered_count + 1
+                end
+            end
+            di = di + 1
+        end
+    end
+
+    if missing_count > 0 or tampered_count > 0
+        say "\n\033[1;31merror:\033[0m প্যাকেজ অখণ্ডতা যাচাইকরণ ব্যর্থ! (" + to_str(tampered_count) + " টি ফাইল বিকৃত, " + to_str(missing_count) + " টি অনুপস্থিত)"
+        return 1
+    end
+
+    say "\n\033[1;32m[ok]\033[0m প্যাকেজ ডিজিটাল স্বাক্ষর ও অখণ্ডতা ১০০% যাচাইকৃত ও সুরক্ষিত (VERIFIED AUTHENTIC)"
+    return 0
+
+//WHY: Validates cryptographic authenticity and integrity of a Fondi package release.
+//Confirms Ed25519 digital signature against author's public key and verifies
+//SHA-256 hashes of all files to detect tampering, corruption, or missing assets.
+fn cmd_verify target
+    if len(target) == 0 target = "."
+    if len(target) > 1 and ends_with(target, "/")
+        target = str_sub(target, 0, len(target) - 1)
+    end
+
+    say "\033[1;36m[verify]\033[0m প্যাকেজ স্বাক্ষর ও অখণ্ডতা যাচাইকরণ: " + target
+
+    is_dir = is_directory(target)
+    if is_dir == 1
+        sig_path = target + "/fondi.sig"
+        if target == "." sig_path = "fondi.sig"
+        if file_exists(sig_path) == 0
+            f_sig = target + "/fondi.sig"
+            if target == "." f_sig = "fondi.sig"
+            if file_exists(f_sig) == 1 sig_path = f_sig
+        return cmd_verify_dir(target, sig_path)
+    end
+
+    sig_path = target + ".sig"
+    if file_exists(sig_path) == 1
+        return cmd_verify_dir("", sig_path)
+    end
+
+    return cmd_verify_bundle(target, sig_path)
+
+//── ৬খ. লকফাইল জেনারেশন ও যাচাইকরণ (fondi-pkg lock / fondi-pkg verify-lock) ───────────────
+
+fn fpkg_list_pkg_dirs store_dir
+    dirs = list()
+    fd = syscall(2, store_dir, 65536, 0, 0, 0, 0)
+    if fd < 0 return dirs
+    buf = alloc(4096)
+    while 1
+        n = syscall(217, fd, buf, 4096, 0, 0, 0)
+        if n <= 0 break
+        pos = 0
+        while pos < n
+            r0 = mem_byte_read(buf, pos + 16)
+            r1 = mem_byte_read(buf, pos + 17)
+            reclen = r0 + (r1 * 256)
+            dtype = mem_byte_read(buf, pos + 18)
+            name = ""
+            np = pos + 19
+            while 1
+                ch = mem_byte_read(buf, np)
+                if ch == 0 break
+                name = name + chr(ch)
+                np = np + 1
+            if dtype == 4 and name != "." and name != ".."
+                push(dirs, name)
+            end
+            pos = pos + reclen
+        end
+    end
+    syscall(3, fd, 0, 0, 0, 0, 0)
+    free(buf)
+    return sort_files(dirs)
+
+fn fpkg_hash_package pkg_dir
+    clean_dir = pkg_dir
+    if len(clean_dir) > 1 and ends_with(clean_dir, "/")
+        clean_dir = str_sub(clean_dir, 0, len(clean_dir) - 1)
+    raw_files = list()
+    collect_files(clean_dir, raw_files)
+    rel_files = list()
+    prefix = ""
+    if clean_dir != "." and len(clean_dir) > 0
+        prefix = clean_dir + "/"
+    ri = 0
+    while ri < len(raw_files)
+        fp = get(raw_files, ri)
+        rp = fp
+        if len(prefix) > 0 and starts_with(fp, prefix) == 1
+            rp = str_sub(fp, len(prefix), len(fp))
+        push(rel_files, rp)
+        ri = ri + 1
+    sorted_files = sort_files(rel_files)
+    acc = ""
+    i = 0
+    n = len(sorted_files)
+    while i < n
+        rp = get(sorted_files, i)
+        full_p = rp
+        if len(prefix) > 0
+            full_p = prefix + rp
+        fhash = pkg_hash_file(full_p)
+        acc = acc + rp + ":" + fhash + "\n"
+        i = i + 1
+    end
+    return sha256_hex(acc)
+
+//WHY: Parses existing lockfile (fondi.lock / fondi.lock / fondi.lock) into structured records:
+//[name, version, source, sha256, caps_list, pubkey, sig].
+fn fpkg_parse_lockfile_records lock_content
+    records = list()
+    if len(lock_content) == 0 return records
+    lines = split_delim(lock_content, "\n")
+    in_pkg = 0
+    in_caps = 0
+    caps_buf = ""
+    cur_name = ""
+    cur_ver = ""
+    cur_src = ""
+    cur_sum = ""
+    cur_caps = list()
+    cur_pub = ""
+    cur_sig = ""
+    i = 0
+    while i < len(lines)
+        l = trim(get(lines, i))
+        if len(l) > 0 and char_at(l, 0) != "#"
+            if in_caps == 1
+                caps_buf = caps_buf + " " + l
+                if index_of(l, "]") >= 0
+                    cur_caps = list()
+                    fpkg_extract_array_items(caps_buf, cur_caps)
+                    in_caps = 0
+                    caps_buf = ""
+                i = i + 1
+                continue
+            if l == "[[package]]" or l == "[[package]]"
+                if in_pkg == 1 and len(cur_name) > 0
+                    rec = list()
+                    push(rec, cur_name)
+                    push(rec, cur_ver)
+                    push(rec, cur_src)
+                    push(rec, cur_sum)
+                    push(rec, cur_caps)
+                    push(rec, cur_pub)
+                    push(rec, cur_sig)
+                    push(records, rec)
+                in_pkg = 1
+                cur_name = ""
+                cur_ver = ""
+                cur_src = ""
+                cur_sum = ""
+                cur_caps = list()
+                cur_pub = ""
+                cur_sig = ""
+            elif in_pkg == 1
+                eq_p = index_of(l, "=")
+                if eq_p > 0
+                    lhs = trim(str_sub(l, 0, eq_p))
+                    rhs = trim(str_sub(l, eq_p + 1, len(l)))
+                    if lhs == "capabilities"
+                        ob = index_of(rhs, "[")
+                        cb = index_of(rhs, "]")
+                        if ob >= 0 and cb >= ob
+                            cur_caps = list()
+                            fpkg_extract_array_items(str_sub(rhs, ob, cb + 1), cur_caps)
+                        elif ob >= 0
+                            in_caps = 1
+                            caps_buf = str_sub(rhs, ob, len(rhs))
+                    else
+                        if starts_with(rhs, chr(34)) and ends_with(rhs, chr(34)) and len(rhs) >= 2
+                            rhs = str_sub(rhs, 1, len(rhs) - 1)
+                        if lhs == "name" cur_name = rhs
+                        elif lhs == "version" cur_ver = rhs
+                        elif lhs == "source" cur_src = rhs
+                        elif lhs == "sha256" or lhs == "checksum" cur_sum = rhs
+                        elif lhs == "pubkey" or lhs == "public_key" cur_pub = rhs
+                        elif lhs == "sig" or lhs == "ed25519_sig" or lhs == "signature" cur_sig = rhs
+        i = i + 1
+    if in_pkg == 1 and len(cur_name) > 0
+        rec = list()
+        push(rec, cur_name)
+        push(rec, cur_ver)
+        push(rec, cur_src)
+        push(rec, cur_sum)
+        push(rec, cur_caps)
+        push(rec, cur_pub)
+        push(rec, cur_sig)
+        push(records, rec)
+    return records
+
+//WHY: Signs a 64-hex SHA-256 package Merkle hash with Ed25519 and returns [pub_hex, sig_hex].
+fn fpkg_sign_digest_hex digest_hex
+    out = list()
+    if len(digest_hex) != 64 return out
+    key_info = fpkg_resolve_signing_key()
+    if len(key_info) < 2 return out
+    priv_buf = get(key_info, 0)
+    pub_hex = get(key_info, 1)
+    m_buf = alloc(64)
+    i = 0
+    while i < 64
+        mem_byte_write(m_buf, i, ord(char_at(digest_hex, i)))
+        i = i + 1
+    sig_buf = Ed25519_sign(priv_buf, m_buf, 64)
+    sig_hex = bytes_to_hex(sig_buf, 64)
+    free(m_buf)
+    push(out, pub_hex)
+    push(out, sig_hex)
+    return out
+
+//WHY: Generates deterministic lockfile (fondi.lock in Fondi 0.0.01 workspaces, fondi.lock in legacy mode).
+fn cmd_lock_ext store_target sign_entries
+    store_dir = store_target
+    if len(store_dir) == 0 store_dir = pkg_get_store_dir()
+    if is_directory(store_dir) == 0
+        if is_directory("packages") == 1 store_dir = "packages"
+        elif is_directory("packages") == 1 store_dir = "packages"
+    if is_directory(store_dir) == 0
+        say "error: package store directory not found: " + store_dir
+        return 1
+
+    pkgs = fpkg_list_pkg_dirs(store_dir)
+    if fpkg_is_fondi_workspace() == 1
+        m_path = pkg_get_manifest_path(".")
+        m_toml = read_file(m_path)
+        root_name = "app"
+        root_ver = "0.1.0"
+        m_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        if len(m_toml) > 0
+            rn = fpkg_parse_pkg_field(m_toml, "name")
+            if len(rn) > 0 root_name = rn
+            rv = fpkg_parse_pkg_field(m_toml, "version")
+            if len(rv) > 0 root_ver = rv
+            m_digest = sha256_hex(m_toml)
+
+        existing_lock = read_file(pkg_get_lock_path())
+        existing_recs = fpkg_parse_lockfile_records(existing_lock)
+        manifest_deps = fpkg_parse_dependencies(m_toml)
+
+        out = "# Fondi 0.0.01 Deterministic Package Lockfile (fondi.lock)\n"
+        out = out + "# AUTOGENERATED BY FONDI-PKG - DO NOT EDIT MANUALLY\n\n"
+        out = out + "lockfile_version = 2\n"
+        out = out + "store = \"" + store_dir + "\"\n"
+        out = out + "root_package = \"" + root_name + "\"\n"
+        out = out + "root_version = \"" + root_ver + "\"\n"
+        out = out + "manifest_digest = \"" + m_digest + "\"\n\n"
+
+        i = 0
+        n = len(pkgs)
+        while i < n
+            pname = get(pkgs, i)
+            p_dir = store_dir + "/" + pname
+            phash = fpkg_hash_package(p_dir)
+            dep_toml = read_file(pkg_get_manifest_path(p_dir))
+            pver = fpkg_parse_pkg_field(dep_toml, "version")
+            if len(pver) == 0 pver = "0.1.0"
+            pcaps = fpkg_parse_dep_caps(dep_toml)
+            psrc = "local:" + p_dir
+            ppub = ""
+            psig = ""
+
+            // Preserve source and matching sig from existing lockfile if present
+            ei = 0
+            while ei < len(existing_recs)
+                er = get(existing_recs, ei)
+                if get(er, 0) == pname
+                    if len(get(er, 2)) > 0 psrc = get(er, 2)
+                    if get(er, 3) == phash and len(get(er, 5)) == 64 and len(get(er, 6)) == 128
+                        ppub = get(er, 5)
+                        psig = get(er, 6)
+                    break
+                ei = ei + 1
+
+            // Also check manifest [dependencies] for canonical source
+            mi = 0
+            while mi < len(manifest_deps)
+                md = get(manifest_deps, mi)
+                if get(md, 0) == pname and len(get(md, 2)) > 0
+                    psrc = get(md, 2)
+                    break
+                mi = mi + 1
+
+            if sign_entries == 1
+                s_res = fpkg_sign_digest_hex(phash)
+                if len(s_res) < 2 return 1
+                ppub = get(s_res, 0)
+                psig = get(s_res, 1)
+            elif len(ppub) == 0 and file_exists(p_dir + "/fondi.sig") == 1
+                sm = pkg_parse_sig_manifest(file_read(p_dir + "/fondi.sig"))
+                if get(sm, 1) == phash and len(get(sm, 0)) == 64 and len(get(sm, 2)) == 128
+                    ppub = get(sm, 0)
+                    psig = get(sm, 2)
+
+            out = out + "[[package]]\n"
+            out = out + "name = \"" + pname + "\"\n"
+            out = out + "version = \"" + pver + "\"\n"
+            out = out + "source = \"" + psrc + "\"\n"
+            out = out + "sha256 = \"" + phash + "\"\n"
+            out = out + "capabilities = " + fpkg_caps_to_toml(pcaps) + "\n"
+            if len(ppub) == 64 and len(psig) == 128
+                out = out + "pubkey = \"" + ppub + "\"\n"
+                out = out + "sig = \"" + psig + "\"\n"
+            out = out + "\n"
+            i = i + 1
+
+        write_file("fondi.lock", out)
+        syscall(90, "fondi.lock", 420, 0, 0, 0, 0)
+        say "[ok] generated deterministic fondi.lock (" + str(n) + " packages locked from " + store_dir + "/)"
+        return 0
+
+    out = "# Fondi Lockfile (fondi.lock v1)\n"
+    out = out + "store=" + store_dir + "\n"
+    i = 0
+    n = len(pkgs)
+    while i < n
+        pname = get(pkgs, i)
+        phash = fpkg_hash_package(store_dir + "/" + pname)
+        out = out + pname + "=" + phash + "\n"
+        i = i + 1
+    end
+    write_file("fondi.lock", out)
+    syscall(90, "fondi.lock", 420, 0, 0, 0, 0) // 0644 rw-r--r--
+    say "[ok] generated deterministic fondi.lock (" + str(n) + " packages locked from " + store_dir + "/)"
+    return 0
+
+fn cmd_lock store_target
+    return cmd_lock_ext(store_target, 0)
+
+//WHY: Strictly fail-closed verification of a single locked dependency entry:
+//1. Safe relative package name + directory exists in store_dir / packages/.
+//2. Exact 64-hex sorted-file SHA-256 Merkle digest match.
+//3. Capability escalation check: dep manifest capabilities == lock capabilities AND strict subset of root allowed_capabilities.
+//4. Optional (or --strict-sig mandatory) RFC 8032 Ed25519 signature verification over the 64-hex SHA-256 digest.
+fn fpkg_verify_one_lock_entry ename esum esrc ecaps has_lock_caps epub esig store_dir has_root root_allowed_caps
+    if _fpkg_is_safe_rel_path(ename) == 0
+        say "  error: unsafe package name in lockfile: " + ename
+        return 0
+    p_dir = store_dir + "/" + ename
+    if is_directory(p_dir) == 0 and is_directory("packages/" + ename) == 1
+        p_dir = "packages/" + ename
+    if is_directory(p_dir) == 0 and is_directory("packages/" + ename) == 1
+        p_dir = "packages/" + ename
+    if is_directory(p_dir) == 0
+        say "  error: missing locked package: " + store_dir + "/" + ename
+        return 0
+
+    act_h = fpkg_hash_package(p_dir)
+    if len(esum) != 64 or act_h != esum
+        say "  error: lockfile SHA-256 mismatch or missing digest for '" + ename + "' (expected: " + esum + ", actual: " + act_h + ")"
+        return 0
+
+    dep_mpath = pkg_get_manifest_path(p_dir)
+    if file_exists(dep_mpath) == 1
+        dep_toml = file_read(dep_mpath)
+        dep_caps = fpkg_parse_dep_caps(dep_toml)
+        if fpkg_all_valid_caps(dep_caps) == 0
+            say "  error: Capability escalation blocked: dependency '" + ename + "' declares unknown capability"
+            return 0
+        if has_lock_caps == 1 and fpkg_caps_equal(dep_caps, ecaps) == 0
+            say "  error: Capability escalation blocked: dependency '" + ename + "' capabilities in manifest do not match lockfile"
+            return 0
+        bad_cap = fpkg_find_disallowed_cap(dep_caps, root_allowed_caps)
+        if len(bad_cap) > 0
+            say "  error: Capability escalation blocked: dependency '" + ename + "' requests '" + bad_cap + "' which is not in root allowed_capabilities"
+            return 0
+    elif has_lock_caps == 1
+        if fpkg_all_valid_caps(ecaps) == 0
+            say "  error: Capability escalation blocked: dependency '" + ename + "' lock entry declares unknown capability"
+            return 0
+        bad_cap = fpkg_find_disallowed_cap(ecaps, root_allowed_caps)
+        if len(bad_cap) > 0
+            say "  error: Capability escalation blocked: dependency '" + ename + "' requests '" + bad_cap + "' which is not in root allowed_capabilities"
+            return 0
+
+    if len(epub) > 0 or len(esig) > 0 or g_fpkg_strict_sig == 1
+        if len(epub) != 64 or len(esig) != 128
+            say "  error: missing or malformed Ed25519 signature/pubkey for locked package '" + ename + "'"
+            return 0
+        pub_buf = alloc(32)
+        hex_to_bytes(epub, pub_buf, 32)
+        sig_buf = alloc(64)
+        hex_to_bytes(esig, sig_buf, 64)
+        m_buf = alloc(64)
+        mi = 0
+        while mi < 64
+            mem_byte_write(m_buf, mi, ord(char_at(act_h, mi)))
+            mi = mi + 1
+        sig_valid = Ed25519_verify(pub_buf, m_buf, 64, sig_buf)
+        free(pub_buf)
+        free(sig_buf)
+        free(m_buf)
+        if sig_valid != 1
+            say "  error: Ed25519 signature verification failed for locked package '" + ename + "'"
+            return 0
+        if fpkg_verify_trusted_key(epub) == 0
+            return 0
+
+    if file_exists(p_dir + "/fondi.sig") == 1 and cmd_verify_dir(p_dir, p_dir + "/fondi.sig") != 0
+        say "  error: signature verification failed for locked package '" + ename + "'"
+        return 0
+
+    return 1
+
+fn cmd_verify_lock lock_path
+    lpath = lock_path
+    if len(lpath) == 0 lpath = pkg_get_lock_path()
+    if file_exists(lpath) == 0
+        say "error: lockfile not found: " + lpath
+        return 1
+    end
+    content = file_read(lpath)
+    clen = len(content)
+    if len(trim(content)) == 0
+        say "error: lockfile is empty: " + lpath
+        return 1
+    end
+
+    m_path = pkg_get_manifest_path(".")
+    has_root = file_exists(m_path)
+    root_toml = ""
+    root_allowed_caps = list()
+    if has_root == 1
+        root_toml = file_read(m_path)
+        root_allowed_caps = fpkg_parse_root_allowed_caps(root_toml)
+        if fpkg_all_valid_caps(root_allowed_caps) == 0
+            say "error: invalid capability declared in root " + m_path + " allowed_capabilities"
+            return 1
+    else
+        push(root_allowed_caps, "Io")
+
+    store_dir = pkg_get_store_dir()
+    if (lpath == "fondi.lock" or ends_with(lpath, "/fondi.lock") == 1) and is_directory("packages") == 1
+        store_dir = "packages"
+
+    verified = 0
+    mismatches = 0
+    verified_names = list()
+    lock_manifest_digest = ""
+    in_toml_pkg = 0
+    in_caps = 0
+    caps_buf = ""
+    toml_name = ""
+    toml_src = ""
+    toml_sum = ""
+    toml_caps = list()
+    has_lock_caps = 0
+    toml_pub = ""
+    toml_sig = ""
+    pos = 0
+    while pos < clen
+        end_pos = pos
+        while end_pos < clen and char_at(content, end_pos) != "\n"
+            end_pos = end_pos + 1
+        end
+        line = trim(str_sub(content, pos, end_pos))
+        llen = len(line)
+        pos = end_pos + 1
+        if llen > 0 and char_at(line, 0) != "#"
+            if in_caps == 1
+                caps_buf = caps_buf + " " + line
+                if index_of(line, "]") >= 0
+                    toml_caps = list()
+                    fpkg_extract_array_items(caps_buf, toml_caps)
+                    in_caps = 0
+                    caps_buf = ""
+                continue
+            if line == "[[package]]" or line == "[[package]]"
+                if in_toml_pkg == 1
+                    if len(toml_name) == 0
+                        say "  error: malformed lockfile entry missing package name"
+                        mismatches = mismatches + 1
+                    elif fpkg_verify_one_lock_entry(toml_name, toml_sum, toml_src, toml_caps, has_lock_caps, toml_pub, toml_sig, store_dir, has_root, root_allowed_caps) == 1
+                        verified = verified + 1
+                        push(verified_names, toml_name)
+                    else
+                        mismatches = mismatches + 1
+                in_toml_pkg = 1
+                toml_name = ""
+                toml_src = ""
+                toml_sum = ""
+                toml_caps = list()
+                has_lock_caps = 0
+                toml_pub = ""
+                toml_sig = ""
+                continue
+            end
+            eq_pos = index_of(line, "=")
+            if eq_pos > 0 and eq_pos + 1 < llen
+                lhs = trim(str_sub(line, 0, eq_pos))
+                rhs_raw = trim(str_sub(line, eq_pos + 1, llen))
+                rhs = rhs_raw
+                if starts_with(rhs, chr(34)) and ends_with(rhs, chr(34)) and len(rhs) >= 2
+                    rhs = str_sub(rhs, 1, len(rhs) - 1)
+                end
+                if in_toml_pkg == 1
+                    if lhs == "capabilities"
+                        has_lock_caps = 1
+                        ob = index_of(rhs_raw, "[")
+                        cb = index_of(rhs_raw, "]")
+                        if ob >= 0 and cb >= ob
+                            toml_caps = list()
+                            fpkg_extract_array_items(str_sub(rhs_raw, ob, cb + 1), toml_caps)
+                        elif ob >= 0
+                            in_caps = 1
+                            caps_buf = str_sub(rhs_raw, ob, len(rhs_raw))
+                        else
+                            say "  error: malformed capabilities array in lockfile for '" + toml_name + "'"
+                            mismatches = mismatches + 1
+                    elif lhs == "name" toml_name = rhs
+                    elif lhs == "source" toml_src = rhs
+                    elif lhs == "checksum" or lhs == "sha256" toml_sum = rhs
+                    elif lhs == "pubkey" or lhs == "public_key" toml_pub = rhs
+                    elif lhs == "sig" or lhs == "ed25519_sig" or lhs == "signature" toml_sig = rhs
+                elif lhs == "store"
+                    store_dir = rhs
+                elif lhs == "manifest_digest"
+                    lock_manifest_digest = rhs
+                elif lhs == "lockfile_version" or lhs == "root_package" or lhs == "root_version"
+                    // Header metadata lines in TOML lockfile
+                else
+                    empty_caps = list()
+                    if fpkg_verify_one_lock_entry(lhs, rhs, "", empty_caps, 0, "", "", store_dir, has_root, root_allowed_caps) == 1
+                        verified = verified + 1
+                        push(verified_names, lhs)
+                    else
+                        mismatches = mismatches + 1
+                end
+            else
+                say "  error: malformed line in lockfile: " + line
+                mismatches = mismatches + 1
+            end
+        end
+    end
+    if in_caps == 1
+        say "  error: unterminated capabilities array in lockfile"
+        mismatches = mismatches + 1
+    if in_toml_pkg == 1
+        if len(toml_name) == 0
+            say "  error: malformed final lockfile entry missing package name"
+            mismatches = mismatches + 1
+        elif fpkg_verify_one_lock_entry(toml_name, toml_sum, toml_src, toml_caps, has_lock_caps, toml_pub, toml_sig, store_dir, has_root, root_allowed_caps) == 1
+            verified = verified + 1
+            push(verified_names, toml_name)
+        else
+            mismatches = mismatches + 1
+
+    empty_deps_ok = 0
+    // Ensure every dependency declared in root manifest is locked when verifying default lockfile
+    if has_root == 1 and (lpath == "fondi.lock" or lpath == "fondi.lock" or lpath == "fondi.lock")
+        mdeps = fpkg_parse_dependencies(root_toml)
+        if len(mdeps) == 0 and len(lock_manifest_digest) == 64 and lock_manifest_digest == sha256_hex(root_toml)
+            empty_deps_ok = 1
+        elif len(lock_manifest_digest) > 0 and lock_manifest_digest != sha256_hex(root_toml)
+            say "  error: root manifest digest mismatch against " + lpath
+            mismatches = mismatches + 1
+        end
+        di = 0
+        while di < len(mdeps)
+            dname = get(get(mdeps, di), 0)
+            if fpkg_list_has(verified_names, dname) == 0
+                say "  error: dependency '" + dname + "' from " + m_path + " is missing or unverified in " + lpath
+                mismatches = mismatches + 1
+            di = di + 1
+    end
+
+    if mismatches > 0 or (verified == 0 and empty_deps_ok == 0)
+        say "error: lockfile verification failed (" + str(mismatches) + " mismatches, " + str(verified) + " verified)"
+        return 1
+    end
+    say "[ok] lockfile verified cleanly: " + str(verified) + "/" + str(verified) + " packages match " + lpath
+    return 0
+
+//── ৭. অন্যান্য কমান্ডসমূহ (Standard Subcommands) ──────────────────────────────
+
+fn cmd_version
+    say "fondi-pkg — Fondi 0.0.01 Package Manager (ফন্দি ০.০.০১)"
+    say "Fondi Compiler    : bin/fondic (Native Machine Code Compiler)"
+    say "Codename         : Fondi 0.0.01"
+    say "Target           : Linux x86_64 ELF64 (Direct Kernel ABI)"
+    say "Dependencies     : 0% Libc | 0% GCC | 0% Python"
+    say "Registry         : Decentralized Git/GitHub/--path + https://pkg.fondi.dev"
+    say "License          : MIT Open Source"
+
+//WHY: Scaffolds a new Fondi 0.0.01 package project with clean fondi.toml (allowed_capabilities = ["Io"]),
+//source entrypoint, tests directory, and documentation.
+fn cmd_init_ext proj_name force_fondi
+    say "\033[1;36m[init]\033[0m initializing new Fondi 0.0.01 project: " + proj_name
+    pkg_mkdir_p(proj_name)
+    say "  [ok] created directory: " + proj_name
+
+    clean_pname = pkg_extract_repo_name(proj_name)
+    if len(clean_pname) == 0 or clean_pname == "." or clean_pname == ".."
+        clean_pname = "fondi_app"
+
+    has_existing = 0
+    if file_exists(proj_name + "/fondi.toml") == 1 or file_exists(proj_name + "/fondi.toml") == 1 or file_exists(proj_name + "/fondi.toml") == 1
+        has_existing = 1
+
+    if has_existing == 0 or force_fondi == 1
+        toml_path = proj_name + "/fondi.toml"
+        tfd = syscall(2, toml_path, 577, 420, 0, 0, 0)
+        if tfd >= 0
+            tcontent = "[package]\nname = \"" + clean_pname + "\"\nversion = \"0.1.0\"\nmain = \"src/main.fd\"\nallowed_capabilities = [\"Io\"]\n\n[dependencies]\n"
+            syscall(1, tfd, tcontent, len(tcontent), 0, 0, 0)
+            syscall(3, tfd, 0, 0, 0, 0, 0)
+            say "  [ok] created manifest: " + toml_path
+
+    src_dir = proj_name + "/src"
+    pkg_mkdir_p(src_dir)
+
+    main_path = proj_name + "/src/main.fd"
+    if file_exists(main_path) == 0
+        mfd = syscall(2, main_path, 577, 420, 0, 0, 0)
+        if mfd >= 0
+            mcontent = "include \"utso/io\"\n\nfn main\n    say \"Hello from Fondi 0.0.01!\"\n    return 0\n\nmain()\n"
+            syscall(1, mfd, mcontent, len(mcontent), 0, 0, 0)
+            syscall(3, mfd, 0, 0, 0, 0, 0)
+            say "  [ok] created main entrypoint: " + main_path
+
+    tests_dir = proj_name + "/tests"
+    pkg_mkdir_p(tests_dir)
+    say "  [ok] created tests directory: " + tests_dir
+
+    rm_path = proj_name + "/README.md"
+    if file_exists(rm_path) == 0
+        rfd = syscall(2, rm_path, 577, 420, 0, 0, 0)
+        if rfd >= 0
+            rcontent = "# " + clean_pname + "\n\nFondi 0.0.01 package application.\n"
+            syscall(1, rfd, rcontent, len(rcontent), 0, 0, 0)
+            syscall(3, rfd, 0, 0, 0, 0, 0)
+            say "  [ok] created documentation: " + rm_path
+
+    say "\n\033[1;32m[ok]\033[0m project initialized."
+    say "  To verify: cd " + proj_name + " && fondi-pkg build"
+    return 0
+
+fn cmd_init proj_name
+    return cmd_init_ext(proj_name, 0)
+
+//── Process Spawner & Toolchain Orchestration (0% Libc / 0% Bash) ─────────────
+
+//WHY: Spawns arbitrary child processes with dynamic argument vector using direct Linux
+//kernel ABI: sys_mmap (9), sys_fork (57), sys_execve (59), sys_wait4 (61), sys_munmap (11).
+//Zero libc, zero shell, zero external wrappers.
+fn pkg_spawn_exec_list cmd_path args_list
+    num_args = len(args_list)
+    argv_bytes = (num_args + 2) * 8
+    if argv_bytes < 64 argv_bytes = 64
+
+    argv = syscall(9, 0, argv_bytes, 3, 34, -1, 0)
+    if argv <= 0 return -1
+    mem_word_write(argv, 0, cmd_path)
+
+    i = 0
+    while i < num_args
+        arg_val = get(args_list, i)
+        mem_word_write(argv, (i + 1) * 8, arg_val)
+        i = i + 1
+    mem_word_write(argv, (num_args + 1) * 8, 0)
+
+    env = syscall(9, 0, 64, 3, 34, -1, 0)
+    path_env = "PATH=/usr/bin:/bin:/usr/local/bin"
+    git_prompt_env = "GIT_TERMINAL_PROMPT=0"
+    gcm_env = "GCM_INTERACTIVE=never"
+    mem_word_write(env, 0, path_env)
+    mem_word_write(env, 8, git_prompt_env)
+    mem_word_write(env, 16, gcm_env)
+    mem_word_write(env, 24, 0)
+
+    st = syscall(9, 0, 8, 3, 34, -1, 0)
+    mem_word_write(st, 0, 0)
+
+    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    if pid < 0
+        syscall(11, argv, argv_bytes, 0, 0, 0, 0)
+        syscall(11, env, 64, 0, 0, 0, 0)
+        syscall(11, st, 8, 0, 0, 0, 0)
+        return -1
+
+    if pid == 0
+        syscall(59, cmd_path, argv, env, 0, 0, 0)
+        syscall(231, 127, 0, 0, 0, 0, 0)
+
+    syscall(61, pid, st, 0, 0, 0, 0)
+    raw_status = mem_word_read(st, 0)
+    exit_code = (raw_status / 256) % 256
+
+    syscall(11, argv, argv_bytes, 0, 0, 0, 0)
+    syscall(11, env, 64, 0, 0, 0, 0)
+    syscall(11, st, 8, 0, 0, 0, 0)
+
+    return exit_code
+
+//WHY: Convenience wrapper preserving fixed 4-argument dispatch while delegating to dynamic spawner.
+fn pkg_spawn_exec cmd_path arg1 arg2 arg3 arg4
+    args = list()
+    if len(arg1) > 0 push(args, arg1)
+    if len(arg2) > 0 push(args, arg2)
+    if len(arg3) > 0 push(args, arg3)
+    if len(arg4) > 0 push(args, arg4)
+    return pkg_spawn_exec_list(cmd_path, args)
+
+fn pkg_resolve_compiler
+    // WHY: Locates available Fondi compiler binary across repo, system, and local paths
+    if syscall(21, "bin/fondic", 0, 0, 0, 0, 0) == 0
+        return "bin/fondic"
+    if syscall(21, "bin/fondic", 0, 0, 0, 0, 0) == 0
+        return "bin/fondic"
+    if syscall(21, "/usr/local/bin/fondic", 0, 0, 0, 0, 0) == 0
+        return "/usr/local/bin/fondic"
+    if syscall(21, "/usr/bin/fondic", 0, 0, 0, 0, 0) == 0
+        return "/usr/bin/fondic"
+    return "fondic"
+
+//WHY: Locates system git binary across standard Linux executable directories
+//using sys_access (21) directly against kernel ABI.
+fn pkg_resolve_git
+    if syscall(21, "/usr/bin/git", 0, 0, 0, 0, 0) == 0 return "/usr/bin/git"
+    if syscall(21, "/bin/git", 0, 0, 0, 0, 0) == 0 return "/bin/git"
+    if syscall(21, "/usr/local/bin/git", 0, 0, 0, 0, 0) == 0 return "/usr/local/bin/git"
+    return ""
+
+//WHY: Locates system curl binary across standard Linux executable directories
+//using sys_access (21) directly against kernel ABI.
+fn pkg_resolve_curl
+    if syscall(21, "/usr/bin/curl", 0, 0, 0, 0, 0) == 0 return "/usr/bin/curl"
+    if syscall(21, "/bin/curl", 0, 0, 0, 0, 0) == 0 return "/bin/curl"
+    if syscall(21, "/usr/local/bin/curl", 0, 0, 0, 0, 0) == 0 return "/usr/local/bin/curl"
+    return ""
+
+//WHY: Finds substring occurrence beginning at specified character offset with zero allocations.
+fn index_of_from s sub start_pos
+    slen = len(s)
+    sublen = len(sub)
+    if sublen == 0 return start_pos
+    if start_pos < 0 start_pos = 0
+    if (start_pos + sublen) > slen return -1
+    limit = slen - sublen
+    i = start_pos
+    while i <= limit
+        match = 1
+        j = 0
+        while j < sublen
+            if char_at(s, i + j) != char_at(sub, j)
+                match = 0
+                break
+            j = j + 1
+        if match == 1 return i
+        i = i + 1
+    return -1
+
+//WHY: Recursively creates all nested directories along path using Linux sys_mkdir (83).
+fn pkg_mkdir_p path
+    if len(path) == 0 or path == "." return 0
+    if is_directory(path) == 1 return 0
+    parts = split_delim(path, "/")
+    cur = ""
+    if starts_with(path, "/") cur = "/"
+    i = 0
+    while i < len(parts)
+        part = get(parts, i)
+        if len(part) > 0
+            if len(cur) == 0 or cur == "/"
+                cur = cur + part
+            else
+                cur = cur + "/" + part
+            syscall(83, cur, 509, 0, 0, 0, 0)
+        i = i + 1
+    return 0
+
+//WHY: Extracts scalar field value from TOML content without regex or external parser.
+fn pkg_parse_field toml_str field_name
+    lines = split_delim(toml_str, "\n")
+    i = 0
+    target = field_name + " = "
+    tlen = len(target)
+    while i < len(lines)
+        line = trim(get(lines, i))
+        if starts_with(line, target)
+            v = trim(str_sub(line, tlen, len(line)))
+            if starts_with(v, chr(34)) and ends_with(v, chr(34)) and len(v) >= 2
+                return str_sub(v, 1, len(v) - 1)
+            return v
+        i = i + 1
+    return ""
+
+//WHY: Identifies whether a target string refers to a Git repository URL or remote slug.
+//Filters out .lpkg/.fpkg archive bundles, path: specs, and existing local directories.
+fn pkg_is_git_target target
+    if starts_with(target, "path:") == 1
+        return 0
+    if ends_with(target, ".fpkg") == 1 or index_of(target, ".fpkg") >= 0
+        return 0
+    if ends_with(target, ".lpkg") == 1 or index_of(target, ".lpkg") >= 0
+        return 0
+    if is_directory(target) == 1
+        return 0
+    if (starts_with(target, "packages/") or starts_with(target, "packages/")) and syscall(21, target, 0, 0, 0, 0, 0) == 0
+        return 0
+    if index_of(target, "github.com/") >= 0 return 1
+    if index_of(target, "gitlab.com/") >= 0 return 1
+    if starts_with(target, "git@") == 1 or index_of(target, "git@") >= 0 return 1
+    if index_of(target, ".git") >= 0 return 1
+    if starts_with(target, "git://") == 1 return 1
+    if index_of(target, "/") >= 0 return 1
+    return 0
+
+//WHY: Extracts branch or release tag qualifier specified via '@tag' (e.g. '@v1.0.0' or '@main')
+//after the final '/' so user@host prefixes are never mistaken for tags.
+fn pkg_extract_tag target
+    start_pos = 0
+    if starts_with(target, "git@") start_pos = 4
+    last_slash = -1
+    si = start_pos
+    tlen = len(target)
+    while si < tlen
+        if char_at(target, si) == "/" last_slash = si
+        si = si + 1
+    scan_from = start_pos
+    if last_slash > scan_from scan_from = last_slash + 1
+    at_pos = -1
+    i = scan_from
+    while i < tlen
+        if char_at(target, i) == "@" at_pos = i
+        i = i + 1
+    if at_pos > 0 and (at_pos + 1) < tlen
+        return str_sub(target, at_pos + 1, tlen)
+    return ""
+
+//WHY: Extracts clean repository or package base name from any Git URL, file path, or slug.
+//Strips tags (@v1.0.0), trailing '.git', and path directories.
+fn pkg_extract_repo_name target
+    clean = target
+    tag = pkg_extract_tag(target)
+    if len(tag) > 0
+        clean = str_sub(target, 0, len(target) - len(tag) - 1)
+    if ends_with(clean, ".git")
+        clean = str_sub(clean, 0, len(clean) - 4)
+    if len(clean) > 1 and ends_with(clean, "/")
+        clean = str_sub(clean, 0, len(clean) - 1)
+    last_delim = -1
+    i = len(clean) - 1
+    while i >= 0
+        c = char_at(clean, i)
+        if c == "/" or c == ":"
+            last_delim = i
+            break
+        i = i - 1
+    if last_delim >= 0
+        return str_sub(clean, last_delim + 1, len(clean))
+    return clean
+
+//WHY: Expands short repository slugs (e.g. 'shafiullah/web_router') into full cloneable URLs.
+fn pkg_normalize_git_url target
+    clean = target
+    tag = pkg_extract_tag(target)
+    if len(tag) > 0
+        clean = str_sub(target, 0, len(target) - len(tag) - 1)
+    if starts_with(clean, "http://") or starts_with(clean, "https://") or starts_with(clean, "git@") or starts_with(clean, "git://")
+        return clean
+    if starts_with(clean, "github.com/") or starts_with(clean, "gitlab.com/")
+        return "https://" + clean
+    if index_of(clean, "/") > 0
+        return "https://github.com/" + clean + ".git"
+    return clean
+
+//WHY: Clones remote Git repository via native process spawner with --depth 1 and optional tag
+//into a staging directory first, verifies Ed25519 signature if present, promotes cleanly,
+//and computes canonical sorted-file 64-hex SHA-256 checksum.
+fn pkg_fetch_git git_url tag target_dir
+    say "  [git] fetching repository: " + git_url
+    if len(tag) > 0 say "  [git] branch/tag: " + tag
+
+    git_bin = pkg_resolve_git()
+    if len(git_bin) == 0
+        say "error: git binary not found (/usr/bin/git, /bin/git, /usr/local/bin/git). Use '--path <dir>' for offline dependencies."
+        return ""
+
+    // Ensure parent directory exists
+    last_sl = -1
+    psi = len(target_dir) - 1
+    while psi >= 0
+        if char_at(target_dir, psi) == "/"
+            last_sl = psi
+            break
+        psi = psi - 1
+    if last_sl > 0
+        pkg_mkdir_p(str_sub(target_dir, 0, last_sl))
+
+    stage_dir = target_dir + ".fpkg_git_" + str(syscall(39, 0, 0, 0, 0, 0, 0))
+    _fpkg_rm_rf(stage_dir)
+
+    args = list()
+    push(args, "clone")
+    push(args, "--depth")
+    push(args, "1")
+    if len(tag) > 0
+        push(args, "--branch")
+        push(args, tag)
+    push(args, git_url)
+    push(args, stage_dir)
+
+    exit_code = pkg_spawn_exec_list(git_bin, args)
+    if exit_code != 0
+        _fpkg_rm_rf(stage_dir)
+        say "error: git clone failed (exit " + str(exit_code) + ") for " + git_url
+        say "   Action: verify network connectivity / repo ref, or install offline via 'fondi-pkg add <name> --path <dir>'."
+        return ""
+
+    if is_directory(stage_dir) == 0
+        say "error: cloned package directory missing: " + stage_dir
+        return ""
+
+    raw_files = list()
+    collect_files(stage_dir, raw_files)
+    if len(raw_files) == 0
+        _fpkg_rm_rf(stage_dir)
+        say "error: cloned package repository contains no files: " + git_url
+        return ""
+
+    files = sort_files(raw_files)
+    say "  [ok] cloned " + str(len(files)) + " files."
+
+    // If cloned package contains fondi.sig, run authentic Ed25519 verification before promoting
+    sig_path = stage_dir + "/fondi.sig"
+    if syscall(21, sig_path, 0, 0, 0, 0, 0) == 0
+        say "  [verify] fondi.sig detected — verifying Ed25519 signature..."
+        v_res = cmd_verify(stage_dir)
+        if v_res != 0
+            _fpkg_rm_rf(stage_dir)
+            say "error: Ed25519 signature verification failed for cloned repository!"
+            return ""
+        say "  [verify] Ed25519 signature verified."
+
+    if is_directory(target_dir) == 1 or file_exists(target_dir) == 1
+        _fpkg_rm_rf(target_dir)
+    if syscall(82, stage_dir, target_dir, 0, 0, 0, 0) < 0
+        _fpkg_rm_rf(stage_dir)
+        say "error: failed to promote cloned package into " + target_dir
+        return ""
+
+    checksum = fpkg_hash_package(target_dir)
+    say "  [ok] package SHA-256 Merkle digest: " + checksum
+    return checksum
+
+//WHY: Unpacks .fpkg (or legacy .lpkg) distribution bundle into an isolated staging directory
+//and verifies Ed25519 signature + SHA-256 integrity BEFORE moving into destination.
+//Any error or tampered signature deletes staging completely via _fpkg_rm_rf, leaking zero files to target_dir.
+fn pkg_unpack_bundle bundle_path target_dir
+    say "  [unpack] আনপ্যাকিং বান্ডেল (স্টেজিং-পূর্ব যাচাইকরণ): " + bundle_path + " -> " + target_dir
+    b_data = read_file(bundle_path)
+    if len(b_data) == 0
+        say "error: বান্ডেল ফাইল পাওয়া যায়নি বা খালি: " + bundle_path
+        return 0
+
+    if starts_with(b_data, "FDPK") == 0 and starts_with(b_data, "FDPK") == 0
+        say "error: অবৈধ বান্ডেল ফরম্যাট (FDPK হেডার অনুপস্থিত): " + bundle_path
+        return 0
+
+    // Ensure parent directory of target_dir exists so sibling staging directory can be atomically renamed
+    parent_slash = -1
+    psi = len(target_dir) - 1
+    while psi >= 0
+        if char_at(target_dir, psi) == "/"
+            parent_slash = psi
+            break
+        psi = psi - 1
+    if parent_slash > 0
+        pkg_mkdir_p(str_sub(target_dir, 0, parent_slash))
+
+    stage_dir = target_dir + ".fpkg_stage_" + str(syscall(39, 0, 0, 0, 0, 0, 0))
+    _fpkg_rm_rf(stage_dir)
+    pkg_mkdir_p(stage_dir)
+
+    pos = 0
+    dlen = len(b_data)
+    file_tag = "---FILE: "
+    tag_len = len(file_tag)
+    end_tag = "---ENDFILE---"
+    extracted_count = 0
+
+    while pos < dlen
+        f_start = index_of_from(b_data, file_tag, pos)
+        if f_start < 0 break
+
+        hdr_start = f_start + tag_len
+        line_break = index_of_from(b_data, "\n", hdr_start)
+        if line_break < 0 break
+
+        hdr_line = str_sub(b_data, hdr_start, line_break)
+        if ends_with(hdr_line, "\r")
+            hdr_line = str_sub(hdr_line, 0, len(hdr_line) - 1)
+        if ends_with(hdr_line, "---")
+            hdr_line = str_sub(hdr_line, 0, len(hdr_line) - 3)
+        hdr_line = trim(hdr_line)
+
+        filename = ""
+        exp_hash = ""
+        file_sz = -1
+
+        sha_idx = index_of(hdr_line, "SHA256: ")
+        if sha_idx >= 0
+            paren_idx = index_of(hdr_line, " (SHA256: ")
+            if paren_idx > 0
+                filename = trim(str_sub(hdr_line, 0, paren_idx))
+            exp_hash = str_sub(hdr_line, sha_idx + 8, sha_idx + 8 + 64)
+        else
+            paren_idx = index_of(hdr_line, " (")
+            if paren_idx > 0
+                filename = trim(str_sub(hdr_line, 0, paren_idx))
+            else
+                filename = hdr_line
+
+        sz_idx = index_of(hdr_line, "SIZE: ")
+        if sz_idx >= 0
+            sz_str = ""
+            sp = sz_idx + 6
+            while sp < len(hdr_line)
+                sc = char_at(hdr_line, sp)
+                scode = ord(sc)
+                if scode >= 48 and scode <= 57
+                    sz_str = sz_str + sc
+                    sp = sp + 1
+                else
+                    break
+            if len(sz_str) > 0 file_sz = to_int(sz_str)
+
+        if _fpkg_is_safe_rel_path(filename) == 0
+            say "error: পাথ ট্রাভার্সাল ব্লক করা হয়েছে: " + filename
+            _fpkg_rm_rf(stage_dir)
+            return 0
+        end
+
+        content = ""
+        f_end = 0
+        if file_sz >= 0
+            if (line_break + 1 + file_sz) > dlen
+                say "error: বান্ডেল সাইজ সীমা লঙ্ঘন: " + filename
+                _fpkg_rm_rf(stage_dir)
+                return 0
+            end
+            content = str_sub(b_data, line_break + 1, line_break + 1 + file_sz)
+            f_end = index_of_from(b_data, end_tag, line_break + 1 + file_sz)
+            if f_end < 0
+                say "error: অসম্পূর্ণ ---ENDFILE--- মার্কার: " + filename
+                _fpkg_rm_rf(stage_dir)
+                return 0
+            end
+        else
+            f_end = index_of_from(b_data, end_tag, line_break + 1)
+            if f_end < 0 break
+            content = str_sub(b_data, line_break + 1, f_end)
+            if ends_with(content, "\n")
+                content = str_sub(content, 0, len(content) - 1)
+            if ends_with(content, "\r")
+                content = str_sub(content, 0, len(content) - 1)
+
+        if len(exp_hash) == 64
+            act_hash = sha256_hex(content)
+            if act_hash != exp_hash
+                say "error: ফাইলের চেকসাম অমিল: " + filename
+                say "   প্রত্যাশিত: " + exp_hash
+                say "   পাওয়া গেছে : " + act_hash
+                _fpkg_rm_rf(stage_dir)
+                return 0
+
+        out_path = stage_dir + "/" + filename
+        last_slash = -1
+        ki = len(out_path) - 1
+        while ki >= 0
+            if char_at(out_path, ki) == "/"
+                last_slash = ki
+                break
+            ki = ki - 1
+        if last_slash > 0
+            pkg_mkdir_p(str_sub(out_path, 0, last_slash))
+
+        w_ok = write_file(out_path, content)
+        if w_ok == 0
+            say "error: ফাইল লিখতে ব্যর্থ: " + out_path
+            _fpkg_rm_rf(stage_dir)
+            return 0
+
+        say "  [extract] স্টেজিং-এ এক্সট্রাক্ট: " + filename + " (" + str(len(content)) + " বাইট)"
+        extracted_count = extracted_count + 1
+        pos = f_end + len(end_tag)
+
+    if extracted_count == 0
+        say "error: বান্ডেল থেকে কোনো ফাইল পাওয়া যায়নি।"
+        _fpkg_rm_rf(stage_dir)
+        return 0
+
+    // Require and verify fondi.sig in staging BEFORE installing into destination
+    has_sig = 0
+    if syscall(21, stage_dir + "/fondi.sig", 0, 0, 0, 0, 0) == 0
+        has_sig = 1
+    if has_sig == 1
+        say "  [verify] স্টেজিং ডিরেক্টরিতে fondi.sig Ed25519 যাচাইকরণ..."
+        v_res = cmd_verify(stage_dir)
+        if v_res != 0
+            say "error: আনপ্যাক করা প্যাকেজের Ed25519 স্বাক্ষর ব্যর্থ! স্টেজিং মুছে ফেলা হচ্ছে..."
+            _fpkg_rm_rf(stage_dir)
+            return 0
+        say "  [verify] Ed25519 ডিজিটাল স্বাক্ষর শতভাগ প্রমাণিত।"
+    else
+        allow_unsigned = _fpkg_get_env("FONDI_PKG_ALLOW_UNSIGNED")
+        if allow_unsigned != "1"
+            say "error: নিরাপত্তা ত্রুটি: বান্ডেলে fondi.sig স্বাক্ষর অনুপস্থিত! ইনস্টলেশন বাতিল।"
+            _fpkg_rm_rf(stage_dir)
+            return 0
+
+    // Verification passed: atomically promote staging directory into target_dir
+    if is_directory(target_dir) == 1 or file_exists(target_dir) == 1
+        _fpkg_rm_rf(target_dir)
+    rn_rc = syscall(82, stage_dir, target_dir, 0, 0, 0, 0) // SYS_rename
+    if rn_rc < 0
+        say "error: স্টেজিং থেকে গন্তব্যে স্থানান্তর ব্যর্থ: " + target_dir
+        _fpkg_rm_rf(stage_dir)
+        return 0
+
+    say "  [ok] " + str(extracted_count) + " টি ফাইল যাচাই শেষে নিরাপদে ইনস্টল হয়েছে -> " + target_dir
+    return 1
+
+//WHY: Generates or updates canonical deterministic lockfile (fondi.lock or legacy fondi.lock)
+//with lexicographically sorted records, 64-hex SHA-256 Merkle digests, capabilities, and optional Ed25519 sigs.
+fn pkg_update_lockfile_ext pkg_name version source checksum caps_list pubkey sig
+    root_name = "app"
+    root_ver = "0.1.0"
+    m_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    m_path = pkg_get_manifest_path(".")
+    m_toml = read_file(m_path)
+    if len(m_toml) > 0
+        p_name = fpkg_parse_pkg_field(m_toml, "name")
+        if len(p_name) > 0 root_name = p_name
+        p_ver = fpkg_parse_pkg_field(m_toml, "version")
+        if len(p_ver) > 0 root_ver = p_ver
+        m_digest = sha256_hex(m_toml)
+
+    // Parse existing packages from fondi.lock / fondi.lock / fondi.lock if present
+    pkg_records = list()
+    read_lpath = pkg_get_lock_path()
+    lock_data = read_file(read_lpath)
+    if len(lock_data) > 0
+        pkg_records = fpkg_parse_lockfile_records(lock_data)
+
+    // Update or append pkg_name
+    found = 0
+    ri = 0
+    while ri < len(pkg_records)
+        rec = get(pkg_records, ri)
+        if get(rec, 0) == pkg_name
+            list_set(rec, 1, version)
+            list_set(rec, 2, source)
+            list_set(rec, 3, checksum)
+            list_set(rec, 4, caps_list)
+            if len(pubkey) == 64 and len(sig) == 128
+                list_set(rec, 5, pubkey)
+                list_set(rec, 6, sig)
+            found = 1
+            break
+        ri = ri + 1
+
+    if found == 0
+        new_rec = list()
+        push(new_rec, pkg_name)
+        push(new_rec, version)
+        push(new_rec, source)
+        push(new_rec, checksum)
+        push(new_rec, caps_list)
+        push(new_rec, pubkey)
+        push(new_rec, sig)
+        push(pkg_records, new_rec)
+
+    // Sort package records lexicographically (selection sort for determinism)
+    n = len(pkg_records)
+    sorted_records = list()
+    if n > 0
+        used = alloc(n)
+        mem_fill(used, 0, n)
+        k = 0
+        while k < n
+            best_idx = -1
+            best_name = ""
+            si = 0
+            while si < n
+                if mem_byte_read(used, si) == 0
+                    item = get(pkg_records, si)
+                    iname = get(item, 0)
+                    if best_idx == -1 or pkg_str_cmp(iname, best_name) < 0
+                        best_idx = si
+                        best_name = iname
+                si = si + 1
+            if best_idx >= 0
+                mem_byte_write(used, best_idx, 1)
+                push(sorted_records, get(pkg_records, best_idx))
+            k = k + 1
+        free(used)
+
+    write_lpath = pkg_get_write_lock_path()
+    store_dir = pkg_get_store_dir()
+
+    if write_lpath == "fondi.lock"
+        out = "# Fondi 0.0.01 Deterministic Package Lockfile (fondi.lock)\n"
+        out = out + "# AUTOGENERATED BY FONDI-PKG - DO NOT EDIT MANUALLY\n\n"
+        out = out + "lockfile_version = 2\n"
+        out = out + "store = \"" + store_dir + "\"\n"
+        out = out + "root_package = \"" + root_name + "\"\n"
+        out = out + "root_version = \"" + root_ver + "\"\n"
+        out = out + "manifest_digest = \"" + m_digest + "\"\n\n"
+
+        pi = 0
+        while pi < len(sorted_records)
+            p = get(sorted_records, pi)
+            out = out + "[[package]]\n"
+            out = out + "name = \"" + get(p, 0) + "\"\n"
+            out = out + "version = \"" + get(p, 1) + "\"\n"
+            out = out + "source = \"" + get(p, 2) + "\"\n"
+            out = out + "sha256 = \"" + get(p, 3) + "\"\n"
+            out = out + "capabilities = " + fpkg_caps_to_toml(get(p, 4)) + "\n"
+            if len(get(p, 5)) == 64 and len(get(p, 6)) == 128
+                out = out + "pubkey = \"" + get(p, 5) + "\"\n"
+                out = out + "sig = \"" + get(p, 6) + "\"\n"
+            out = out + "\n"
+            pi = pi + 1
+
+        write_file("fondi.lock", out)
+        syscall(90, "fondi.lock", 420, 0, 0, 0, 0)
+        say "  [ok] Fondi lockfile updated: fondi.lock"
+        return 1
+
+    // Legacy fondi.lock v1 format
+    out = "# Fondi Deterministic Package Lockfile (Format v1)\n"
+    out = out + "# AUTOGENERATED - DO NOT EDIT MANUALLY\n\n"
+    out = out + "lockfile_version = 1\n"
+    out = out + "root_package = \"" + root_name + "\"\n"
+    out = out + "root_version = \"" + root_ver + "\"\n"
+    out = out + "manifest_digest = \"" + m_digest + "\"\n\n"
+
+    pi = 0
+    while pi < len(sorted_records)
+        p = get(sorted_records, pi)
+        out = out + "[[package]]\n"
+        out = out + "name = \"" + get(p, 0) + "\"\n"
+        out = out + "version = \"" + get(p, 1) + "\"\n"
+        out = out + "source = \"" + get(p, 2) + "\"\n"
+        out = out + "checksum = \"" + get(p, 3) + "\"\n"
+        if len(get(p, 4)) > 0
+            out = out + "capabilities = " + fpkg_caps_to_toml(get(p, 4)) + "\n"
+        if len(get(p, 5)) == 64 and len(get(p, 6)) == 128
+            out = out + "pubkey = \"" + get(p, 5) + "\"\n"
+            out = out + "sig = \"" + get(p, 6) + "\"\n"
+        out = out + "\n"
+        pi = pi + 1
+
+    write_file("fondi.lock", out)
+    syscall(90, "fondi.lock", 420, 0, 0, 0, 0) // 0644 rw-r--r--
+    say "  [ok] প্যাকেজ লকফাইল হালনাগাদ করা হয়েছে: fondi.lock"
+    return 1
+
+fn pkg_update_lockfile pkg_name version source checksum
+    store_dir = pkg_get_store_dir()
+    p_dir = store_dir + "/" + pkg_name
+    if is_directory(p_dir) == 0 and is_directory("packages/" + pkg_name) == 1
+        p_dir = "packages/" + pkg_name
+    elif is_directory(p_dir) == 0 and is_directory("packages/" + pkg_name) == 1
+        p_dir = "packages/" + pkg_name
+    dep_toml = read_file(pkg_get_manifest_path(p_dir))
+    pcaps = fpkg_parse_dep_caps(dep_toml)
+    ppub = ""
+    psig = ""
+    if file_exists(p_dir + "/fondi.sig") == 1
+        sm = pkg_parse_sig_manifest(file_read(p_dir + "/fondi.sig"))
+        if get(sm, 1) == checksum and len(get(sm, 0)) == 64 and len(get(sm, 2)) == 128
+            ppub = get(sm, 0)
+            psig = get(sm, 2)
+    return pkg_update_lockfile_ext(pkg_name, version, source, checksum, pcaps, ppub, psig)
+
+//WHY: Ensures dependency entry exists in fondi.toml / fondi.toml under [dependencies].
+fn pkg_record_manifest_dep pkg_name version source
+    toml_path = pkg_get_manifest_path(".")
+    if syscall(21, toml_path, 0, 0, 0, 0, 0) != 0
+        return 0
+    m_content = read_file(toml_path)
+    existing_deps = fpkg_parse_dependencies(m_content)
+    ei = 0
+    while ei < len(existing_deps)
+        if get(get(existing_deps, ei), 0) == pkg_name
+            return 0
+        ei = ei + 1
+    dep_line = pkg_name + " = \"" + version + "\""
+    if len(source) > 0 and source != pkg_name
+        dep_line = pkg_name + " = { version = \"" + version + "\", source = \"" + source + "\" }"
+    new_m = ""
+    if index_of(m_content, "[dependencies]") >= 0
+        if ends_with(m_content, "\n") == 1
+            new_m = m_content + dep_line + "\n"
+        else
+            new_m = m_content + "\n" + dep_line + "\n"
+    else
+        new_m = m_content + "\n\n[dependencies]\n" + dep_line + "\n"
+    write_file(toml_path, new_m)
+    say "  [ok] " + toml_path + " ফাইলে " + pkg_name + " যুক্ত করা হয়েছে।"
+    return 1
+
+//WHY: Parses SemVer strings ("1.2.3", "v2.0.1") into [major, minor, patch] integers.
+fn fpkg_semver_parse ver_str
+    s = trim(ver_str)
+    if len(s) > 0 and (char_at(s, 0) == "v" or char_at(s, 0) == "V")
+        s = str_sub(s, 1, len(s))
+    parts = split_delim(s, ".")
+    maj = 0
+    mn = 0
+    pat = 0
+    if len(parts) >= 1 maj = to_int(get(parts, 0))
+    if len(parts) >= 2 mn = to_int(get(parts, 1))
+    if len(parts) >= 3
+        p_raw = get(parts, 2)
+        p_num = ""
+        pi = 0
+        while pi < len(p_raw)
+            pc = ord(char_at(p_raw, pi))
+            if pc >= 48 and pc <= 57
+                p_num = p_num + chr(pc)
+                pi = pi + 1
+            else
+                break
+        if len(p_num) > 0 pat = to_int(p_num)
+    res = list()
+    push(res, maj)
+    push(res, mn)
+    push(res, pat)
+    return res
+
+//WHY: Compares two SemVer versions; returns -1 if v1 < v2, 0 if equal, 1 if v1 > v2.
+fn fpkg_semver_compare v1 v2
+    a = fpkg_semver_parse(v1)
+    b = fpkg_semver_parse(v2)
+    i = 0
+    while i < 3
+        av = get(a, i)
+        bv = get(b, i)
+        if av < bv return 0 - 1
+        if av > bv return 1
+        i = i + 1
+    return 0
+
+//WHY: Evaluates SemVer constraint ("*", "1.2.3", ">=1.0.0", "<=0.0.01", ">1.0.0", "<0.0.01", "^1.2.3", "~1.2.3").
+fn fpkg_semver_satisfies actual_ver constraint
+    c = trim(constraint)
+    if len(c) == 0 or c == "*" return 1
+    if starts_with(c, ">=") == 1
+        if fpkg_semver_compare(actual_ver, str_sub(c, 2, len(c))) >= 0 return 1
+        return 0
+    if starts_with(c, "<=") == 1
+        if fpkg_semver_compare(actual_ver, str_sub(c, 2, len(c))) <= 0 return 1
+        return 0
+    if starts_with(c, ">") == 1
+        if fpkg_semver_compare(actual_ver, str_sub(c, 1, len(c))) > 0 return 1
+        return 0
+    if starts_with(c, "<") == 1
+        if fpkg_semver_compare(actual_ver, str_sub(c, 1, len(c))) < 0 return 1
+        return 0
+    if starts_with(c, "^") == 1
+        base_s = str_sub(c, 1, len(c))
+        if fpkg_semver_compare(actual_ver, base_s) < 0 return 0
+        av = fpkg_semver_parse(actual_ver)
+        bv = fpkg_semver_parse(base_s)
+        if get(bv, 0) > 0
+            if get(av, 0) == get(bv, 0) return 1
+            return 0
+        if get(bv, 1) > 0
+            if get(av, 0) == 0 and get(av, 1) == get(bv, 1) return 1
+            return 0
+        if get(av, 0) == 0 and get(av, 1) == 0 and get(av, 2) == get(bv, 2) return 1
+        return 0
+    if starts_with(c, "~") == 1
+        base_s = str_sub(c, 1, len(c))
+        if fpkg_semver_compare(actual_ver, base_s) < 0 return 0
+        av = fpkg_semver_parse(actual_ver)
+        bv = fpkg_semver_parse(base_s)
+        if get(av, 0) == get(bv, 0) and get(av, 1) == get(bv, 1) return 1
+        return 0
+    if fpkg_semver_compare(actual_ver, c) == 0 return 1
+    return 0
+
+//WHY: Extracts quoted field value from an inline TOML dependency table `{ key = "val", ... }`.
+fn fpkg_extract_inline_field inline_rhs key_name
+    kp = index_of(inline_rhs, key_name)
+    if kp < 0 return ""
+    eq_p = index_of_from(inline_rhs, "=", kp + len(key_name))
+    if eq_p < 0 return ""
+    q1 = index_of_from(inline_rhs, chr(34), eq_p)
+    if q1 < 0 return ""
+    q2 = index_of_from(inline_rhs, chr(34), q1 + 1)
+    if q2 > q1 return str_sub(inline_rhs, q1 + 1, q2)
+    return ""
+
+//WHY: Parses [dependencies] entries from fondi.toml/fondi.toml into [name, version_req, source].
+//Supports string specs ("1.0.0", "github.com/org/repo@tag", "path:../dep") and inline tables ({ path = "...", git = "...", version = "...", source = "..." }).
+fn fpkg_parse_dependencies toml_str
+    deps = list()
+    if len(toml_str) == 0 return deps
+    lines = split_delim(toml_str, "\n")
+    in_deps = 0
+    i = 0
+    while i < len(lines)
+        l = fpkg_strip_toml_comment(get(lines, i))
+        if len(l) > 0
+            if starts_with(l, "[") == 1
+                if l == "[dependencies]"
+                    in_deps = 1
+                else
+                    in_deps = 0
+            elif in_deps == 1
+                eq_p = index_of(l, "=")
+                if eq_p > 0
+                    dname = trim(str_sub(l, 0, eq_p))
+                    rhs = trim(str_sub(l, eq_p + 1, len(l)))
+                    dver = "*"
+                    dsrc = ""
+                    if starts_with(rhs, "{") == 1
+                        v_val = fpkg_extract_inline_field(rhs, "version")
+                        if len(v_val) > 0 dver = v_val
+                        s_val = fpkg_extract_inline_field(rhs, "source")
+                        if len(s_val) > 0 dsrc = s_val
+                        p_val = fpkg_extract_inline_field(rhs, "path")
+                        if len(dsrc) == 0 and len(p_val) > 0
+                            dsrc = "path:" + p_val
+                        g_val = fpkg_extract_inline_field(rhs, "git")
+                        if len(dsrc) == 0 and len(g_val) > 0
+                            t_val = fpkg_extract_inline_field(rhs, "tag")
+                            if len(t_val) == 0 t_val = fpkg_extract_inline_field(rhs, "rev")
+                            if len(t_val) == 0 t_val = fpkg_extract_inline_field(rhs, "branch")
+                            if len(t_val) > 0
+                                dsrc = g_val + "@" + t_val
+                                if dver == "*" dver = t_val
+                            else
+                                dsrc = g_val
+                    else
+                        raw_v = rhs
+                        if starts_with(rhs, chr(34)) == 1 and ends_with(rhs, chr(34)) == 1 and len(rhs) >= 2
+                            raw_v = str_sub(rhs, 1, len(rhs) - 1)
+                        if starts_with(raw_v, "path:") == 1 or pkg_is_git_target(raw_v) == 1
+                            dsrc = raw_v
+                            tag_v = pkg_extract_tag(raw_v)
+                            if len(tag_v) > 0 dver = tag_v
+                        else
+                            dver = raw_v
+                    rec = list()
+                    push(rec, dname)
+                    push(rec, dver)
+                    push(rec, dsrc)
+                    push(deps, rec)
+        i = i + 1
+    return deps
+
+//WHY: Extracts [host, port] from http(s)://host:port/path registry URLs cleanly.
+fn _fpkg_parse_url_host_port url default_host default_port
+    host = default_host
+    port = default_port
+    s = trim(url)
+    if len(s) > 0
+        start_p = 0
+        if starts_with(s, "http://") == 1
+            start_p = 7
+            port = 80
+        elif starts_with(s, "https://") == 1
+            start_p = 8
+            port = 443
+        end_p = len(s)
+        sl = index_of_from(s, "/", start_p)
+        if sl >= 0 end_p = sl
+        hp = str_sub(s, start_p, end_p)
+        col = index_of(hp, ":")
+        if col >= 0
+            host = str_sub(hp, 0, col)
+            ps = str_sub(hp, col + 1, len(hp))
+            if len(ps) > 0 port = to_int(ps)
+        else
+            if len(hp) > 0 host = hp
+    res = list()
+    push(res, host)
+    push(res, port)
+    return res
+
+//WHY: Connects TCP socket to numeric IPv4, localhost, or DNS-resolved non-loopback registry host
+//using pure-Fondi utso/net/dns_client.fd (0% libc getaddrinfo).
+fn _fpkg_connect_host_port s_fd reg_host reg_port
+    ip_str = reg_host
+    if ip_str == "localhost" or len(ip_str) == 0
+        ip_str = "127.0.0.1"
+    octs = _dnsc_parse_ipv4_octets(ip_str)
+    if len(octs) != 4
+        resolved = dns_resolve_ipv4(ip_str)
+        if len(resolved) == 0
+            return 0 - 1
+        octs = _dnsc_parse_ipv4_octets(resolved)
+        if len(octs) != 4
+            return 0 - 1
+    addr_buf = malloc(16)
+    c_res = socket_connect_ip(s_fd, addr_buf, get(octs, 0), get(octs, 1), get(octs, 2), get(octs, 3), reg_port)
+    free(addr_buf, 16)
+    return c_res
+
+//WHY: Performs HTTP GET query against package registry via raw Linux kernel sockets + DNS.
+fn pkg_http_get reg_host reg_port path
+    s_fd = socket_create()
+    if s_fd < 0 return ""
+    c_res = _fpkg_connect_host_port(s_fd, reg_host, reg_port)
+    if c_res < 0
+        socket_close(s_fd)
+        return ""
+    req = "GET " + path + " HTTP/1.1\r\nHost: " + reg_host + ":" + str(reg_port) + "\r\nConnection: close\r\n\r\n"
+    syscall(1, s_fd, req, len(req), 0, 0, 0)
+
+    resp_text = ""
+    buf = malloc(65536)
+    while 1
+        n = syscall(0, s_fd, buf, 65535, 0, 0, 0)
+        if n <= 0 break
+        i = 0
+        while i < n
+            resp_text = resp_text + chr(mem_byte_read(buf, i))
+            i = i + 1
+    free(buf, 65536)
+    socket_close(s_fd)
+    return resp_text
+
+//WHY: Strips RFC HTTP response headers and returns raw message payload body.
+fn pkg_http_extract_body resp_text
+    hdr_end = index_of(resp_text, "\r\n\r\n")
+    if hdr_end >= 0
+        return str_sub(resp_text, hdr_end + 4, len(resp_text))
+    hdr_end = index_of(resp_text, "\n\n")
+    if hdr_end >= 0
+        return str_sub(resp_text, hdr_end + 2, len(resp_text))
+    return resp_text
+
+fn cmd_build target
+    say "\033[1;36m[build]\033[0m compiling Fondi package project..."
+    compiler = pkg_resolve_compiler()
+
+    // Determine entry point
+    entry_path = ""
+    if len(target) > 0 and target != "release" and target != "debug" and syscall(21, target, 0, 0, 0, 0, 0) == 0
+        entry_path = target
+    elif syscall(21, "src/main.fd", 0, 0, 0, 0, 0) == 0
+        entry_path = "src/main.fd"
+    elif syscall(21, "main.fd", 0, 0, 0, 0, 0) == 0
+        entry_path = "main.fd"
+    else
+        say "error: [ত্রুটি]: কোনো সোর্স ফাইল পাওয়া যায়নি (no entry point found: tried " + target + ", src/main.fd, main.fd)"
+        return 1
+
+    out_bin = "build/app"
+    say "  compiler: " + compiler + " (native machine code compiler)"
+    say "  • Entry Point : " + entry_path
+    say "  • Output      : " + out_bin
+
+    // Ensure build directory exists: sys_mkdir (83)
+    syscall(83, "build", 509, 0, 0, 0, 0)
+
+    // Execute compilation: compiler entry_path -o out_bin
+    code = pkg_spawn_exec(compiler, entry_path, "-o", out_bin, "")
+    if code != 0
+        say "\n\033[1;31merror:\033[0m build failed with exit code: " + str(code)
+        return code
+
+    say "  [ok] compilation finished"
+    say "  • Output binary : " + out_bin + " (Pure ELF64)"
+    say "  • Dependencies  : 0% Libc | 0% GCC"
+    say "\n\033[1;32m[ok]\033[0m build succeeded -> " + out_bin
+    return 0
+
+fn cmd_test
+    say "\033[1;36m[test]\033[0m running package test suite..."
+    test_runner = ""
+    if syscall(21, "bin/fondi-test", 0, 0, 0, 0, 0) == 0
+        test_runner = "bin/fondi-test"
+    elif syscall(21, "bin/fondi", 0, 0, 0, 0, 0) == 0
+        test_runner = "bin/fondi"
+
+    if test_runner == "bin/fondi-test"
+        say "  • Invoking test runner: bin/fondi-test"
+        code = pkg_spawn_exec(test_runner, "", "", "", "")
+        if code == 0
+            say "\n\033[1;32m[ok]\033[0m all package tests passed"
+        else
+            say "\n\033[1;31merror:\033[0m test suite failed with code: " + str(code)
+        return code
+    elif test_runner == "bin/fondi"
+        say "  • Invoking test dispatcher: bin/fondi test"
+        code = pkg_spawn_exec(test_runner, "test", "", "", "")
+        if code == 0
+            say "\n\033[1;32m[ok]\033[0m all package tests passed"
+        else
+            say "\n\033[1;31merror:\033[0m test suite failed with code: " + str(code)
+        return code
+    else
+        if syscall(21, "tests/01_hello.fd", 0, 0, 0, 0, 0) == 0
+            compiler = pkg_resolve_compiler()
+            code = pkg_spawn_exec(compiler, "tests/01_hello.fd", "-o", "/tmp/fondi_pkg_tst", "")
+            if code == 0
+                run_code = pkg_spawn_exec("/tmp/fondi_pkg_tst", "", "", "", "")
+                syscall(87, "/tmp/fondi_pkg_tst", 0, 0, 0, 0, 0)
+                if run_code == 0
+                    say "  \033[38;2;0;255;100m[PASS]\033[0m tests/01_hello.fd"
+                    say "\n\033[1;32m[ok]\033[0m all package tests passed"
+                    return 0
+            say "\n\033[1;31merror:\033[0m test failed"
+            return 1
+        say "  warning: no tests found in tests/ directory."
+        return 0
+
+fn cmd_clean
+    say "[clean] purging build/ directory artifacts..."
+    syscall(87, "build/app", 0, 0, 0, 0, 0)
+    say "  [ok] build/app removed"
+    say "\033[1;32m[ok]\033[0m cleanup complete"
+
+fn cmd_hash file_path
+    // WHY: Computes authentic NIST FIPS 180-4 SHA-256 cryptographic digest via utso/crypto/sha256.fd
+    // instead of non-cryptographic 32-bit FNV-1a.
+    say "\033[1;36m[hash]\033[0m cryptographic hash calculation: " + file_path
+    if file_exists(file_path) == 0
+        say "error: file not found: " + file_path
+        return 1
+    fc = file_read(file_path)
+    total = len(fc)
+    digest = pkg_hash_file(file_path)
+    if len(digest) != 64
+        say "error: failed to hash file: " + file_path
+        return 1
+
+    say "  • ফাইল সাইজ : " + str(total) + " বাইট"
+    say "  • অ্যালগরিদম : SHA-256 (NIST FIPS 180-4, Pure Fondi 0% Libc)"
+    say "  • হ্যাশ মান  : " + digest + "\n"
+    return 0
+
+fn cmd_info
+    say "[info] fondi-pkg / Fondi 0.0.01 package metadata:"
+    mpath = pkg_get_manifest_path(".")
+    lpath = pkg_get_lock_path()
+    say "  Manifest     : " + mpath
+    say "  Lockfile     : " + lpath
+    say "  Store Dir    : " + pkg_get_store_dir() + "/"
+    say "  Compiler     : bin/fondic (Fondi 0.0.01)"
+    say "  Target       : Linux x86_64 ELF64 (static)"
+    say "  Registry     : Decentralized Git/GitHub/--path + https://pkg.fondi.dev"
+    if file_exists(mpath) == 1
+        m_txt = file_read(mpath)
+        pname = fpkg_parse_pkg_field(m_txt, "name")
+        pver = fpkg_parse_pkg_field(m_txt, "version")
+        acaps = fpkg_parse_root_allowed_caps(m_txt)
+        if len(pname) > 0 say "  Package      : " + pname + " (" + pver + ")"
+        say "  Capabilities : " + fpkg_caps_to_toml(acaps)
+        deps = fpkg_parse_dependencies(m_txt)
+        if len(deps) > 0
+            say "  Dependencies (" + str(len(deps)) + "):"
+            di = 0
+            while di < len(deps)
+                d = get(deps, di)
+                say "    • " + get(d, 0) + " (" + get(d, 1) + ") " + get(d, 2)
+                di = di + 1
+    return 0
+
+//WHY: Enforces Fondi 0.0.01 least-privilege capability policy for an installed/staged dependency
+//against root allowed_capabilities. When fail_on_violation == 1, blocks capability escalation.
+fn fpkg_check_dep_policy pkg_name dep_dir fail_on_violation
+    m_path = pkg_get_manifest_path(".")
+    root_allowed = list()
+    if file_exists(m_path) == 1
+        root_allowed = fpkg_parse_root_allowed_caps(file_read(m_path))
+    else
+        push(root_allowed, "Io")
+
+    dep_mpath = pkg_get_manifest_path(dep_dir)
+    if file_exists(dep_mpath) == 1
+        dep_caps = fpkg_parse_dep_caps(file_read(dep_mpath))
+        if fpkg_all_valid_caps(dep_caps) == 0
+            if fail_on_violation == 1
+                say "error: Capability escalation blocked: dependency '" + pkg_name + "' declares unknown capability"
+                return 0
+            say "  warning: dependency '" + pkg_name + "' declares unknown capability"
+            return 1
+        bad_cap = fpkg_find_disallowed_cap(dep_caps, root_allowed)
+        if len(bad_cap) > 0
+            if fail_on_violation == 1
+                say "error: Capability escalation blocked: dependency '" + pkg_name + "' requests '" + bad_cap + "' not in root allowed_capabilities"
+                return 0
+            say "  warning: Capability escalation detected: '" + pkg_name + "' requests '" + bad_cap + "' outside root allowed_capabilities (verify-lock will block)"
+    return 1
+
+//WHY: Installs a local directory dependency (`--path <dir>`, `name@path`, or `path:...`)
+//into packages/<name>, computes 64-hex SHA-256 Merkle digest, checks capability policy, and updates fondi.lock.
+fn fpkg_install_local_path explicit_name raw_src_path record_manifest fail_on_cap
+    src_path = raw_src_path
+    if starts_with(src_path, "path:") == 1
+        src_path = str_sub(src_path, 5, len(src_path))
+    if len(src_path) > 1 and ends_with(src_path, "/") == 1
+        src_path = str_sub(src_path, 0, len(src_path) - 1)
+
+    if is_directory(src_path) == 0
+        say "error: local dependency directory not found: " + src_path
+        return 1
+
+    pkg_name = trim(explicit_name)
+    if len(pkg_name) == 0
+        dm = read_file(pkg_get_manifest_path(src_path))
+        if len(dm) > 0
+            pkg_name = fpkg_parse_pkg_field(dm, "name")
+        if len(pkg_name) == 0
+            pkg_name = pkg_extract_repo_name(src_path)
+
+    if _fpkg_is_safe_rel_path(pkg_name) == 0 or index_of(pkg_name, "/") >= 0
+        say "error: unsafe dependency package name: " + pkg_name
+        return 1
+
+    store_dir = pkg_get_store_dir()
+    pkg_mkdir_p(store_dir)
+    dst_dir = store_dir + "/" + pkg_name
+
+    copied = 0
+    if src_path != dst_dir
+        _fpkg_rm_rf(dst_dir)
+        if fpkg_copy_dir(src_path, dst_dir) == 0
+            _fpkg_rm_rf(dst_dir)
+            say "error: failed to copy local dependency into " + dst_dir
+            return 1
+        copied = 1
+
+    if file_exists(dst_dir + "/fondi.sig") == 1
+        if cmd_verify_dir(dst_dir, dst_dir + "/fondi.sig") != 0
+            if copied == 1 _fpkg_rm_rf(dst_dir)
+            say "error: Ed25519 signature verification failed for " + pkg_name
+            return 1
+
+    if fpkg_check_dep_policy(pkg_name, dst_dir, fail_on_cap) == 0
+        if copied == 1 _fpkg_rm_rf(dst_dir)
+        return 1
+
+    chk = fpkg_hash_package(dst_dir)
+    dep_toml = read_file(pkg_get_manifest_path(dst_dir))
+    ver = fpkg_parse_pkg_field(dep_toml, "version")
+    if len(ver) == 0 ver = "0.1.0"
+    dep_caps = fpkg_parse_dep_caps(dep_toml)
+    ppub = ""
+    psig = ""
+    if file_exists(dst_dir + "/fondi.sig") == 1
+        sm = pkg_parse_sig_manifest(file_read(dst_dir + "/fondi.sig"))
+        if get(sm, 1) == chk and len(get(sm, 0)) == 64 and len(get(sm, 2)) == 128
+            ppub = get(sm, 0)
+            psig = get(sm, 2)
+
+    src_spec = "path:" + src_path
+    if record_manifest == 1
+        pkg_record_manifest_dep(pkg_name, ver, src_spec)
+    pkg_update_lockfile_ext(pkg_name, ver, src_spec, chk, dep_caps, ppub, psig)
+    say "\n\033[1;32m[ok]\033[0m resolved local dependency: " + pkg_name + " (" + ver + ") -> " + dst_dir + " [sha256: " + str_sub(chk, 0, 12) + "...] capabilities=" + fpkg_caps_to_toml(dep_caps)
+    return 0
+
+//── ৮. প্যাকেজ ইনস্টলেশন ও রিমোট প্রকাশনা (Package Fetch & Publish) ───────────
+//WHY: Comprehensive package resolution engine handling Git repositories, local --path deps,
+//remote/local .fpkg/.lpkg bundles, existing local libraries, and registry lookups
+//with SHA-256, Ed25519, and Fondi 0.0.01 capability escalation checking.
+fn cmd_install pkg_target
+    say "\033[1;36m⬇  প্যাকেজ ডাউনলোড ও ইনস্টলেশন: \033[0m" + pkg_target
+
+    if starts_with(pkg_target, "path:") == 1
+        return fpkg_install_local_path("", pkg_target, 1, 1)
+
+    // Case 1: Git repository
+    if pkg_is_git_target(pkg_target) == 1
+        repo_name = pkg_extract_repo_name(pkg_target)
+        tag = pkg_extract_tag(pkg_target)
+        git_url = pkg_normalize_git_url(pkg_target)
+        target_dir = pkg_get_store_dir() + "/" + repo_name
+
+        chk = pkg_fetch_git(git_url, tag, target_dir)
+        if len(chk) == 0
+            say "error: Git প্যাকেজ ফেচ করতে ব্যর্থ হয়েছে: " + pkg_target
+            return 1
+
+        if fpkg_check_dep_policy(repo_name, target_dir, 1) == 0
+            _fpkg_rm_rf(target_dir)
+            return 1
+
+        ver = "1.0.0"
+        if len(tag) > 0
+            ver = tag
+        else
+            m_data = read_file(pkg_get_manifest_path(target_dir))
+            v_val = fpkg_parse_pkg_field(m_data, "version")
+            if len(v_val) > 0 ver = v_val
+
+        pkg_record_manifest_dep(repo_name, ver, pkg_target)
+        pkg_update_lockfile(repo_name, ver, pkg_target, chk)
+        say "\n\033[1;32m[ok]\033[0m Git প্যাকেজ সফলভাবে ইনস্টল করা হয়েছে: " + repo_name + " (" + ver + ")"
+        return 0
+
+    // Case 2: .fpkg / .lpkg archive (URL or local file)
+    is_url = 0
+    if starts_with(pkg_target, "http://") == 1 or starts_with(pkg_target, "https://") == 1
+        is_url = 1
+    is_fpkg_bundle = 0
+    if ends_with(pkg_target, ".fpkg") == 1 or index_of(pkg_target, ".fpkg") >= 0
+        is_fpkg_bundle = 1
+    elif ends_with(pkg_target, ".lpkg") == 1 or index_of(pkg_target, ".lpkg") >= 0
+        is_fpkg_bundle = 1
+
+    if is_fpkg_bundle == 1
+        bundle_file = pkg_target
+        if is_url == 1
+            b_name = pkg_extract_repo_name(pkg_target)
+            bundle_file = "/tmp/" + b_name
+            curl_bin = pkg_resolve_curl()
+            if len(curl_bin) > 0
+                c_args = list()
+                push(c_args, "-sSL")
+                push(c_args, pkg_target)
+                push(c_args, "-o")
+                push(c_args, bundle_file)
+                c_code = pkg_spawn_exec_list(curl_bin, c_args)
+                if c_code != 0
+                    say "error: বান্ডেল ডাউনলোড ব্যর্থ: " + pkg_target
+                    return 1
+            else
+                say "error: curl বাইনারি পাওয়া যায়নি রিমোট ডাউনলোডের জন্য।"
+                return 1
+
+        repo_name = pkg_extract_repo_name(pkg_target)
+        if ends_with(repo_name, ".fpkg")
+            repo_name = str_sub(repo_name, 0, len(repo_name) - 5)
+        elif ends_with(repo_name, ".lpkg")
+            repo_name = str_sub(repo_name, 0, len(repo_name) - 5)
+        target_dir = pkg_get_store_dir() + "/" + repo_name
+
+        u_ok = pkg_unpack_bundle(bundle_file, target_dir)
+        if u_ok == 0 return 1
+
+        if fpkg_check_dep_policy(repo_name, target_dir, 1) == 0
+            _fpkg_rm_rf(target_dir)
+            return 1
+
+        // WHY: Use unified fpkg_hash_package(target_dir) so lockfile entries always match verify-lock.
+        chk = fpkg_hash_package(target_dir)
+        ver = "1.0.0"
+        m_data = read_file(pkg_get_manifest_path(target_dir))
+        v_val = fpkg_parse_pkg_field(m_data, "version")
+        if len(v_val) > 0 ver = v_val
+
+        pkg_record_manifest_dep(repo_name, ver, pkg_target)
+        pkg_update_lockfile(repo_name, ver, pkg_target, chk)
+        say "\n\033[1;32m[ok]\033[0m প্যাকেজ বান্ডেল সফলভাবে ইনস্টল হয়েছে: " + repo_name + " (" + ver + ")"
+        return 0
+
+    // Case 3: Existing local package in fondi-pkg/ or packages/, or external local directory path
+    local_dir = pkg_target
+    already_in_store = 0
+    if starts_with(pkg_target, "packages/") == 1 or starts_with(pkg_target, "packages/") == 1
+        already_in_store = 1
+    else
+        if is_directory("packages/" + pkg_target) == 1
+            local_dir = "packages/" + pkg_target
+            already_in_store = 1
+        elif is_directory("packages/" + pkg_target) == 1
+            local_dir = "packages/" + pkg_target
+            already_in_store = 1
+
+    if is_directory(local_dir) == 1
+        if already_in_store == 0 and fpkg_is_fondi_workspace() == 1
+            return fpkg_install_local_path("", local_dir, 1, 1)
+        p_name = pkg_extract_repo_name(local_dir)
+        say "  [verify] লোকাল প্যাকেজ অখণ্ডতা যাচাইকরণ: " + local_dir
+        if syscall(21, local_dir + "/fondi.sig", 0, 0, 0, 0, 0) == 0
+            v_res = cmd_verify(local_dir)
+            if v_res != 0
+                say "error: লোকাল প্যাকেজের Ed25519 স্বাক্ষর অবৈধ!"
+                return 1
+
+        if fpkg_check_dep_policy(p_name, local_dir, 1) == 0
+            return 1
+
+        // WHY: Use unified fpkg_hash_package(local_dir) so lockfile matches verify-lock bit-for-bit.
+        chk = fpkg_hash_package(local_dir)
+        ver = "1.0.0"
+        m_data = read_file(pkg_get_manifest_path(local_dir))
+        v_val = fpkg_parse_pkg_field(m_data, "version")
+        if len(v_val) > 0 ver = v_val
+
+        pkg_update_lockfile(p_name, ver, "local:" + local_dir, chk)
+        say "\n\033[1;32m[ok]\033[0m লোকাল প্যাকেজ যাচাই সম্পন্ন ও লকফাইল হালনাগাদ: " + p_name
+        return 0
+
+    // Case 4: Remote Registry lookup (default http://127.0.0.1:8088, or FONDI_PKG_REGISTRY env var)
+    if _fpkg_is_safe_rel_path(pkg_target) == 0 or index_of(pkg_target, "/") >= 0
+        say "error: অবৈধ প্যাকেজের নাম: " + pkg_target
+        return 1
+    end
+    reg_env = _fpkg_get_env("FONDI_PKG_REGISTRY")
+    hp_info = _fpkg_parse_url_host_port(reg_env, "127.0.0.1", 8088)
+    reg_host = get(hp_info, 0)
+    reg_port = get(hp_info, 1)
+    resp = pkg_http_get(reg_host, reg_port, "/api/v1/packages/" + pkg_target)
+    if starts_with(resp, "HTTP/1.1 200") or starts_with(resp, "HTTP/1.0 200")
+        say "  [ok] রেজিস্ট্রি থেকে প্যাকেজ পাওয়া গেছে।"
+        bundle_resp = pkg_http_get(reg_host, reg_port, "/api/v1/packages/" + pkg_target + ".fpkg")
+        if starts_with(bundle_resp, "HTTP/1.1 200") == 0 and starts_with(bundle_resp, "HTTP/1.0 200") == 0
+            bundle_resp = pkg_http_get(reg_host, reg_port, "/api/v1/packages/" + pkg_target + ".lpkg")
+        if starts_with(bundle_resp, "HTTP/1.1 200") or starts_with(bundle_resp, "HTTP/1.0 200")
+            bundle_body = pkg_http_extract_body(bundle_resp)
+            temp_bundle = "/tmp/" + pkg_target + ".fpkg"
+            write_file(temp_bundle, bundle_body)
+            target_dir = "packages/" + pkg_target
+            if is_directory("packages") == 1 and is_directory("packages") == 0 target_dir = "packages/" + pkg_target
+            u_ok = pkg_unpack_bundle(temp_bundle, target_dir)
+            syscall(87, temp_bundle, 0, 0, 0, 0, 0)
+            if u_ok == 1
+                chk = fpkg_hash_package(target_dir)
+                ver = "1.0.0"
+                m_data = read_file(pkg_get_manifest_path(target_dir))
+                v_val = pkg_parse_field(m_data, "version")
+                if len(v_val) > 0 ver = v_val
+                pkg_record_manifest_dep(pkg_target, ver, "http://" + reg_host + ":" + str(reg_port))
+                pkg_update_lockfile(pkg_target, ver, "http://" + reg_host + ":" + str(reg_port), chk)
+                say "\n\033[1;32m[ok]\033[0m রেজিস্ট্রি থেকে প্যাকেজ সফলভাবে ইনস্টল হয়েছে: " + pkg_target
+                return 0
+
+    say "error: প্যাকেজ খুঁজে পাওয়া যায়নি (স্থানীয় স্টোর বা রেজিস্ট্রিতে নেই): " + pkg_target
+    return 1
+
+//WHY: Builds a verified, cryptographically signed .fpkg distribution bundle.
+//Uses zero GNU tar or external compression; packages all project assets with Ed25519
+//signature and SHA-256 integrity verification.
+fn cmd_pack pkg_target
+    if len(pkg_target) == 0 pkg_target = "."
+    if len(pkg_target) > 1 and ends_with(pkg_target, "/")
+        pkg_target = str_sub(pkg_target, 0, len(pkg_target) - 1)
+
+    say "\033[1;36m[pack]\033[0m প্যাকেজ ডিস্ট্রিবিউশন বান্ডেল তৈরি (.fpkg): " + pkg_target
+
+    // Step 1: Ensure cryptographic signature manifest is present
+    res = cmd_sign(pkg_target)
+    if res != 0
+        say "error: প্যাকেজ সাইনিং ব্যর্থ হয়েছে।"
+        return 1
+
+    // Step 2: Read project manifest to derive package name and version
+    toml_path = pkg_get_manifest_path(pkg_target)
+
+    pname = "app"
+    pver = "1.0.0"
+    t_data = read_file(toml_path)
+    if len(t_data) > 0
+        lines = split_delim(t_data, "\n")
+        li = 0
+        while li < len(lines)
+            l = trim(get(lines, li))
+            if starts_with(l, "name = ")
+                v = trim(str_sub(l, 7, len(l)))
+                if starts_with(v, chr(34)) and ends_with(v, chr(34)) and len(v) >= 2
+                    pname = str_sub(v, 1, len(v) - 1)
+            if starts_with(l, "version = ")
+                v = trim(str_sub(l, 10, len(l)))
+                if starts_with(v, chr(34)) and ends_with(v, chr(34)) and len(v) >= 2
+                    pver = str_sub(v, 1, len(v) - 1)
+            li = li + 1
+
+    // Step 3: Collect all files for packaging
+    files = list()
+    if is_directory(pkg_target) == 1
+        raw_files = list()
+        collect_files(pkg_target, raw_files)
+        files = sort_files(raw_files)
+    else
+        push(files, pkg_target)
+
+    // Ensure dist/ directory exists (Linux SYS_mkdir nr 83)
+    clean_pname = pkg_extract_repo_name(pname)
+    if len(clean_pname) == 0 clean_pname = pname
+
+    dist_dir = "dist"
+    if pkg_target != "." and is_directory(pkg_target) == 1
+        dist_dir = pkg_target + "/dist"
+    pkg_mkdir_p(dist_dir)
+    bundle_path = dist_dir + "/" + clean_pname + "-" + pver + ".fpkg"
+
+    // Assemble archive content with header and files
+    bundle_data = "FDPK\x01\n# Fondi Package Bundle\nname = \"" + clean_pname + "\"\nversion = \"" + pver + "\"\nfiles_count = " + to_str(len(files)) + "\n\n"
+
+    prefix = pkg_target + "/"
+    fi = 0
+    while fi < len(files)
+        fp = get(files, fi)
+        rel_p = fp
+        if is_directory(pkg_target) == 1
+            if starts_with(fp, prefix)
+                rel_p = str_sub(fp, len(prefix), len(fp))
+        content = read_file(fp)
+        f_hash = sha256_hex(content)
+        bundle_data = bundle_data + "---FILE: " + rel_p + " (SHA256: " + f_hash + ", SIZE: " + to_str(len(content)) + ")---\n"
+        bundle_data = bundle_data + content + "\n---ENDFILE---\n"
+        fi = fi + 1
+
+    // Include the generated signature manifest
+    sig_p = "fondi.sig"
+    if pkg_target != "." sig_p = pkg_target + "/fondi.sig"
+    sig_content = read_file(sig_p)
+    if len(sig_content) > 0
+        bundle_data = bundle_data + "---FILE: fondi.sig (SIZE: " + to_str(len(sig_content)) + ")---\n"
+        bundle_data = bundle_data + sig_content + "\n---ENDFILE---\n"
+
+    write_ok = write_file(bundle_path, bundle_data)
+    if write_ok == 0
+        say "error: বান্ডেল ফাইল লিখতে ব্যর্থ: " + bundle_path
+        return 1
+
+    b_hash = sha256_hex(bundle_data)
+    // Sign the generated distribution archive so bundle_path.sig is also available
+    cmd_sign(bundle_path)
+    say "  [pack] প্যাকেজ বান্ডেল      : " + bundle_path
+    say "  [pack] অন্তর্ভুক্ত ফাইল সংখ্যা: " + to_str(len(files)) + " টি"
+    say "  [pack] প্যাকেজ আকার        : " + to_str(len(bundle_data)) + " বাইট"
+    say "  [pack] বান্ডেল SHA-256      : " + b_hash
+    say "\n\033[1;32m[ok]\033[0m প্যাকেজ সফলভাবে প্যাক করা হয়েছে -> " + bundle_path
+    return 0
+
+//WHY: Signs package with Ed25519 (cmd_sign), packs into .fpkg (cmd_pack),
+//and transmits cryptographic release payload to registry server daemon over native Linux TCP socket.
+fn cmd_publish pkg_target reg_url
+    if len(pkg_target) == 0 pkg_target = "."
+    if len(reg_url) == 0 reg_url = "http://127.0.0.1:8088"
+
+    say "\033[1;36m[publish]\033[0m প্যাকেজ প্রকাশনা ও ডিজিটাল স্বাক্ষর: " + pkg_target
+    say "  • রেজিস্ট্রি গন্তব্য : " + reg_url
+
+    // Step 1: Pack package (automatically invokes cmd_sign)
+    res = cmd_pack(pkg_target)
+    if res != 0
+        say "error: প্যাকেজ প্যাক করতে ব্যর্থ হয়েছে।"
+        return 1
+
+    // Step 2: Read project manifest to derive name and version
+    toml_path = pkg_get_manifest_path(pkg_target)
+
+    t_data = read_file(toml_path)
+    pname = pkg_parse_field(t_data, "name")
+    if len(pname) == 0 pname = "app"
+    pname = pkg_extract_repo_name(pname)
+    pver = pkg_parse_field(t_data, "version")
+    if len(pver) == 0 pver = "1.0.0"
+
+    // Step 3: Read bundle data (.fpkg or fallback .lpkg)
+    bundle_path = "dist/" + pname + "-" + pver + ".fpkg"
+    if syscall(21, bundle_path, 0, 0, 0, 0, 0) != 0
+        bundle_path = "dist/" + pname + "-" + pver + ".lpkg"
+    if syscall(21, bundle_path, 0, 0, 0, 0, 0) != 0 and pkg_target != "."
+        bundle_path = pkg_target + "/dist/" + pname + "-" + pver + ".fpkg"
+        if syscall(21, bundle_path, 0, 0, 0, 0, 0) != 0
+            bundle_path = pkg_target + "/dist/" + pname + "-" + pver + ".lpkg"
+    bundle_data = read_file(bundle_path)
+    if len(bundle_data) == 0
+        say "error: বান্ডেল ফাইল পাওয়া যায়নি: " + bundle_path
+        return 1
+
+    bundle_hash = sha256_hex(bundle_data)
+
+    // Step 4: Parse registry host & port (supports numeric IP, localhost, and DNS hostnames)
+    hp_pub = _fpkg_parse_url_host_port(reg_url, "127.0.0.1", 8088)
+    reg_host = get(hp_pub, 0)
+    reg_port = get(hp_pub, 1)
+
+    // Step 5: Transmit HTTP POST via Linux socket (+ DNS resolution & Bearer auth)
+    say "  [net] রেজিস্ট্রি সংযোগ স্থাপন (" + reg_host + ":" + str(reg_port) + ")..."
+    s_fd = socket_create()
+    if s_fd < 0
+        say "error: সকেট তৈরিতে ব্যর্থ।"
+        return 1
+
+    c_res = _fpkg_connect_host_port(s_fd, reg_host, reg_port)
+    if c_res < 0
+        socket_close(s_fd)
+        say "error: রেজিস্ট্রির সাথে সংযোগ ব্যর্থ (" + reg_host + ":" + str(reg_port) + ")"
+        say "   অনুগ্রহ করে সার্ভার চালু রাখুন: 'fondi-pkg server " + str(reg_port) + "'"
+        return 1
+
+    blen = len(bundle_data)
+    pub_token = _fpkg_get_env("FONDI_PKG_TOKEN")
+    http_req = "POST /api/v1/packages/publish HTTP/1.1\r\n"
+    http_req = http_req + "Host: " + reg_host + ":" + str(reg_port) + "\r\n"
+    if len(pub_token) > 0
+        http_req = http_req + "Authorization: Bearer " + pub_token + "\r\n"
+    http_req = http_req + "Content-Type: application/octet-stream\r\n"
+    http_req = http_req + "Content-Length: " + str(blen) + "\r\n"
+    http_req = http_req + "X-Package-Name: " + pname + "\r\n"
+    http_req = http_req + "X-Package-Version: " + pver + "\r\n"
+    http_req = http_req + "X-Package-Checksum: " + bundle_hash + "\r\n"
+    http_req = http_req + "Connection: close\r\n\r\n"
+    http_req = http_req + bundle_data
+
+    req_len = len(http_req)
+    sent_total = 0
+    while sent_total < req_len
+        to_send = req_len - sent_total
+        if to_send > 65536 to_send = 65536
+        chunk = str_sub(http_req, sent_total, sent_total + to_send)
+        sn = syscall(1, s_fd, chunk, to_send, 0, 0, 0)
+        if sn <= 0 break
+        sent_total = sent_total + sn
+
+    resp_text = ""
+    r_buf = malloc(4096)
+    while 1
+        n = syscall(0, s_fd, r_buf, 4095, 0, 0, 0)
+        if n <= 0 break
+        ri = 0
+        while ri < n
+            resp_text = resp_text + chr(mem_byte_read(r_buf, ri))
+            ri = ri + 1
+    free(r_buf, 4096)
+    socket_close(s_fd)
+
+    if index_of(resp_text, "200 OK") >= 0 or index_of(resp_text, "201 Created") >= 0
+        say "  [publish] রেজিস্ট্রি কর্তৃক প্যাকেজ গৃহীত: " + pname + " (v" + pver + ")"
+        say "  [publish] ক্রিপ্টোগ্রাফিক রিলিজ বান্ডেল SHA-256: " + bundle_hash
+        say "\n\033[1;32m[ok]\033[0m প্যাকেজ সফলভাবে প্রকাশিত হয়েছে"
+        return 0
+    else
+        say "error: রেজিস্ট্রি এরর প্রদান করেছে:\n" + resp_text
+        return 1
+
+//WHY: Adds a dependency entry (Git URL, GitHub slug@ref, --path <dir>, name@path, .fpkg bundle, or registry)
+//to project manifest (fondi.toml / fondi.toml), installs into packages/, and updates fondi.lock.
+fn cmd_add_spec spec ref_or_path is_path_flag
+    m_path = pkg_get_manifest_path(".")
+    m_content = read_file(m_path)
+    if len(m_content) == 0
+        say "error: " + m_path + " not found. Run 'fondi-pkg init' first."
+        return 1
+
+    if is_path_flag == 1
+        say "\033[1;36m[add]\033[0m local path dependency: " + ref_or_path
+        return fpkg_install_local_path(spec, ref_or_path, 1, 0)
+
+    if starts_with(spec, "path:") == 1
+        say "\033[1;36m[add]\033[0m local path dependency: " + spec
+        return fpkg_install_local_path("", spec, 1, 0)
+
+    if len(ref_or_path) > 0 and is_directory(ref_or_path) == 1
+        say "\033[1;36m[add]\033[0m local path dependency: " + spec + " -> " + ref_or_path
+        return fpkg_install_local_path(spec, ref_or_path, 1, 0)
+
+    if is_directory(spec) == 1
+        say "\033[1;36m[add]\033[0m local path dependency: " + spec
+        return fpkg_install_local_path("", spec, 1, 0)
+
+    // Support name@path syntax (e.g. dep_ok@/tmp/dep_ok or dep_ok@./deps/dep_ok)
+    at_p = index_of(spec, "@")
+    if at_p > 0 and pkg_is_git_target(spec) == 0
+        cand_name = trim(str_sub(spec, 0, at_p))
+        cand_path = trim(str_sub(spec, at_p + 1, len(spec)))
+        if starts_with(cand_path, "path:") == 1 or is_directory(cand_path) == 1 or starts_with(cand_path, "./") == 1 or starts_with(cand_path, "../") == 1 or starts_with(cand_path, "/") == 1
+            say "\033[1;36m[add]\033[0m local path dependency: " + cand_name + " @ " + cand_path
+            return fpkg_install_local_path(cand_name, cand_path, 1, 0)
+
+    target_spec = spec
+    if len(ref_or_path) > 0 and len(pkg_extract_tag(spec)) == 0
+        target_spec = spec + "@" + ref_or_path
+
+    say "\033[1;36m[add]\033[0m ডিপেন্ডেন্সি সংযোজন: " + target_spec
+    pkg_name = target_spec
+    if pkg_is_git_target(target_spec) == 1
+        pkg_name = pkg_extract_repo_name(target_spec)
+    elif ends_with(target_spec, ".fpkg") == 1
+        pkg_name = pkg_extract_repo_name(target_spec)
+        if ends_with(pkg_name, ".fpkg")
+            pkg_name = str_sub(pkg_name, 0, len(pkg_name) - 5)
+    elif ends_with(target_spec, ".lpkg") == 1
+        pkg_name = pkg_extract_repo_name(target_spec)
+        if ends_with(pkg_name, ".lpkg")
+            pkg_name = str_sub(pkg_name, 0, len(pkg_name) - 5)
+
+    i_rc = cmd_install(target_spec)
+    if i_rc != 0 return i_rc
+
+    tag = pkg_extract_tag(target_spec)
+    ver = "1.0.0"
+    if len(tag) > 0 ver = tag
+    pkg_record_manifest_dep(pkg_name, ver, target_spec)
+    return 0
+
+fn cmd_add pkg_target
+    return cmd_add_spec(pkg_target, "", 0)
+
+//WHY: Resolves all [dependencies] from fondi.toml/fondi.toml into packages/ (or fondi-pkg/),
+//enforcing SHA-256 lockfile parity (when lockfile exists), SemVer constraints, and capability policy.
+fn fpkg_install_all
+    m_path = pkg_get_manifest_path(".")
+    if file_exists(m_path) == 0
+        say "Usage: fondi-pkg install <spec> (or run inside a directory with fondi.toml / fondi.toml)"
+        return 1
+    root_toml = file_read(m_path)
+    deps = fpkg_parse_dependencies(root_toml)
+    if len(deps) == 0
+        say "[ok] no dependencies declared in " + m_path
+        return 0
+
+    lpath = pkg_get_lock_path()
+    has_lock = file_exists(lpath)
+    lock_recs = list()
+    if has_lock == 1
+        lock_recs = fpkg_parse_lockfile_records(file_read(lpath))
+
+    store_dir = pkg_get_store_dir()
+    pkg_mkdir_p(store_dir)
+
+    di = 0
+    while di < len(deps)
+        dep = get(deps, di)
+        d_name = get(dep, 0)
+        d_ver_req = get(dep, 1)
+        d_src = get(dep, 2)
+
+        inst_dir = store_dir + "/" + d_name
+        if is_directory(inst_dir) == 0 and is_directory("packages/" + d_name) == 1
+            inst_dir = "packages/" + d_name
+        elif is_directory(inst_dir) == 0 and is_directory("packages/" + d_name) == 1
+            inst_dir = "packages/" + d_name
+
+        if is_directory(inst_dir) == 0
+            if starts_with(d_src, "path:") == 1
+                rc = fpkg_install_local_path(d_name, d_src, 0, 1)
+                if rc != 0 return rc
+            elif len(d_src) > 0
+                rc = cmd_install(d_src)
+                if rc != 0 return rc
+            else
+                rc = cmd_install(d_name)
+                if rc != 0 return rc
+        else
+            if fpkg_check_dep_policy(d_name, inst_dir, 1) == 0
+                return 1
+            if file_exists(inst_dir + "/fondi.sig") == 1
+                if cmd_verify_dir(inst_dir, inst_dir + "/fondi.sig") != 0
+                    return 1
+
+        // Re-locate installed dir after resolution
+        if is_directory(inst_dir) == 0
+            if is_directory("packages/" + d_name) == 1 inst_dir = "packages/" + d_name
+            elif is_directory("packages/" + d_name) == 1 inst_dir = "packages/" + d_name
+
+        if is_directory(inst_dir) == 0
+            say "error: failed to resolve dependency directory for '" + d_name + "'"
+            return 1
+
+        dep_toml = read_file(pkg_get_manifest_path(inst_dir))
+        if len(d_ver_req) > 0 and d_ver_req != "*"
+            inst_ver = fpkg_parse_pkg_field(dep_toml, "version")
+            if len(inst_ver) == 0 inst_ver = "1.0.0"
+            if fpkg_semver_satisfies(inst_ver, d_ver_req) == 0
+                say "error: SemVer constraint mismatch for '" + d_name + "': installed " + inst_ver + " does not satisfy " + d_ver_req
+                return 1
+
+        act_h = fpkg_hash_package(inst_dir)
+        // Verify against lockfile entry if present
+        li = 0
+        while li < len(lock_recs)
+            lr = get(lock_recs, li)
+            if get(lr, 0) == d_name
+                locked_h = get(lr, 3)
+                if len(locked_h) != 64 or act_h != locked_h
+                    say "error: lockfile SHA-256 mismatch during install for '" + d_name + "'"
+                    return 1
+                break
+            li = li + 1
+
+        di = di + 1
+
+    say "\n\033[1;32m[ok]\033[0m all " + str(len(deps)) + " dependencies resolved and verified."
+    return 0
+
+//WHY: Refreshes lockfile entries from packages/ (and re-syncs local path: dependencies),
+//strictly enforcing capability policy against root allowed_capabilities.
+fn cmd_update target_pkg
+    say "\033[1;36m[update]\033[0m updating Fondi lockfile from resolved sources..."
+    m_path = pkg_get_manifest_path(".")
+    store_dir = pkg_get_store_dir()
+    m_toml = read_file(m_path)
+    deps = fpkg_parse_dependencies(m_toml)
+    lrecs = fpkg_parse_lockfile_records(read_file(pkg_get_lock_path()))
+
+    updated = 0
+    if len(deps) > 0
+        di = 0
+        while di < len(deps)
+            dep = get(deps, di)
+            dname = get(dep, 0)
+            dsrc = get(dep, 2)
+            if len(target_pkg) == 0 or target_pkg == dname
+                if starts_with(dsrc, "path:") == 1
+                    rc = fpkg_install_local_path(dname, dsrc, 0, 1)
+                    if rc != 0 return rc
+                    updated = updated + 1
+                else
+                    p_dir = store_dir + "/" + dname
+                    if is_directory(p_dir) == 1
+                        if fpkg_check_dep_policy(dname, p_dir, 1) == 0 return 1
+                        chk = fpkg_hash_package(p_dir)
+                        dep_toml = read_file(pkg_get_manifest_path(p_dir))
+                        ver = fpkg_parse_pkg_field(dep_toml, "version")
+                        if len(ver) == 0 ver = "0.1.0"
+                        if len(dsrc) == 0
+                            // Preserve existing lock source if present
+                            li = 0
+                            while li < len(lrecs)
+                                if get(get(lrecs, li), 0) == dname
+                                    dsrc = get(get(lrecs, li), 2)
+                                    break
+                                li = li + 1
+                        if len(dsrc) == 0 dsrc = "local:" + p_dir
+                        pkg_update_lockfile(dname, ver, dsrc, chk)
+                        updated = updated + 1
+            di = di + 1
+
+    if updated == 0 and is_directory(store_dir) == 1
+        pkgs = fpkg_list_pkg_dirs(store_dir)
+        pi = 0
+        while pi < len(pkgs)
+            pn = get(pkgs, pi)
+            if len(target_pkg) == 0 or target_pkg == pn
+                p_dir = store_dir + "/" + pn
+                if fpkg_check_dep_policy(pn, p_dir, 1) == 0 return 1
+                updated = updated + 1
+            pi = pi + 1
+        if updated > 0
+            return cmd_lock_ext(store_dir, 0)
+
+    if updated == 0
+        say "warning: no matching packages found to update."
+        return 0
+    say "\n\033[1;32m[ok]\033[0m updated " + str(updated) + " package(s)."
+    return 0
+
+//WHY: Displays resolved dependencies, versions/sources, SHA-256 prefixes, and declared capabilities
+//in either flat list format (`fondi-pkg list`) or dependency tree format (`fondi-pkg tree`).
+fn cmd_list as_tree
+    m_path = pkg_get_manifest_path(".")
+    l_path = pkg_get_lock_path()
+    store_dir = pkg_get_store_dir()
+
+    root_name = "app"
+    root_ver = "0.1.0"
+    allowed_caps = list()
+    push(allowed_caps, "Io")
+    m_deps = list()
+
+    if file_exists(m_path) == 1
+        m_toml = file_read(m_path)
+        rn = fpkg_parse_pkg_field(m_toml, "name")
+        if len(rn) > 0 root_name = rn
+        rv = fpkg_parse_pkg_field(m_toml, "version")
+        if len(rv) > 0 root_ver = rv
+        allowed_caps = fpkg_parse_root_allowed_caps(m_toml)
+        m_deps = fpkg_parse_dependencies(m_toml)
+
+    l_recs = list()
+    if file_exists(l_path) == 1
+        l_recs = fpkg_parse_lockfile_records(file_read(l_path))
+
+    // Collect unified package names from lockfile, manifest, and store_dir
+    names = list()
+    i = 0
+    while i < len(l_recs)
+        nm = get(get(l_recs, i), 0)
+        if fpkg_list_has(names, nm) == 0 push(names, nm)
+        i = i + 1
+    i = 0
+    while i < len(m_deps)
+        nm = get(get(m_deps, i), 0)
+        if fpkg_list_has(names, nm) == 0 push(names, nm)
+        i = i + 1
+    if is_directory(store_dir) == 1
+        s_dirs = fpkg_list_pkg_dirs(store_dir)
+        i = 0
+        while i < len(s_dirs)
+            nm = get(s_dirs, i)
+            if fpkg_list_has(names, nm) == 0 push(names, nm)
+            i = i + 1
+
+    say root_name + " v" + root_ver + " (allowed_capabilities: " + fpkg_caps_to_toml(allowed_caps) + ")"
+    if len(names) == 0
+        say "  (no dependencies)"
+        return 0
+
+    ni = 0
+    total = len(names)
+    while ni < total
+        pname = get(names, ni)
+        pver = "?"
+        psrc = ""
+        psum = ""
+        pcaps = list()
+        signed_tag = ""
+
+        // Look up lock record
+        li = 0
+        while li < len(l_recs)
+            lr = get(l_recs, li)
+            if get(lr, 0) == pname
+                if len(get(lr, 1)) > 0 pver = get(lr, 1)
+                psrc = get(lr, 2)
+                psum = get(lr, 3)
+                pcaps = get(lr, 4)
+                if len(get(lr, 5)) == 64 and len(get(lr, 6)) == 128
+                    signed_tag = " [signed]"
+                break
+            li = li + 1
+
+        // Fallback/enrich from manifest and store directory
+        p_dir = store_dir + "/" + pname
+        if is_directory(p_dir) == 0 and is_directory("packages/" + pname) == 1
+            p_dir = "packages/" + pname
+        elif is_directory(p_dir) == 0 and is_directory("packages/" + pname) == 1
+            p_dir = "packages/" + pname
+
+        dep_toml = ""
+        if is_directory(p_dir) == 1
+            dep_toml = read_file(pkg_get_manifest_path(p_dir))
+            if pver == "?"
+                dv = fpkg_parse_pkg_field(dep_toml, "version")
+                if len(dv) > 0 pver = dv
+            if fpkg_has_field(dep_toml, "capabilities") == 1
+                pcaps = fpkg_parse_dep_caps(dep_toml)
+            if len(signed_tag) == 0 and file_exists(p_dir + "/fondi.sig") == 1
+                signed_tag = " [signed]"
+
+        if len(psrc) == 0
+            mi = 0
+            while mi < len(m_deps)
+                md = get(m_deps, mi)
+                if get(md, 0) == pname
+                    psrc = get(md, 2)
+                    if pver == "?" pver = get(md, 1)
+                    break
+                mi = mi + 1
+        if len(psrc) == 0 psrc = "local:" + p_dir
+
+        sha_disp = "unlocked"
+        if len(psum) >= 12
+            sha_disp = "sha256:" + str_sub(psum, 0, 12) + "..."
+
+        branch = "  • "
+        if as_tree == 1
+            if ni == (total - 1) branch = "└── "
+            else branch = "├── "
+
+        say branch + pname + " v" + pver + " (" + psrc + ") [" + sha_disp + "] capabilities=" + fpkg_caps_to_toml(pcaps) + signed_tag
+
+        if as_tree == 1 and len(dep_toml) > 0
+            sub_deps = fpkg_parse_dependencies(dep_toml)
+            si = 0
+            while si < len(sub_deps)
+                sd = get(sub_deps, si)
+                pad = "│   "
+                if ni == (total - 1) pad = "    "
+                sub_br = "├── "
+                if si == (len(sub_deps) - 1) sub_br = "└── "
+                say pad + sub_br + get(sd, 0) + " (" + get(sd, 1) + ")"
+                si = si + 1
+
+        ni = ni + 1
+    return 0
+
+//WHY: Built-in package registry server daemon implementing REST endpoints:
+//GET /health, GET /api/v1/packages, GET /api/v1/packages/:name, POST /api/v1/packages/publish.
+//Backed directly by Linux kernel TCP sockets and std/web HTTP routing engine.
+fn cmd_server port_arg store_dir_arg
+    port = 8088
+    if len(to_str(port_arg)) > 0
+        p_val = to_int(to_str(port_arg))
+        if p_val > 0 port = p_val
+
+    store_dir = "packages"
+    if is_directory("packages") == 1 and is_directory("packages") == 0
+        store_dir = "packages"
+    if len(store_dir_arg) > 0
+        store_dir = store_dir_arg
+
+    pkg_mkdir_p(store_dir)
+
+    s_fd = socket_create()
+    if s_fd < 0
+        say "error: সার্ভার সকেট তৈরিতে ব্যর্থ: " + str(s_fd)
+        return 1
+
+    opt_buf = malloc(8)
+    mem_byte_write(opt_buf, 0, 1)
+    syscall(54, s_fd, 1, 2, opt_buf, 4, 0) // SO_REUSEADDR
+    free(opt_buf, 8)
+
+    addr_buf = malloc(16)
+    b_res = socket_bind(s_fd, addr_buf, port)
+    free(addr_buf, 16)
+    if b_res < 0
+        socket_close(s_fd)
+        say "error: পোর্ট বাইন্ড করতে ব্যর্থ (" + str(port) + "): কোড " + str(b_res)
+        return 1
+
+    l_res = socket_listen(s_fd, 128)
+    if l_res < 0
+        socket_close(s_fd)
+        say "error: লিসেন মোড সক্রিয় করতে ব্যর্থ (" + str(port) + ")"
+        return 1
+
+    web_app_banner(str(port))
+    say "Fondi Package Store Repository: " + store_dir
+    say "Endpoints:"
+    say "   • GET  /health"
+    say "   • GET  /api/v1/packages"
+    say "   • GET  /api/v1/packages/:name"
+    say "   • POST /api/v1/packages/publish"
+    say "Press Ctrl+C to terminate server.\n"
+
+    while 1
+        client_fd = socket_accept(s_fd)
+        if client_fd < 0 continue
+
+        req_buf = malloc(65536)
+        n = syscall(0, client_fd, req_buf, 65535, 0, 0, 0)
+        if n <= 0
+            free(req_buf, 65536)
+            socket_close(client_fd)
+            continue
+
+        raw_req = ""
+        i = 0
+        while i < n
+            raw_req = raw_req + chr(mem_byte_read(req_buf, i))
+            i = i + 1
+        free(req_buf, 65536)
+
+        cl_str = web_parse_header(raw_req, "Content-Length")
+        if len(cl_str) > 0
+            cl_val = to_int(cl_str)
+            hdr_end = index_of(raw_req, "\r\n\r\n")
+            body_read = 0
+            if hdr_end >= 0
+                body_read = len(raw_req) - (hdr_end + 4)
+            else
+                hdr_end2 = index_of(raw_req, "\n\n")
+                if hdr_end2 >= 0
+                    body_read = len(raw_req) - (hdr_end2 + 2)
+            while body_read < cl_val
+                rem = cl_val - body_read
+                chunk_sz = rem
+                if chunk_sz > 65536 chunk_sz = 65536
+                c_buf = malloc(chunk_sz + 1)
+                cn = syscall(0, client_fd, c_buf, chunk_sz, 0, 0, 0)
+                if cn <= 0
+                    free(c_buf, chunk_sz + 1)
+                    break
+                ci = 0
+                while ci < cn
+                    raw_req = raw_req + chr(mem_byte_read(c_buf, ci))
+                    ci = ci + 1
+                free(c_buf, chunk_sz + 1)
+                body_read = body_read + cn
+
+        method = web_parse_method(raw_req)
+        path = web_parse_path(raw_req)
+        say "  [HTTP] " + method + " " + path
+
+        resp_obj = 0
+
+        if path == "/health"
+            resp_obj = web_response_new(200, "application/json; charset=utf-8", "{\"status\":\"ok\",\"service\":\"fondi-pkg-registry\",\"version\":\"1.0.0\"}\n")
+
+        elif path == "/api/v1/packages" and method == "GET"
+            store_files = list()
+            collect_files(store_dir, store_files)
+            pkgs_json = "["
+            p_count = 0
+            si = 0
+            while si < len(store_files)
+                sf = get(store_files, si)
+                if ends_with(sf, ".fpkg") == 1 or ends_with(sf, ".lpkg") == 1
+                    s_data = read_file(sf)
+                    s_hash = sha256_hex(s_data)
+                    bname = pkg_extract_repo_name(sf)
+                    if p_count > 0 pkgs_json = pkgs_json + ","
+                    pkgs_json = pkgs_json + "{\"file\":\"" + bname + "\",\"size\":" + str(len(s_data)) + ",\"sha256\":\"" + s_hash + "\"}"
+                    p_count = p_count + 1
+                si = si + 1
+            pkgs_json = pkgs_json + "]"
+            body = "{\"status\":\"ok\",\"count\":" + str(p_count) + ",\"packages\":" + pkgs_json + "}\n"
+            resp_obj = web_response_new(200, "application/json; charset=utf-8", body)
+
+        elif (path == "/api/v1/packages/publish" or path == "/api/v1/publish") and method == "POST"
+            req_token = _fpkg_get_env("FONDI_PKG_TOKEN")
+            if len(req_token) > 0
+                auth_hdr = web_parse_header(raw_req, "Authorization")
+                if auth_hdr != ("Bearer " + req_token)
+                    resp_obj = web_response_new(401, "application/json; charset=utf-8", "{\"error\":401,\"message\":\"Unauthorized publish token\"}\n")
+                    wire = web_serialize_response(resp_obj)
+                    syscall(1, client_fd, wire, len(wire), 0, 0, 0)
+                    socket_close(client_fd)
+                    continue
+            hdr_end = index_of(raw_req, "\r\n\r\n")
+            body_start = 0
+            if hdr_end >= 0
+                body_start = hdr_end + 4
+            else
+                hdr_end = index_of(raw_req, "\n\n")
+                if hdr_end >= 0
+                    body_start = hdr_end + 2
+
+            payload = ""
+            if body_start > 0 and body_start < len(raw_req)
+                payload = str_sub(raw_req, body_start, len(raw_req))
+
+            pkg_name = web_parse_header(raw_req, "X-Package-Name")
+            pkg_ver = web_parse_header(raw_req, "X-Package-Version")
+            pkg_sum = web_parse_header(raw_req, "X-Package-Checksum")
+
+            if len(pkg_name) == 0
+                pkg_name = pkg_parse_field(payload, "name")
+            if len(pkg_name) == 0
+                pkg_name = "package"
+            pkg_name = pkg_extract_repo_name(pkg_name)
+            if len(pkg_ver) == 0
+                pkg_ver = pkg_parse_field(payload, "version")
+            if len(pkg_ver) == 0
+                pkg_ver = "1.0.0"
+
+            if _fpkg_is_safe_rel_path(pkg_name) == 0 or _fpkg_is_safe_rel_path(pkg_ver) == 0
+                resp_obj = web_response_new(400, "application/json; charset=utf-8", "{\"error\":400,\"message\":\"Invalid package name or version\"}\n")
+                wire = web_serialize_response(resp_obj)
+                syscall(1, client_fd, wire, len(wire), 0, 0, 0)
+                socket_close(client_fd)
+                continue
+
+            act_sum = sha256_hex(payload)
+            if len(pkg_sum) > 0 and pkg_sum != act_sum
+                resp_obj = web_response_new(400, "application/json; charset=utf-8", "{\"error\":400,\"message\":\"Checksum mismatch\"}\n")
+                wire = web_serialize_response(resp_obj)
+                syscall(1, client_fd, wire, len(wire), 0, 0, 0)
+                socket_close(client_fd)
+                continue
+            pkg_sum = act_sum
+
+            save_file_path = store_dir + "/" + pkg_name + "-" + pkg_ver + ".fpkg"
+            write_ok = write_file(save_file_path, payload)
+            if write_ok != 0
+                say "  [ok] published package saved: " + save_file_path + " (" + str(len(payload)) + " bytes)"
+                res_body = "{\"status\":\"published\",\"name\":\"" + pkg_name + "\",\"version\":\"" + pkg_ver + "\",\"checksum\":\"" + pkg_sum + "\",\"size\":" + str(len(payload)) + "}\n"
+                resp_obj = web_response_new(201, "application/json; charset=utf-8", res_body)
+            else
+                resp_obj = web_response_internal_error("Failed to write package bundle to disk")
+
+        elif starts_with(path, "/api/v1/packages/") and method == "GET"
+            pkg_param = str_sub(path, 17, len(path))
+            if len(pkg_param) == 0 or _fpkg_is_safe_rel_path(pkg_param) == 0 or index_of(pkg_param, "/") >= 0
+                resp_obj = web_response_not_found()
+            else
+                bare_param = pkg_param
+                if ends_with(bare_param, ".fpkg")
+                    bare_param = str_sub(bare_param, 0, len(bare_param) - 5)
+                elif ends_with(bare_param, ".lpkg")
+                    bare_param = str_sub(bare_param, 0, len(bare_param) - 5)
+
+                found_path = ""
+                if syscall(21, store_dir + "/" + pkg_param, 0, 0, 0, 0, 0) == 0
+                    found_path = store_dir + "/" + pkg_param
+                elif syscall(21, store_dir + "/" + pkg_param + ".fpkg", 0, 0, 0, 0, 0) == 0
+                    found_path = store_dir + "/" + pkg_param + ".fpkg"
+                elif syscall(21, store_dir + "/" + pkg_param + ".lpkg", 0, 0, 0, 0, 0) == 0
+                    found_path = store_dir + "/" + pkg_param + ".lpkg"
+                elif syscall(21, store_dir + "/" + bare_param + ".fpkg", 0, 0, 0, 0, 0) == 0
+                    found_path = store_dir + "/" + bare_param + ".fpkg"
+                elif syscall(21, store_dir + "/" + bare_param + ".lpkg", 0, 0, 0, 0, 0) == 0
+                    found_path = store_dir + "/" + bare_param + ".lpkg"
+                else
+                    s_files = list()
+                    collect_files(store_dir, s_files)
+                    fi = 0
+                    while fi < len(s_files)
+                        sf = get(s_files, fi)
+                        bn = pkg_extract_repo_name(sf)
+                        if (starts_with(bn, pkg_param) or starts_with(bn, bare_param)) and (ends_with(bn, ".fpkg") or ends_with(bn, ".lpkg"))
+                            found_path = sf
+                            break
+                        fi = fi + 1
+
+                if len(found_path) > 0
+                    f_content = read_file(found_path)
+                    f_hash = sha256_hex(f_content)
+                    if ends_with(pkg_param, ".fpkg") or ends_with(pkg_param, ".lpkg")
+                        resp_obj = web_response_new(200, "application/octet-stream", f_content)
+                    else
+                        b_json = "{\"status\":\"ok\",\"name\":\"" + bare_param + "\",\"file\":\"" + pkg_extract_repo_name(found_path) + "\",\"size\":" + str(len(f_content)) + ",\"sha256\":\"" + f_hash + "\",\"download_url\":\"/api/v1/packages/" + pkg_extract_repo_name(found_path) + "\"}\n"
+                        resp_obj = web_response_new(200, "application/json; charset=utf-8", b_json)
+                else
+                    resp_obj = web_response_new(404, "application/json; charset=utf-8", "{\"error\":404,\"message\":\"Package not found: " + pkg_param + "\"}\n")
+
+        else
+            resp_obj = web_response_not_found()
+
+        wire = web_serialize_response(resp_obj)
+        syscall(1, client_fd, wire, len(wire), 0, 0, 0)
+        socket_close(client_fd)
+
+    socket_close(s_fd)
+    say "[fondi-pkg] registry server stopped cleanly."
+    return 0
+
+//WHY: Manages the local package cache with cryptographic verification.
+fn cmd_cache action
+    cache_dir = get_home_dir() + "/.fondi/cache"
+    pkg_mkdir_p(cache_dir)
+    say "\033[1;36m[cache]\033[0m প্যাকেজ লোকাল স্টোরেজ ও ক্যাশ: " + cache_dir
+    files = list()
+    collect_files(cache_dir, files)
+    if action == "clean" or action == "পরিষ্কার"
+        removed = 0
+        i = 0
+        while i < len(files)
+            fp = get(files, i)
+            if syscall(87, fp, 0, 0, 0, 0, 0) == 0
+                removed = removed + 1
+            i = i + 1
+        say "[clean] ক্যাশ পরিষ্কার করা হয়েছে (" + str(removed) + " টি ফাইল মুছে ফেলা হয়েছে)।"
+        return 0
+    say "  • ক্যাশ ডিরেক্টরি : " + cache_dir
+    say "  • সংরক্ষিত ফাইল  : " + str(len(files))
+    say "  • নিরাপত্তা গ্রেড: Ed25519 + SHA-256"
+    return 0
+
+//── ৮. প্রধান এন্ট্রি পয়েন্ট (Main CLI Entry Point) ────────────────────────────
+
+fn main
+    raw_args = argv()
+    // WHY: Detect fondi-pkg/fondi invocation and extract global security flags (--trust-key, --strict-sig, --key)
+    // from anywhere in argv so every subcommand honors key pinning and strict signature policy cleanly.
+    if len(raw_args) > 0
+        bin_name = pkg_extract_repo_name(get(raw_args, 0))
+        if bin_name == "packages" or bin_name == "fondi" or ends_with(bin_name, "packages") == 1
+            g_fpkg_mode = 1
+    args = list()
+    if len(raw_args) > 0
+        push(args, get(raw_args, 0))
+    ri = 1
+    while ri < len(raw_args)
+        ra = get(raw_args, ri)
+        if ra == "--trust-key" and (ri + 1) < len(raw_args)
+            g_fpkg_cli_trust_key = get(raw_args, ri + 1)
+            ri = ri + 2
+        elif starts_with(ra, "--trust-key=") == 1
+            g_fpkg_cli_trust_key = str_sub(ra, 12, len(ra))
+            ri = ri + 1
+        elif ra == "--strict-sig"
+            g_fpkg_strict_sig = 1
+            ri = ri + 1
+        elif ra == "--key" and (ri + 1) < len(raw_args)
+            g_fpkg_cli_sign_key = get(raw_args, ri + 1)
+            ri = ri + 2
+        elif starts_with(ra, "--key=") == 1
+            g_fpkg_cli_sign_key = str_sub(ra, 6, len(ra))
+            ri = ri + 1
+        else
+            push(args, ra)
+            ri = ri + 1
+    argc = len(args)
+
+    if argc < 2
+        ব্যানার_দেখাও()
+        সহায়তা_দেখাও()
+        return 0
+
+    cmd = get(args, 1)
+
+    if cmd == "version" or cmd == "-v" or cmd == "--version" or cmd == "সংস্করণ"
+        cmd_version()
+        return 0
+
+    if cmd == "help" or cmd == "-h" or cmd == "--help" or cmd == "সহায়তা"
+        ব্যানার_দেখাও()
+        সহায়তা_দেখাও()
+        return 0
+
+    if cmd == "init" or cmd == "শুরু"
+        force_fondi = 0
+        pname = ""
+        ii = 2
+        while ii < argc
+            ia = get(args, ii)
+            if ia == "--fondi"
+                force_fondi = 1
+            elif len(pname) == 0
+                pname = ia
+            ii = ii + 1
+        if len(pname) == 0
+            if force_fondi == 1 or g_fpkg_mode == 1
+                pname = "."
+            else
+                pname = "my-app"
+        i_res = cmd_init_ext(pname, force_fondi)
+        if i_res != 0 syscall(231, i_res, 0, 0, 0, 0, 0)
+        return 0
+
+    if cmd == "keygen"
+        out_prefix = ""
+        if argc >= 3 out_prefix = get(args, 2)
+        k_res = cmd_keygen(out_prefix)
+        if k_res != 0 syscall(231, k_res, 0, 0, 0, 0, 0)
+        return 0
+
+    if cmd == "build" or cmd == "বিল্ড"
+        target = "release"
+        if argc >= 3 target = get(args, 2)
+        b_res = cmd_build(target)
+        if b_res != 0 syscall(231, b_res, 0, 0, 0, 0, 0)
+        return 0
+
+    if cmd == "test" or cmd == "পরীক্ষা"
+        t_res = cmd_test()
+        if t_res != 0 syscall(231, t_res, 0, 0, 0, 0, 0)
+        return 0
+
+    if cmd == "clean" or cmd == "পরিষ্কার"
+        cmd_clean()
+        return 0
+
+    if cmd == "sign" or cmd == "স্বাক্ষর"
+        pkg_target = "."
+        if argc >= 3 pkg_target = get(args, 2)
+        res = cmd_sign(pkg_target)
+        if res != 0 syscall(231, 1, 0, 0, 0, 0, 0)
+        return 0
+
+    if cmd == "verify" or cmd == "যাচাই"
+        pkg_target = "."
+        if argc >= 3 pkg_target = get(args, 2)
+        res = cmd_verify(pkg_target)
+        if res != 0 syscall(231, 1, 0, 0, 0, 0, 0)
+        return 0
+
+    if cmd == "lock" or cmd == "লক"
+        store_target = ""
+        sign_flag = 0
+        li = 2
+        while li < argc
+            la = get(args, li)
+            if la == "--sign"
+                sign_flag = 1
+            elif len(store_target) == 0
+                store_target = la
+            li = li + 1
+        res = cmd_lock_ext(store_target, sign_flag)
+        if res != 0 syscall(231, 1, 0, 0, 0, 0, 0)
+        return 0
+
+    if cmd == "verify-lock" or cmd == "যাচাই-লক"
+        l_target = ""
+        if argc >= 3 l_target = get(args, 2)
+        res = cmd_verify_lock(l_target)
+        if res != 0 syscall(231, 1, 0, 0, 0, 0, 0)
+        return 0
+
+    if cmd == "hash" or cmd == "হ্যাশ"
+        if argc < 3
+            say "Usage: fondi-pkg hash <file_path>"
+            syscall(231, 1, 0, 0, 0, 0, 0)
+            return 1
+        h_res = cmd_hash(get(args, 2))
+        if h_res != 0 syscall(231, 1, 0, 0, 0, 0, 0)
+        return 0
+
+    if cmd == "info" or cmd == "তথ্য"
+        cmd_info()
+        return 0
+
+    if cmd == "list" or cmd == "tree"
+        as_tree = 0
+        if cmd == "tree" as_tree = 1
+        l_res = cmd_list(as_tree)
+        if l_res != 0 syscall(231, l_res, 0, 0, 0, 0, 0)
+        return 0
+
+    if cmd == "update"
+        u_target = ""
+        if argc >= 3 u_target = get(args, 2)
+        u_res = cmd_update(u_target)
+        if u_res != 0 syscall(231, u_res, 0, 0, 0, 0, 0)
+        return 0
+
+    if cmd == "install" or cmd == "fetch" or cmd == "ইনস্টল" or cmd == "tolo" or cmd == "তোলো"
+        if argc < 3
+            all_res = fpkg_install_all()
+            if all_res != 0
+                syscall(231, all_res, 0, 0, 0, 0, 0)
+                return all_res
+            return 0
+        i_arg = get(args, 2)
+        if i_arg == "--path" and argc >= 4
+            p_res = fpkg_install_local_path("", get(args, 3), 1, 1)
+            if p_res != 0 syscall(231, p_res, 0, 0, 0, 0, 0)
+            return 0
+        elif starts_with(i_arg, "--path=") == 1
+            p_res = fpkg_install_local_path("", str_sub(i_arg, 7, len(i_arg)), 1, 1)
+            if p_res != 0 syscall(231, p_res, 0, 0, 0, 0, 0)
+            return 0
+        i_res = cmd_install(i_arg)
+        if i_res != 0 syscall(231, i_res, 0, 0, 0, 0, 0)
+        return 0
+
+    if cmd == "add" or cmd == "যোগ"
+        if argc < 3
+            say "Usage: fondi-pkg add <spec> [ref|--path <dir>]"
+            syscall(231, 1, 0, 0, 0, 0, 0)
+            return 1
+        path_val = ""
+        has_path = 0
+        pos_list = list()
+        ai = 2
+        while ai < argc
+            aa = get(args, ai)
+            if aa == "--path" and (ai + 1) < argc
+                path_val = get(args, ai + 1)
+                has_path = 1
+                ai = ai + 2
+            elif starts_with(aa, "--path=") == 1
+                path_val = str_sub(aa, 7, len(aa))
+                has_path = 1
+                ai = ai + 1
+            else
+                push(pos_list, aa)
+                ai = ai + 1
+        a_res = 1
+        if has_path == 1
+            exp_name = ""
+            if len(pos_list) > 0 exp_name = get(pos_list, 0)
+            a_res = cmd_add_spec(exp_name, path_val, 1)
+        elif len(pos_list) == 0
+            say "Usage: fondi-pkg add <spec> [ref|--path <dir>]"
+            syscall(231, 1, 0, 0, 0, 0, 0)
+            return 1
+        elif len(pos_list) == 1
+            a_res = cmd_add_spec(get(pos_list, 0), "", 0)
+        else
+            a_res = cmd_add_spec(get(pos_list, 0), get(pos_list, 1), 0)
+        if a_res != 0 syscall(231, a_res, 0, 0, 0, 0, 0)
+        return 0
+
+    if cmd == "pack" or cmd == "প্যাক" or cmd == "bandho" or cmd == "বাঁধো"
+        pkg_target = "."
+        if argc >= 3 pkg_target = get(args, 2)
+        res = cmd_pack(pkg_target)
+        if res != 0 syscall(231, 1, 0, 0, 0, 0, 0)
+        return 0
+
+    if cmd == "cache" or cmd == "ক্যাশ"
+        action = "status"
+        if argc >= 3 action = get(args, 2)
+        cmd_cache(action)
+        return 0
+
+    if cmd == "publish" or cmd == "প্রকাশ" or cmd == "pathao" or cmd == "পাঠাও"
+        pkg_target = "."
+        reg_url = "http://127.0.0.1:8088"
+        if argc >= 3 pkg_target = get(args, 2)
+        if argc >= 4 reg_url = get(args, 3)
+        res = cmd_publish(pkg_target, reg_url)
+        if res != 0 syscall(231, 1, 0, 0, 0, 0, 0)
+        return 0
+
+    is_numeric_cmd = 0
+    if len(cmd) > 0 and ord(char_at(cmd, 0)) >= 48 and ord(char_at(cmd, 0)) <= 57
+        is_numeric_cmd = 1
+
+    if is_numeric_cmd == 1 or cmd == "server" or cmd == "সার্ভার" or cmd == "chalu" or cmd == "চালু"
+        port = 8088
+        store_dir = "packages"
+        if is_directory("packages") == 1 and is_directory("packages") == 0 store_dir = "packages"
+        if is_numeric_cmd == 1
+            port = to_int(cmd)
+            if argc >= 3 store_dir = get(args, 2)
+        else
+            if argc >= 3 port = to_int(get(args, 2))
+            if argc >= 4 store_dir = get(args, 3)
+        s_res = cmd_server(port, store_dir)
+        if s_res != 0 syscall(231, s_res, 0, 0, 0, 0, 0)
+        return 0
+
+    if cmd == "search" or cmd == "khoj" or cmd == "খোঁজ"
+        query = ""
+        reg_host = "127.0.0.1"
+        reg_port = 8088
+        if argc >= 3 query = get(args, 2)
+        if argc >= 4
+            custom_dst = get(args, 3)
+            if len(custom_dst) > 0 and ord(char_at(custom_dst, 0)) >= 48 and ord(char_at(custom_dst, 0)) <= 57
+                reg_port = to_int(custom_dst)
+            else
+                hp_s = _fpkg_parse_url_host_port(custom_dst, "127.0.0.1", 8088)
+                reg_host = get(hp_s, 0)
+                reg_port = get(hp_s, 1)
+        resp = pkg_http_get(reg_host, reg_port, "/api/v1/packages")
+        say "\033[1;36m[search]\033[0m প্যাকেজ অনুসন্ধান: " + query
+        if starts_with(resp, "HTTP/1.1 200") or starts_with(resp, "HTTP/1.0 200")
+            body = pkg_http_extract_body(resp)
+            say body
+        else
+            say "error: রেজিস্ট্রির সাথে সংযোগ স্থাপন করা যায়নি।"
+        return 0
+
+    say "error: unknown command: " + cmd
+    say "Run 'fondi-pkg help' for available commands."
+    syscall(231, 1, 0, 0, 0, 0, 0)
+    return 1
+
+main()

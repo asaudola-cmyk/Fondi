@@ -1,0 +1,72 @@
+//============================================================================
+//Fondi 0.0.01 Standard Library — Hardware & Syscall Primitives
+//Module: utso/std/silicon.fd
+//============================================================================
+////WHY: Isolates direct Linux x86_64 kernel syscalls, page alignment math,
+//anonymous virtual memory mapping, and hardware timestamp queries behind
+//explicit `uses [Silicon]` capability contracts for Kavach auditing.
+
+fn sys_getpid() -> i64 uses [Silicon]
+    // SYS_getpid = 39
+    return syscall(39, 0, 0, 0, 0, 0, 0)
+end
+
+fn sys_getuid() -> i64 uses [Silicon]
+    // SYS_getuid = 102
+    return syscall(102, 0, 0, 0, 0, 0, 0)
+end
+
+fn sys_gettid() -> i64 uses [Silicon]
+    // SYS_gettid = 186
+    return syscall(186, 0, 0, 0, 0, 0, 0)
+end
+
+fn page_align_up(n: i64) -> i64
+    // WHY: Rounds positive byte counts up to 4096-byte hardware page boundary.
+    if n <= 0
+        return 4096
+    end
+    rem = n % 4096
+    if rem == 0
+        return n
+    end
+    return n + (4096 - rem)
+end
+
+fn page_align_down(n: i64) -> i64
+    if n <= 0
+        return 0
+    end
+    return n - (n % 4096)
+end
+
+fn rdtsc_hint() -> u64 uses [Silicon]
+    // WHY: Reads CPU timestamp counter directly via Fondi silicon builtin.
+    return cpu_rdtsc()
+end
+
+fn silicon_mmap_anon(size: i64) -> i64 uses [Silicon]
+    // WHY: Direct anonymous private RW mapping via SYS_mmap (9).
+    if size <= 0
+        return -1
+    end
+    aligned = page_align_up(size)
+    return syscall(9, 0, aligned, 3, 34, -1, 0)
+end
+
+fn silicon_munmap_anon(addr: i64, size: i64) -> i64 uses [Silicon]
+    // WHY: Unmaps virtual pages back to kernel via SYS_munmap (11).
+    if addr <= 0 or size <= 0
+        return -1
+    end
+    aligned = page_align_up(size)
+    return syscall(11, addr, aligned, 0, 0, 0, 0)
+end
+
+fn silicon_madvise_free(addr: i64, size: i64) -> i64 uses [Silicon]
+    // WHY: Advises kernel via SYS_madvise (28, MADV_DONTNEED=4) to reclaim physical RSS.
+    if addr <= 0 or size <= 0
+        return -1
+    end
+    return syscall(28, addr, size, 4, 0, 0, 0)
+end

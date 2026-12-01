@@ -1,0 +1,11 @@
+//============================================================================
+//Fondi 0.0.01 Core Standard Library — Unified Umbrella Module (utso/core/mod.fd)
+//Exports Option, Result, Math, Slice, AtomicI64, and SIMD Vec4 primitives.
+//============================================================================
+
+include "utso/core/option.fd"
+include "utso/core/result.fd"
+include "utso/core/math.fd"
+include "utso/core/slice.fd"
+include "utso/core/atomic.fd"
+include "utso/core/simd.fd"

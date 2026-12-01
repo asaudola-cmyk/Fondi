@@ -1,0 +1,187 @@
+//============================================================================
+//Fondi 0.0.01 Standard Library — Pure Path Manipulation
+//Module: utso/std/path.fd
+//============================================================================
+////WHY: Pure POSIX path joining, splitting, extension extraction, and dot-segment
+//normalization with zero filesystem I/O or capability requirements.
+
+fn _path_ends_with_slash(s: str) -> i64
+    n = len(s)
+    if n == 0
+        return 0
+    end
+    if (mem_byte_read(s, n - 1) & 255) == 47
+        return 1
+    end
+    return 0
+end
+
+fn path_is_abs(path: str) -> i64
+    if len(path) == 0
+        return 0
+    end
+    if (mem_byte_read(path, 0) & 255) == 47
+        return 1
+    end
+    return 0
+end
+
+fn path_join(base: str, part: str) -> str
+    if len(base) == 0
+        return part
+    end
+    if len(part) == 0
+        return base
+    end
+    if path_is_abs(part) == 1
+        return part
+    end
+    if _path_ends_with_slash(base) == 1
+        return base + part
+    end
+    return base + "/" + part
+end
+
+fn _path_trim_trailing_slashes(path: str) -> str
+    n = len(path)
+    if n == 0
+        return ""
+    end
+    end_idx = n
+    while end_idx > 1 and (mem_byte_read(path, end_idx - 1) & 255) == 47
+        end_idx = end_idx - 1
+    end
+    if end_idx == n
+        return path
+    end
+    return str_sub(path, 0, end_idx)
+end
+
+fn path_dirname(path: str) -> str
+    if len(path) == 0
+        return "."
+    end
+    cur = _path_trim_trailing_slashes(path)
+    if cur == "/"
+        return "/"
+    end
+    n = len(cur)
+    i = n - 1
+    last_slash = -1
+    while i >= 0
+        if (mem_byte_read(cur, i) & 255) == 47
+            last_slash = i
+            break
+        end
+        i = i - 1
+    end
+    if last_slash < 0
+        return "."
+    end
+    if last_slash == 0
+        return "/"
+    end
+    return str_sub(cur, 0, last_slash)
+end
+
+fn path_basename(path: str) -> str
+    if len(path) == 0
+        return ""
+    end
+    cur = _path_trim_trailing_slashes(path)
+    if cur == "/"
+        return "/"
+    end
+    n = len(cur)
+    i = n - 1
+    last_slash = -1
+    while i >= 0
+        if (mem_byte_read(cur, i) & 255) == 47
+            last_slash = i
+            break
+        end
+        i = i - 1
+    end
+    if last_slash < 0
+        return cur
+    end
+    return str_sub(cur, last_slash + 1, n)
+end
+
+fn path_ext(path: str) -> str
+    base = path_basename(path)
+    n = len(base)
+    if n == 0
+        return ""
+    end
+    i = n - 1
+    last_dot = -1
+    while i >= 0
+        if (mem_byte_read(base, i) & 255) == 46
+            last_dot = i
+            break
+        end
+        i = i - 1
+    end
+    // WHY: Leading dot (e.g. ".gitignore") is a hidden filename, not an extension.
+    if last_dot <= 0
+        return ""
+    end
+    return str_sub(base, last_dot, n)
+end
+
+fn path_normalize(path: str) -> str
+    if len(path) == 0
+        return "."
+    end
+    is_abs = path_is_abs(path)
+    stack = list()
+    n = len(path)
+    i = 0
+    while i < n
+        while i < n and (mem_byte_read(path, i) & 255) == 47
+            i = i + 1
+        end
+        if i >= n
+            break
+        end
+        start = i
+        while i < n and (mem_byte_read(path, i) & 255) != 47
+            i = i + 1
+        end
+        seg = str_sub(path, start, i)
+        if seg == "."
+            continue
+        elif seg == ".."
+            if len(stack) > 0 and stack[len(stack) - 1] != ".."
+                pop(stack)
+            elif is_abs == 0
+                push(stack, "..")
+            end
+        else
+            push(stack, seg)
+        end
+    end
+    if len(stack) == 0
+        if is_abs == 1
+            return "/"
+        end
+        return "."
+    end
+    out = buf_new(n + 4)
+    if is_abs == 1
+        buf_write_byte(out, 47)
+    end
+    si = 0
+    sn = len(stack)
+    while si < sn
+        if si > 0
+            buf_write_byte(out, 47)
+        end
+        buf_write_str(out, stack[si])
+        si = si + 1
+    end
+    res = buf_to_str(out)
+    buf_free(out)
+    return res
+end
