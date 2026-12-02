@@ -1,0 +1,95 @@
+//============================================================================
+// Fondi 0.0.01 Test Suite: Wave 6 Pravaha Structured Concurrency & Ring I/O
+// File: tests/test_wave6_pravaha_ring.fd
+//============================================================================
+
+include "utso/std/flow"
+include "utso/std/ring_io"
+
+global g_w6t_acc = 0
+global g_w6t_lk = 0
+
+fn w6t_sq(x: i64) -> i64 {
+    return (x * x) + 1
+}
+
+fn silicon_w6t_worker(arg: i64) -> i64 uses [Silicon] {
+    atomic_lock(g_w6t_lk)
+    g_w6t_acc = g_w6t_acc + arg
+    atomic_unlock(g_w6t_lk)
+    return arg
+}
+
+fn check_w6t(cond: i64, msg: str) -> i64 uses [Io] {
+    if cond == 0 {
+        say "FAIL: " + msg
+        exit(1)
+    }
+    return 1
+}
+
+fn silicon_main() -> i64 uses [Silicon, Fs, Io] {
+    g_w6t_lk = alloc(8)
+    mem_write(g_w6t_lk, 0, 0)
+
+    // 1. Lock-free Chase-Lev WorkDeque
+    dq = work_deque_new(16)
+    work_deque_push(dq, 10)
+    work_deque_push(dq, 20)
+    work_deque_push(dq, 30)
+    out = [0]
+    s_ok = work_deque_steal(dq, out)
+    s_v = out[0]
+    p_ok = work_deque_pop(dq, out)
+    p_v = out[0]
+    work_deque_free(dq)
+    check_w6t(s_ok == 1 and s_v == 10, "Chase-Lev FIFO steal == 10")
+    check_w6t(p_ok == 1 and p_v == 30, "Chase-Lev LIFO pop == 30")
+
+    // 2. Parallel work-stealing pool
+    fns = [fn_ptr(w6t_sq), fn_ptr(w6t_sq), fn_ptr(w6t_sq), fn_ptr(w6t_sq)]
+    args = [1, 2, 3, 4]
+    outs = flow_steal_pool_run(fns, args, 2)
+    psum = outs[0] + outs[1] + outs[2] + outs[3]
+    check_w6t(psum == 34, "flow_steal_pool_run parallel sum == 34")
+
+    // 3. Structured nursery flow { spawn ... } normal + unwind drain
+    g_w6t_acc = 0
+    flow {
+        spawn silicon_w6t_worker(7)
+        spawn silicon_w6t_worker(13)
+    }
+    check_w6t(g_w6t_acc == 20, "flow structured nursery joined both workers (acc=20)")
+
+    caught = 0
+    g_w6t_acc = 0
+    try {
+        flow {
+            spawn silicon_w6t_worker(9)
+            throw "w6_unwind"
+        }
+    } catch ex {
+        if ex == "w6_unwind" {
+            caught = g_w6t_acc
+        }
+    }
+    check_w6t(caught == 9, "flow nursery drained worker on unwind (acc=9)")
+
+    // 4. Cross-OS ring_io backends
+    r_lin = ring_io_new_for_os(8, "linux")
+    r_mac = ring_io_new_for_os(8, "macos")
+    r_win = ring_io_new_for_os(8, "windows")
+    check_w6t(ring_io_backend_kind(r_mac) == "macos-kqueue", "ring_io macos backend label")
+    check_w6t(ring_io_backend_kind(r_win) == "windows-iocp", "ring_io windows backend label")
+    ring_io_close(r_lin)
+    ring_io_close(r_mac)
+    ring_io_close(r_win)
+
+    free(g_w6t_lk)
+    say "PASS: test_wave6_pravaha_ring"
+    return 0
+}
+
+fn main() -> i64 uses [Silicon, Fs, Io] {
+    return silicon_main()
+}

@@ -1,0 +1,140 @@
+//============================================================================
+//Fondi 0.0.01 Standard Library — Deterministic Chaos Scheduler & Fault Injector
+//Module: utso/std/chaos.fd
+//============================================================================
+////WHY: Enables 100% reproducible concurrency testing and fault injection without
+//non-deterministic OS timer variance. Given a fixed 64-bit seed, a ChaosScheduler
+//executes registered tasks in a repeatable pseudorandom interleaving and records
+//an exact trace whose FNV-1a digest guarantees identical replay across runs.
+
+struct ChaosScheduler
+    cs_seed: i64
+    cs_rng: i64
+    cs_task_names: list
+    cs_task_rem: list
+    cs_trace: list
+    cs_fault_mask: i64
+    cs_fault_rate: i64
+    cs_injected_count: i64
+    cs_steps_run: i64
+end
+
+fn chaos_sched_new(seed: i64) -> ChaosScheduler
+    s = ChaosScheduler()
+    eff = seed
+    if eff == 0
+        eff = 2463534242
+    end
+    s.cs_seed = eff
+    s.cs_rng = eff & 9223372036854775807
+    if s.cs_rng == 0
+        s.cs_rng = 88172645463325252
+    end
+    s.cs_task_names = list()
+    s.cs_task_rem = list()
+    s.cs_trace = list()
+    s.cs_fault_mask = 0
+    s.cs_fault_rate = 0
+    s.cs_injected_count = 0
+    s.cs_steps_run = 0
+    return s
+end
+
+fn chaos_set_faults(sched: ChaosScheduler, mask: i64, rate_pct: i64) -> i64
+    sched.cs_fault_mask = mask
+    r = rate_pct
+    if r < 0 r = 0 end
+    if r > 100 r = 100 end
+    sched.cs_fault_rate = r
+    return r
+end
+
+fn chaos_add_task(sched: ChaosScheduler, name: str, steps: i64) -> i64
+    st = steps
+    if st < 0 st = 0 end
+    push(sched.cs_task_names, name)
+    push(sched.cs_task_rem, st)
+    return len(sched.cs_task_names) - 1
+end
+
+fn chaos_next_u64(sched: ChaosScheduler) -> i64
+    x = sched.cs_rng
+    if x == 0
+        x = 88172645463325252
+    end
+    x = (x ^ (x << 13)) & 9223372036854775807
+    x = (x ^ (x >> 7)) & 9223372036854775807
+    x = (x ^ (x << 17)) & 9223372036854775807
+    if x < 0
+        x = 0 - x
+    end
+    sched.cs_rng = x
+    return x
+end
+
+fn chaos_should_fault(sched: ChaosScheduler, fault_bit: i64) -> i64
+    if sched.cs_fault_rate <= 0
+        return 0
+    end
+    if fault_bit != 0 and (sched.cs_fault_mask & fault_bit) == 0
+        return 0
+    end
+    roll = chaos_next_u64(sched) % 100
+    if roll < sched.cs_fault_rate
+        sched.cs_injected_count = sched.cs_injected_count + 1
+        return 1
+    end
+    return 0
+end
+
+fn chaos_step(sched: ChaosScheduler) -> i64
+    active = list()
+    n = len(sched.cs_task_rem)
+    i = 0
+    while i < n
+        if sched.cs_task_rem[i] > 0
+            push(active, i)
+        end
+        i = i + 1
+    end
+    if len(active) == 0
+        return -1
+    end
+    pick = active[chaos_next_u64(sched) % len(active)]
+    rem = sched.cs_task_rem[pick] - 1
+    list_set(sched.cs_task_rem, pick, rem)
+    flt = 0
+    if chaos_should_fault(sched, 1) == 1
+        flt = 1
+    end
+    push(sched.cs_trace, sched.cs_task_names[pick] + ":" + str(rem) + ":" + str(flt))
+    sched.cs_steps_run = sched.cs_steps_run + 1
+    return pick
+end
+
+fn chaos_run_all(sched: ChaosScheduler) -> i64
+    while chaos_step(sched) >= 0
+    end
+    return sched.cs_steps_run
+end
+
+fn chaos_trace_hash(sched: ChaosScheduler) -> i64
+    // Deterministic 64-bit FNV-1a digest over recorded task interleaving and fault trace
+    h = 1469598103934665603
+    i = 0
+    n = len(sched.cs_trace)
+    while i < n
+        ev = sched.cs_trace[i]
+        j = 0
+        el = len(ev)
+        while j < el
+            b = mem_byte_read(ev, j) & 255
+            h = (h ^ b) & 9223372036854775807
+            h = (h * 1099511628211) & 9223372036854775807
+            j = j + 1
+        end
+        h = (h ^ 10) & 9223372036854775807
+        i = i + 1
+    end
+    return h
+end

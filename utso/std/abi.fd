@@ -102,3 +102,58 @@ fn str_from_cstr(cstr_ptr: i64) -> str uses [Abi]
     end
     return bytes_to_str(cstr_ptr, n)
 end
+
+fn c_abi_callconv_for_os(target_os: str) -> str uses [Abi]
+    if target_os == "windows" or target_os == "win64"
+        return "win64_ms"
+    end
+    if target_os == "macos" or target_os == "darwin"
+        return "darwin_arm64"
+    end
+    return "sysv_amd64"
+end
+
+fn c_abi_lib_resolve_path(lib_name: str, target_os: str) -> str uses [Abi]
+    if len(lib_name) == 0
+        return ""
+    end
+    if target_os == "windows" or target_os == "win64"
+        if lib_name == "c" or lib_name == "libc" or lib_name == "kernel32"
+            return "KERNEL32.dll"
+        end
+        if lib_name == "ws2" or lib_name == "ws2_32" or lib_name == "socket"
+            return "WS2_32.dll"
+        end
+        return lib_name + ".dll"
+    end
+    if target_os == "macos" or target_os == "darwin"
+        if lib_name == "c" or lib_name == "libc" or lib_name == "System"
+            return "/usr/lib/libSystem.B.dylib"
+        end
+        return "lib" + lib_name + ".dylib"
+    end
+    if lib_name == "c" or lib_name == "libc"
+        return "libc.so.6"
+    end
+    if lib_name == "m" or lib_name == "libm"
+        return "libm.so.6"
+    end
+    return "lib" + lib_name + ".so"
+end
+
+fn c_abi_spec_for_os(name: str, target_os: str, gpr_count: i64, xmm_count: i64, ret_kind: i64) -> CAbiSpec uses [Abi]
+    spec = c_abi_spec_new(name, gpr_count, xmm_count, ret_kind)
+    spec.abi_callconv = c_abi_callconv_for_os(target_os)
+    // WHY: Win64 MS x64 ABI reserves mandatory 32-byte home shadow space (4 args * 8B) + stack args >4.
+    if spec.abi_callconv == "win64_ms"
+        extra_w = 32
+        if spec.abi_gpr_count > 4
+            extra_w = extra_w + ((spec.abi_gpr_count - 4) * 8)
+        end
+        if (extra_w % 16) != 0
+            extra_w = extra_w + 8
+        end
+        spec.abi_stack_bytes = extra_w
+    end
+    return spec
+end

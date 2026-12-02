@@ -225,6 +225,8 @@ struct X86Synthesizer
     synth_pending_fn_async     // 1 when `async` modifier precedes next fn definition
     synth_pending_fn_base_col  // Preserved column of `async` modifier for indented block boundaries
     synth_source_toks          // Full module token stream (for default-arg & mono evaluation inside ${expr} sub-streams)
+    synth_no_gc                // 1 in --no-gc / --kshetra / #![no_gc] mode (0 GC pauses, 0 _gc_head linking)
+    synth_nogc_rw_ptr_patch    // Patch offset for setting [rw_vaddr + 392] = 2 in _start
 
 global g_x86_strict_types = 0
 global g_x86_freestanding = 0
@@ -233,6 +235,12 @@ global g_x86_code_file_off = 304
 global g_x86_ssa_codegen = 0
 global g_x86_emit_obj = 0
 global g_x86_entry_sym = ""
+global g_x86_no_gc = 0
+
+fn x86_synth_set_no_gc flag
+    g_x86_no_gc = flag
+    return flag
+end
 
 fn x86_synth_set_emit_obj flag
     g_x86_emit_obj = flag
@@ -534,6 +542,8 @@ fn x86_synth_new
     s.synth_in_defer_unwind_pad = 0
     s.synth_lsym_ptrs_off = 0
     s.synth_freestanding = g_x86_freestanding
+    s.synth_no_gc = g_x86_no_gc
+    s.synth_nogc_rw_ptr_patch = 0
     s.synth_base_vaddr = g_x86_base_vaddr
     s.synth_code_file_off = g_x86_code_file_off
     s.synth_pending_fn_naked = 0

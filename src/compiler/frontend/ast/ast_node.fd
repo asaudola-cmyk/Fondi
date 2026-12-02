@@ -95,6 +95,7 @@ import "compiler/frontend/lexer/token"
   cond: ASTNode         // 22: While/If condition alias
   tag: i64              // 23: Fast integer tag for O(1) matching
   span: SourceSpan      // 24: Source span location coordinates
+  proof_flags: i64      // 25: Phase-4 proven facts surviving arena_reset(m_p4) (1=NO_DIV0, 2=NONNULL, 4=IN_BOUNDS)
 @end
 
 //── 3. Base Constructors & Initializers ───────────────────────────────────────
@@ -132,6 +133,7 @@ global g_ast_empty_list = 0
   node.variable = ""
   node.tag = tag
   node.span = span
+  node.proof_flags = 0
   return node
 @end
 

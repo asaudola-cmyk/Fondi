@@ -2249,6 +2249,11 @@ fn riscv64_synth_compile_statement s toks pos_box
                                 rcrel.rv_cr_patch_offset = dst_r_base + (rjp.sjp_offset - r_off)
                                 rcrel.rv_cr_target_name = rjp.sjp_target
                                 push(s.rv_call_relocs, rcrel)
+                                if rjp.sjp_target == "_fondi_throw_null_deref"
+                                    s.rv_needs_throw_null = 1
+                                elif rjp.sjp_target == "_fondi_user_alloc"
+                                    s.rv_needs_alloc = 1
+                                end
                             end
                             rcri = rcri + 1
                         end

@@ -2412,6 +2412,11 @@ fn arm64_synth_compile_statement s toks pos_box
                                 acrel.a64_cr_patch_offset = dst_a_base + (ajp.sjp_offset - a_off)
                                 acrel.a64_cr_target_name = ajp.sjp_target
                                 push(s.synth_call_relocs, acrel)
+                                if ajp.sjp_target == "_fondi_throw_null_deref"
+                                    s.a64_needs_throw_null = 1
+                                elif ajp.sjp_target == "_fondi_user_alloc"
+                                    s.synth_needs_alloc = 1
+                                end
                             end
                             acri = acri + 1
                         end

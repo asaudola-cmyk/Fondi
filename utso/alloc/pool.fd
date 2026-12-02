@@ -149,6 +149,23 @@ fn pool_free_handle(p: SlabPool, handle)
     p.active_count = p.active_count - 1
     return 1
 
+fn pool_get(p: SlabPool, handle)
+    if pool_is_valid(p, handle) == 0
+        throw "StaleHandleException"
+    end
+    idx = handle & 0xFFFFFFFF
+    ptr = p.mem_ptr + (idx * p.slot_size)
+    return mem_read(ptr, 0)
+
+fn pool_set(p: SlabPool, handle, val)
+    if pool_is_valid(p, handle) == 0
+        throw "StaleHandleException"
+    end
+    idx = handle & 0xFFFFFFFF
+    ptr = p.mem_ptr + (idx * p.slot_size)
+    silicon_pool_write64(ptr, 0, val)
+    return 1
+
 fn pool_destroy(p: SlabPool)
     if p == 0
         return 0

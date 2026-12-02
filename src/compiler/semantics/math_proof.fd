@@ -2048,6 +2048,432 @@
   return [1, ""]
 @end
 
+@fn mp_seed_param_pred(pred, alias_var, param_name, env)
+  // WHY: Recursively decomposes refined type predicates (including `&&`/`and` conjunctions)
+  // and binds every conjunct onto `param_name` in the function entry interval environment.
+  @if pred == 0 || env == 0 || param_name == "" return 0 @end
+  pk = pred.kind
+  @if (str_eq(pk, "BinaryOp") == 1 || str_eq(pk, "Binary") == 1) == 0 return 0 @end
+  pop_s = pred.op
+  @if pop_s == "&&" || pop_s == "and" || pop_s == "এবং"
+    mp_seed_param_pred(pred.left, alias_var, param_name, env)
+    mp_seed_param_pred(pred.right, alias_var, param_name, env)
+    return 1
+  @end
+  fake_left = ast_node("Variable")
+  fake_left.name = param_name
+  sc = ast_node("BinaryOp")
+  sc.op = pop_s
+  sc.left = fake_left
+  sc.right = pred.right
+  mp_apply_cond_fact(sc, env, 0)
+  return 1
+@end
+
+@fn mp_dict_clone(src_d)
+  out_d = dict()
+  @if src_d == 0 return out_d @end
+  // NOTE: Caller mirrors explicit tracked keys list so zero hash-order iteration occurs.
+  return out_d
+@end
+
+@fn mp_rel_clone(src_rel, keys)
+  out_r = dict()
+  @if src_rel == 0 || keys == 0 return out_r @end
+  i = 0
+  @while i < keys.len()
+    ky = keys[i]
+    @if has_key(src_rel, ky) == 1
+      out_r[ky] = src_rel[ky]
+    @end
+    i = i + 1
+  @end
+  return out_r
+@end
+
+@fn mp_expr_len_target(e)
+  @if e == 0 return "" @end
+  k = e.kind
+  @if str_eq(k, "Call") == 1 || str_eq(k, "CallExpr") == 1
+    cn = e.name
+    @if cn == "" && e.func != 0
+      @if str_eq(e.func.kind, "MemberAccess") == 1 || str_eq(e.func.kind, "FieldAccess") == 1
+        @if str_eq(e.func.name, "len") == 1 && e.func.left != 0 && (str_eq(e.func.left.kind, "Variable") == 1 || str_eq(e.func.left.kind, "IDENT") == 1 || str_eq(e.func.left.kind, "Identifier") == 1)
+          return e.func.left.name
+        @end
+      @else
+        cn = e.func.name
+      @end
+    @end
+    @if str_eq(cn, "len") == 1 || str_eq(cn, "দৈর্ঘ্য") == 1
+      args = e.args
+      @if args == 0 args = e.params @end
+      @if args != 0 && args.len() == 1
+        a0 = args[0]
+        @if a0 != 0 && (str_eq(a0.kind, "Variable") == 1 || str_eq(a0.kind, "IDENT") == 1 || str_eq(a0.kind, "Identifier") == 1)
+          an = a0.name
+          @if an == "" an = a0.target @end
+          return an
+        @end
+      @end
+    @end
+  @end
+  return ""
+@end
+
+@fn mp_apply_sym_rel(cond, env, rel_env, rel_keys, nonnull_env, nn_keys, list_vars)
+  @if cond == 0 return 0 @end
+  ck = cond.kind
+  @if (str_eq(ck, "BinaryOp") == 1 || str_eq(ck, "Binary") == 1) == 0 return 0 @end
+  op = cond.op
+  @if op == "&&" || op == "and" || op == "এবং"
+    mp_apply_sym_rel(cond.left, env, rel_env, rel_keys, nonnull_env, nn_keys, list_vars)
+    mp_apply_sym_rel(cond.right, env, rel_env, rel_keys, nonnull_env, nn_keys, list_vars)
+    return 1
+  @end
+  // i < len(arr) or len(arr) > i
+  idx_v = ""
+  arr_v = ""
+  @if op == "<" && cond.left != 0 && (str_eq(cond.left.kind, "Variable") == 1 || str_eq(cond.left.kind, "IDENT") == 1 || str_eq(cond.left.kind, "Identifier") == 1)
+    idx_v = cond.left.name
+    @if idx_v == "" idx_v = cond.left.target @end
+    arr_v = mp_expr_len_target(cond.right)
+  @elif op == ">" && cond.right != 0 && (str_eq(cond.right.kind, "Variable") == 1 || str_eq(cond.right.kind, "IDENT") == 1 || str_eq(cond.right.kind, "Identifier") == 1)
+    idx_v = cond.right.name
+    @if idx_v == "" idx_v = cond.right.target @end
+    arr_v = mp_expr_len_target(cond.left)
+  @end
+  @if idx_v != "" && arr_v != "" && has_key(list_vars, arr_v) == 1 && list_vars[arr_v] == 1
+    @if has_key(rel_env, idx_v) == 0 push(rel_keys, idx_v) @end
+    rel_env[idx_v] = arr_v
+  @end
+  // p != 0 / p >= 4096 nonnull facts
+  @if (op == "!=" || op == ">" || op == ">=") && cond.left != 0 && (str_eq(cond.left.kind, "Variable") == 1 || str_eq(cond.left.kind, "IDENT") == 1 || str_eq(cond.left.kind, "Identifier") == 1)
+    pn = cond.left.name
+    @if pn == "" pn = cond.left.target @end
+    riv = mp_iv_eval(cond.right, env, "", 0)
+    @if pn != "" && riv[0] == 1 && ((op == "!=" && riv[1] == 0 && riv[2] == 1 && riv[3] == 0) || (op == ">" && riv[1] >= 0) || (op == ">=" && riv[1] > 0))
+      @if has_key(nonnull_env, pn) == 0 push(nn_keys, pn) @end
+      nonnull_env[pn] = 1
+    @end
+  @end
+  return 1
+@end
+
+@fn mp_stmts_rebinds_var(stmts, var_name, allow_inc_only)
+  // Returns 1 if `var_name` is reassigned to something other than `var_name + pos_const`,
+  // OR always 1 when `allow_inc_only == 0` and any assignment/push/pop targets `var_name`.
+  @if stmts == 0 || var_name == "" return 0 @end
+  i = 0
+  @while i < stmts.len()
+    st = stmts[i]
+    @if st != 0
+      k = st.kind
+      @if str_eq(k, "Assign") == 1 || str_eq(k, "AssignOp") == 1
+        @if str_eq(st.target, var_name) == 1
+          @if allow_inc_only == 0 return 1 @end
+          rv = st.value
+          @if rv == 0 rv = st.expr @end
+          @if str_eq(k, "AssignOp") == 1
+            @if str_eq(st.op, "+=") == 0 || rv == 0 || (str_eq(rv.kind, "Integer") == 0 && str_eq(rv.kind, "LiteralInt") == 0 && str_eq(rv.kind, "INT") == 0) || rv.val <= 0
+              return 1
+            @end
+          @else
+            is_inc = 0
+            @if rv != 0 && (str_eq(rv.kind, "BinaryOp") == 1 || str_eq(rv.kind, "Binary") == 1) && str_eq(rv.op, "+") == 1
+              @if rv.left != 0 && str_eq(rv.left.name, var_name) == 1 && rv.right != 0 && (str_eq(rv.right.kind, "Integer") == 1 || str_eq(rv.right.kind, "LiteralInt") == 1 || str_eq(rv.right.kind, "INT") == 1) && rv.right.val > 0
+                is_inc = 1
+              @end
+            @end
+            @if is_inc == 0 return 1 @end
+          @end
+        @end
+      @elif (str_eq(k, "ExprStmt") == 1 || str_eq(k, "ExpressionStmt") == 1 || str_eq(k, "Call") == 1)
+        ex = st.expr
+        @if ex == 0 ex = st @end
+        @if ex != 0 && (str_eq(ex.kind, "Call") == 1 || str_eq(ex.kind, "CallExpr") == 1)
+          cn = ex.name
+          @if cn == "" && ex.func != 0 cn = ex.func.name @end
+          @if allow_inc_only == 0 && (str_eq(cn, "pop") == 1 || str_eq(cn, "list_pop") == 1 || str_eq(cn, "clear") == 1)
+            cargs = ex.args
+            @if cargs != 0 && cargs.len() >= 1 && cargs[0] != 0 && str_eq(cargs[0].name, var_name) == 1
+              return 1
+            @end
+          @end
+        @end
+      @end
+      @if st.body != 0 && mp_stmts_rebinds_var(st.body, var_name, allow_inc_only) == 1 return 1 @end
+      @if st.then_body != 0 && mp_stmts_rebinds_var(st.then_body, var_name, allow_inc_only) == 1 return 1 @end
+      @if st.else_body != 0 && mp_stmts_rebinds_var(st.else_body, var_name, allow_inc_only) == 1 return 1 @end
+    @end
+    i = i + 1
+  @end
+  return 0
+@end
+
+@fn mp_annotate_expr(expr, env, rel_env, nonnull_env, list_vars, nn_keys)
+  @if expr == 0 return 0 @end
+  k = expr.kind
+  @if str_eq(k, "BinaryOp") == 1 || str_eq(k, "Binary") == 1
+    mp_annotate_expr(expr.left, env, rel_env, nonnull_env, list_vars, nn_keys)
+    mp_annotate_expr(expr.right, env, rel_env, nonnull_env, list_vars, nn_keys)
+    @if str_eq(expr.op, "/") == 1 || str_eq(expr.op, "%") == 1 || str_eq(expr.op, "ভাগ") == 1 || str_eq(expr.op, "ভাগশেষ") == 1
+      riv = mp_iv_eval(expr.right, env, "", 0)
+      @if (riv[0] == 1 && riv[1] > 0) || (riv[2] == 1 && riv[3] < 0) || riv[4] == 1
+        expr.proof_flags = expr.proof_flags | 1
+      @end
+    @end
+    return 0
+  @end
+  @if str_eq(k, "MemberAccess") == 1 || str_eq(k, "FieldAccess") == 1
+    bn = expr.left
+    @if bn == 0 bn = expr.target @end
+    mp_annotate_expr(bn, env, rel_env, nonnull_env, list_vars, nn_keys)
+    @if bn != 0 && (str_eq(bn.kind, "Variable") == 1 || str_eq(bn.kind, "IDENT") == 1 || str_eq(bn.kind, "Identifier") == 1)
+      bvn = bn.name
+      @if bvn == "" bvn = bn.target @end
+      @if bvn != ""
+        @if has_key(nonnull_env, bvn) == 1 && nonnull_env[bvn] == 1
+          expr.proof_flags = expr.proof_flags | 2
+        @else
+          // First field access validates non-null at runtime; subsequent accesses in straight-line block are proven non-null!
+          @if has_key(nonnull_env, bvn) == 0 push(nn_keys, bvn) @end
+          nonnull_env[bvn] = 1
+        @end
+      @end
+    @end
+    return 0
+  @end
+  @if str_eq(k, "Index") == 1
+    base = expr.left
+    @if base == 0 base = expr.iterable @end
+    mp_annotate_expr(base, env, rel_env, nonnull_env, list_vars, nn_keys)
+    mp_annotate_expr(expr.index, env, rel_env, nonnull_env, list_vars, nn_keys)
+    @if base != 0 && expr.index != 0 && (str_eq(base.kind, "Variable") == 1 || str_eq(base.kind, "IDENT") == 1 || str_eq(base.kind, "Identifier") == 1) && (str_eq(expr.index.kind, "Variable") == 1 || str_eq(expr.index.kind, "IDENT") == 1 || str_eq(expr.index.kind, "Identifier") == 1)
+      bn2 = base.name
+      @if bn2 == "" bn2 = base.target @end
+      in2 = expr.index.name
+      @if in2 == "" in2 = expr.index.target @end
+      @if bn2 != "" && in2 != "" && has_key(list_vars, bn2) == 1 && list_vars[bn2] == 1 && has_key(rel_env, in2) == 1 && str_eq(rel_env[in2], bn2) == 1
+        iiv = mp_iv_eval(expr.index, env, "", 0)
+        @if iiv[0] == 1 && iiv[1] >= 0
+          expr.proof_flags = expr.proof_flags | 4
+        @end
+      @end
+    @end
+    return 0
+  @end
+  @if str_eq(k, "Call") == 1 || str_eq(k, "CallExpr") == 1
+    cargs = expr.args
+    @if cargs == 0 cargs = expr.params @end
+    @if cargs != 0
+      ci = 0
+      @while ci < cargs.len()
+        mp_annotate_expr(cargs[ci], env, rel_env, nonnull_env, list_vars, nn_keys)
+        ci = ci + 1
+      @end
+      cn = expr.name
+      @if cn == "" && expr.func != 0 cn = expr.func.name @end
+      @if (str_eq(cn, "get") == 1 || str_eq(cn, "list_get") == 1 || str_eq(cn, "list_set") == 1) && cargs.len() >= 2
+        b3 = cargs[0]
+        i3 = cargs[1]
+        @if b3 != 0 && i3 != 0 && (str_eq(b3.kind, "Variable") == 1 || str_eq(b3.kind, "IDENT") == 1 || str_eq(b3.kind, "Identifier") == 1) && (str_eq(i3.kind, "Variable") == 1 || str_eq(i3.kind, "IDENT") == 1 || str_eq(i3.kind, "Identifier") == 1)
+          bn3 = b3.name
+          @if bn3 == "" bn3 = b3.target @end
+          in3 = i3.name
+          @if in3 == "" in3 = i3.target @end
+          @if bn3 != "" && in3 != "" && has_key(list_vars, bn3) == 1 && list_vars[bn3] == 1 && has_key(rel_env, in3) == 1 && str_eq(rel_env[in3], bn3) == 1
+            iiv3 = mp_iv_eval(i3, env, "", 0)
+            @if iiv3[0] == 1 && iiv3[1] >= 0
+              expr.proof_flags = expr.proof_flags | 4
+            @end
+          @end
+        @end
+      @end
+    @end
+    return 0
+  @end
+  @if expr.expr != 0 mp_annotate_expr(expr.expr, env, rel_env, nonnull_env, list_vars, nn_keys) @end
+  return 0
+@end
+
+@fn mp_annotate_stmts(stmts, env, rel_env, rel_keys, nonnull_env, nn_keys, list_vars, struct_set)
+  @if stmts == 0 return 0 @end
+  i = 0
+  @while i < stmts.len()
+    st = stmts[i]
+    @if st == 0 i = i + 1; continue @end
+    k = st.kind
+    @if str_eq(k, "Assign") == 1 || str_eq(k, "AssignOp") == 1
+      @if st.index != 0
+        mp_annotate_expr(st.index, env, rel_env, nonnull_env, list_vars, nn_keys)
+        @if str_eq(k, "Assign") == 1 && st.target != "" && str_contains(st.target, ".") == 0 && str_contains(st.target, "[") == 0
+          @if has_key(list_vars, st.target) == 1 && list_vars[st.target] == 1 && (str_eq(st.index.kind, "Variable") == 1 || str_eq(st.index.kind, "IDENT") == 1 || str_eq(st.index.kind, "Identifier") == 1)
+            idx_nm = st.index.name
+            @if idx_nm == "" idx_nm = st.index.target @end
+            @if idx_nm != "" && has_key(rel_env, idx_nm) == 1 && str_eq(rel_env[idx_nm], st.target) == 1
+              idx_iv = mp_iv_eval(st.index, env, "", 0)
+              @if idx_iv[0] == 1 && idx_iv[1] >= 0
+                st.proof_flags = st.proof_flags | 4
+              @end
+            @end
+          @end
+        @end
+      @end
+      rhs = st.value
+      @if rhs == 0 rhs = st.expr @end
+      mp_annotate_expr(rhs, env, rel_env, nonnull_env, list_vars, nn_keys)
+      @if str_eq(k, "Assign") == 1 && st.target != ""
+        @if st.index == 0 && str_contains(st.target, ".") == 0 && str_contains(st.target, "[") == 0
+          env[st.target] = mp_iv_eval(rhs, env, "", 0)
+          // Invalidates any symbolic rel_env involving reassigned target variable
+          @if has_key(rel_env, st.target) == 1 rel_env[st.target] = "" @end
+          is_lst = 0
+          is_nn = 0
+          @if rhs != 0
+            rk = rhs.kind
+            @if str_eq(rk, "ArrayLit") == 1
+              is_lst = 1
+              is_nn = 1
+            @elif str_eq(rk, "Call") == 1 || str_eq(rk, "CallExpr") == 1
+              rcn = rhs.name
+              @if rcn == "" && rhs.func != 0 rcn = rhs.func.name @end
+              @if str_eq(rcn, "list") == 1 || str_eq(rcn, "list_create") == 1 || str_eq(rcn, "তালিকা") == 1
+                is_lst = 1
+                is_nn = 1
+              @elif rcn != "" && has_key(struct_set, rcn) == 1
+                is_nn = 1
+              @end
+            @elif str_eq(rk, "StructLit") == 1
+              is_nn = 1
+            @end
+          @end
+          list_vars[st.target] = is_lst
+          @if has_key(nonnull_env, st.target) == 0 push(nn_keys, st.target) @end
+          nonnull_env[st.target] = is_nn
+        @end
+      @end
+    @elif str_eq(k, "ExprStmt") == 1 || str_eq(k, "ExpressionStmt") == 1 || str_eq(k, "Call") == 1
+      ex = st.expr
+      @if ex == 0 ex = st @end
+      mp_annotate_expr(ex, env, rel_env, nonnull_env, list_vars, nn_keys)
+    @elif str_eq(k, "Return") == 1 || str_eq(k, "ফেরত") == 1
+      rv = st.value
+      @if rv == 0 rv = st.expr @end
+      @if rv != 0 mp_annotate_expr(rv, env, rel_env, nonnull_env, list_vars, nn_keys) @end
+    @elif str_eq(k, "IfStmt") == 1 || str_eq(k, "If") == 1
+      cn = st.condition
+      @if cn == 0 cn = st.cond @end
+      mp_annotate_expr(cn, env, rel_env, nonnull_env, list_vars, nn_keys)
+      et = mp_env_clone(env)
+      rk_t = mp_rel_clone(rel_env, rel_keys)
+      nt_t = mp_rel_clone(nonnull_env, nn_keys)
+      mp_apply_cond_fact(cn, et, 0)
+      mp_apply_sym_rel(cn, et, rk_t, rel_keys, nt_t, nn_keys, list_vars)
+      mp_annotate_stmts(st.then_body, et, rk_t, rel_keys, nt_t, nn_keys, list_vars, struct_set)
+      @if st.else_body != 0 && st.else_body.len() > 0
+        ee = mp_env_clone(env)
+        rk_e = mp_rel_clone(rel_env, rel_keys)
+        nt_e = mp_rel_clone(nonnull_env, nn_keys)
+        mp_apply_cond_fact(cn, ee, 1)
+        mp_annotate_stmts(st.else_body, ee, rk_e, rel_keys, nt_e, nn_keys, list_vars, struct_set)
+      @end
+    @elif str_eq(k, "WhileLoop") == 1 || str_eq(k, "While") == 1
+      cnw = st.condition
+      @if cnw == 0 cnw = st.cond @end
+      ew = mp_env_clone(env)
+      rkw = mp_rel_clone(rel_env, rel_keys)
+      nnw = mp_rel_clone(nonnull_env, nn_keys)
+      mp_apply_cond_fact(cnw, ew, 0)
+      mp_apply_sym_rel(cnw, ew, rkw, rel_keys, nnw, nn_keys, list_vars)
+      // Preserve lower bound >= 0 ONLY for loop indices incremented monotonically and collections not shrunk
+      rki = 0
+      @while rki < rel_keys.len()
+        rk_var = rel_keys[rki]
+        @if has_key(rkw, rk_var) == 1 && rkw[rk_var] != ""
+          arr_tgt = rkw[rk_var]
+          @if mp_stmts_rebinds_var(st.body, rk_var, 1) == 1 || mp_stmts_rebinds_var(st.body, arr_tgt, 0) == 1
+            rkw[rk_var] = ""
+          @else
+            // Restore entry lower bound (e.g. i >= 0 before while i < len(arr))
+            @if has_key(env, rk_var) == 1
+              eiv = env[rk_var]
+              @if eiv[0] == 1 && eiv[1] >= 0
+                ew[rk_var] = [1, eiv[1], 0, 0, eiv[4]]
+              @end
+            @end
+          @end
+        @end
+        rki = rki + 1
+      @end
+      mp_annotate_stmts(st.body, ew, rkw, rel_keys, nnw, nn_keys, list_vars, struct_set)
+    @elif str_eq(k, "ZoneStmt") == 1 || str_eq(k, "FlowStmt") == 1 || str_eq(k, "ForLoop") == 1 || str_eq(k, "For") == 1 || str_eq(k, "Block") == 1
+      mp_annotate_stmts(st.body, mp_env_clone(env), mp_rel_clone(rel_env, rel_keys), rel_keys, mp_rel_clone(nonnull_env, nn_keys), nn_keys, list_vars, struct_set)
+    @end
+    i = i + 1
+  @end
+  return 0
+@end
+
+@fn math_proof_annotate_ast_bounds(ast_decls)
+  // WHY: Stamps proven NO_DIV0 (1), NONNULL (2), and IN_BOUNDS (4) onto AST nodes in m_p3
+  // BEFORE arena_reset(m_p4) reclaims Phase-4 proof tables.
+  @if ast_decls == 0 return 0 @end
+  alias_preds = dict()
+  alias_vars = dict()
+  struct_set = dict()
+  di = 0
+  @while di < ast_decls.len()
+    d = ast_decls[di]
+    @if d != 0
+      @if str_eq(d.kind, "TypeAlias") == 1 && d.name != "" && d.condition != 0
+        alias_preds[d.name] = d.condition
+        alias_vars[d.name] = d.variable
+      @elif (str_eq(d.kind, "StructDef") == 1 || str_eq(d.kind, "Struct") == 1 || str_eq(d.kind, "গঠন") == 1) && d.name != ""
+        struct_set[d.name] = 1
+      @end
+    @end
+    di = di + 1
+  @end
+
+  di = 0
+  @while di < ast_decls.len()
+    d = ast_decls[di]
+    @if d != 0 && (str_eq(d.kind, "FnDef") == 1 || str_eq(d.kind, "Function") == 1 || str_eq(d.kind, "কাজ") == 1)
+      f_env = dict()
+      rel_env = dict()
+      rel_keys = []
+      nonnull_env = dict()
+      nn_keys = []
+      list_vars = dict()
+      @if d.params != 0
+        pi = 0
+        @while pi < d.params.len()
+          pm = d.params[pi]
+          @if pm != 0
+            pnm = pm.param_name
+            @if pnm == "" pnm = pm.name @end
+            pt = pm.param_type
+            @if pt == "" pt = pm.type_name @end
+            @if pnm != "" && pt != ""
+              @if has_key(alias_preds, pt) == 1
+                mp_seed_param_pred(alias_preds[pt], alias_vars[pt], pnm, f_env)
+              @end
+              @if str_starts_with(pt, "list") == 1
+                list_vars[pnm] = 1
+              @end
+            @end
+          @end
+          pi = pi + 1
+        @end
+      @end
+      mp_annotate_stmts(d.body, f_env, rel_env, rel_keys, nonnull_env, nn_keys, list_vars, struct_set)
+    @end
+    di = di + 1
+  @end
+  return 1
+@end
+
 @fn math_proof_verify_refinements(ast_decls, strict_prove)
   // WHY: Verifies refined `type Alias = Base where pred` contracts via interval + branch-sensitive bounds.
   @if ast_decls == 0 return [1, ""] @end
@@ -2105,17 +2531,8 @@
             pt = pm.param_type
             @if pt == "" pt = pm.type_name @end
             @if pnm != "" && pt != "" && has_key(alias_preds, pt) == 1
-              // Seed parameter variable with its refined alias interval assumption
-              dummy_cond = alias_preds[pt]
-              fake_left = ast_node("Variable")
-              fake_left.name = pnm
-              @if str_eq(dummy_cond.kind, "BinaryOp") == 1
-                sc = ast_node("BinaryOp")
-                sc.op = dummy_cond.op
-                sc.left = fake_left
-                sc.right = dummy_cond.right
-                mp_apply_cond_fact(sc, f_env, 0)
-              @end
+              // Seed parameter variable with its refined alias interval assumption (recursively across conjunctions)
+              mp_seed_param_pred(alias_preds[pt], alias_vars[pt], pnm, f_env)
             @end
           @end
           pi = pi + 1

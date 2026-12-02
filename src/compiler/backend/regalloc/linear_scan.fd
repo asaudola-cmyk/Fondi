@@ -355,10 +355,10 @@ fn linear_scan_compute_intervals fn_obj
             inst = bb.instructions[ii]
             if inst.is_dead == 0
                 iop = inst.op
-                // Mark ALL call-emitting ops (OP_CALL=19, OP_ADD_DYN, OP_CMP_DYN, OP_STRUCT_NEW, OP_DIV, OP_MOD)
-                // so caller-saved registers are never left live across user calls or runtime helper calls!
+                // Mark ALL call-emitting ops (OP_CALL=19, OP_SYSCALL=36, OP_ADD_DYN, OP_CMP_DYN, OP_DIV, OP_MOD)
+                // so caller-saved registers are never left live across user calls, syscalls, or runtime helpers!
                 is_call_op = 0
-                if iop == 19 or iop == OP_CALL or iop == OP_ADD_DYN or iop == OP_CMP_DYN or iop == OP_DIV or iop == OP_MOD
+                if iop == 19 or iop == OP_CALL or iop == OP_SYSCALL or iop == OP_ADD_DYN or iop == OP_CMP_DYN or iop == OP_DIV or iop == OP_MOD
                     is_call_op = 1
                 end
                 if is_call_op == 1
@@ -389,6 +389,9 @@ fn linear_scan_compute_intervals fn_obj
                         elif opnd.kind == 1 or opnd.kind == 3 or opnd.kind == VAL_KIND_INST or opnd.kind == VAL_KIND_ARG
                             is_reg_opnd = 1
                         end
+                        if opnd.vtype == "v4i64" or opnd.vtype == "v4f64"
+                            is_reg_opnd = 0
+                        end
                         if is_reg_opnd == 1
                             live_interval_record_use_fast(intervals, iv_map, opnd.id, use_pos)
                         end
@@ -405,6 +408,9 @@ fn linear_scan_compute_intervals fn_obj
                         is_res_vreg = 1
                     elif inst.result.kind == 1 or inst.result.kind == VAL_KIND_INST
                         is_res_vreg = 1
+                    end
+                    if inst.result.vtype == "v4i64" or inst.result.vtype == "v4f64"
+                        is_res_vreg = 0
                     end
                     if is_res_vreg == 1
                         live_interval_record_def_fast(intervals, iv_map, inst.result.id, def_pos, 0)

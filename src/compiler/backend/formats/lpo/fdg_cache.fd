@@ -185,6 +185,108 @@ fn fdg_compute_key_hex src_code target_arch opt_level emit_fmt mode_flags base_v
     src_digest = fdg_sha256_hex_str(src_code)
     return fdg_sha256_hex_str(hdr + src_digest)
 
+fn fdg_compute_key_hex_ext src_code src_path target_arch opt_level emit_fmt mode_flags base_vaddr entry_sym
+    path_tag = ""
+    if (mode_flags % 2) != 0
+        path_tag = "|" + src_path
+    end
+    hdr = "FDG1|" + fdg_compiler_fingerprint() + "|" + str(target_arch) + "|" + str(opt_level) + "|" + str(emit_fmt) + "|" + str(mode_flags) + "|" + str(base_vaddr) + "|" + entry_sym + path_tag + "|"
+    src_digest = fdg_sha256_hex_str(src_code)
+    return fdg_sha256_hex_str(hdr + src_digest)
+
+fn fdg_cstr_at ptr off
+    out_b = buf_new(256)
+    i = 0
+    while i < 255
+        b = mem_byte_read(ptr, off + i) & 255
+        if b == 0
+            break
+        end
+        buf_write_byte(out_b, b)
+        i = i + 1
+    end
+    s = buf_to_str(out_b)
+    buf_free(out_b)
+    return s
+
+fn fdg_prune_dir dir_path max_entries
+    // WHY: Bounds cache disk usage by inspecting Linux dirent64 entries and evicting oldest-mtime
+    // cached artifacts when entry count exceeds `max_entries`.
+    if len(dir_path) == 0 or max_entries <= 0
+        return 0
+    end
+    dfd = syscall(2, dir_path, 0, 0, 0, 0, 0) // O_RDONLY
+    if dfd < 0
+        return 0
+    end
+    dbuf = buf_new(8192)
+    dp = buf_ptr(dbuf)
+    st_b = buf_new(160)
+    st_p = buf_ptr(st_b)
+    f_paths = list()
+    f_mtimes = list()
+    while 1 == 1
+        nread = syscall(217, dfd, dp, 8192, 0, 0, 0) // SYS_getdents64
+        if nread <= 0
+            break
+        end
+        pos = 0
+        while pos < nread
+            reclen = (mem_byte_read(dp, pos + 16) & 255) | ((mem_byte_read(dp, pos + 17) & 255) << 8)
+            if reclen <= 0
+                break
+            end
+            dtype = mem_byte_read(dp, pos + 18) & 255
+            if dtype == 8 or dtype == 0
+                nm = fdg_cstr_at(dp, pos + 19)
+                nml = len(nm)
+                if nml > 4
+                    ext4 = str_sub(nm, nml - 4, nml)
+                    if ext4 == ".fdg" or ext4 == ".fdf"
+                        full_p = dir_path + "/" + nm
+                        if syscall(4, full_p, st_p, 0, 0, 0, 0) == 0
+                            mt = mem_read(st_p, 88)
+                            push(f_paths, full_p)
+                            push(f_mtimes, mt)
+                        end
+                    end
+                end
+            end
+            pos = pos + reclen
+        end
+    end
+    syscall(3, dfd, 0, 0, 0, 0, 0)
+    buf_free(st_b)
+    buf_free(dbuf)
+
+    total = f_paths.len()
+    if total <= max_entries
+        return 0
+    end
+    evict_n = total - max_entries
+    evicted = 0
+    while evicted < evict_n
+        best_i = 0 - 1
+        best_mt = 0
+        j = 0
+        while j < f_paths.len()
+            if get(f_mtimes, j) >= 0
+                if best_i < 0 or get(f_mtimes, j) < best_mt
+                    best_i = j
+                    best_mt = get(f_mtimes, j)
+                end
+            end
+            j = j + 1
+        end
+        if best_i < 0
+            break
+        end
+        syscall(87, get(f_paths, best_i), 0, 0, 0, 0, 0) // SYS_unlink
+        list_set(f_mtimes, best_i, 0 - 1)
+        evicted = evicted + 1
+    end
+    return evicted
+
 fn fdg_ensure_dir dir_path
     if len(dir_path) == 0 return 0 end
     // Create missing directories component-by-component cleanly via SYS_mkdir (83, mode 0755)
@@ -362,4 +464,326 @@ fn fdg_write_cache cache_dir cache_path key_hex out_path
     tmp_c = cache_path + ".tmp." + str(pid)
     ok = fdg_write_ptr_atomic(tmp_c, cache_path, cp, 140 + plen, 420)
     buf_free(c_buf)
+    if ok == 1
+        fdg_prune_dir(cache_dir, 512)
+    end
+    return ok
+
+//── L2 Per-Function Merkle SHA-256 Incremental Cache ("FDF1") ──────────────────
+
+fn fdg_buf_write_u64_le b v
+    bi = 0
+    while bi < 8
+        buf_write_byte(b, (v >> (bi * 8)) & 255)
+        bi = bi + 1
+    end
+    return 0
+
+fn fdg_buf_write_str b s
+    n = len(s)
+    fdg_buf_write_u64_le(b, n)
+    if n > 0
+        buf_write_mem(b, str_ptr(s), n)
+    end
+    return 0
+
+fn fdg_add_ref refs_seen refs_list sym_name
+    if len(sym_name) == 0
+        return 0
+    end
+    if has_key(refs_seen, sym_name) == 0
+        refs_seen[sym_name] = 1
+        push(refs_list, sym_name)
+    end
+    return 0
+
+fn fdg_sort_str_list lst
+    n = lst.len()
+    i = 1
+    while i < n
+        key = get(lst, i)
+        j = i - 1
+        while j >= 0 and get(lst, j) > key
+            list_set(lst, j + 1, get(lst, j))
+            j = j - 1
+        end
+        list_set(lst, j + 1, key)
+        i = i + 1
+    end
+    return 0
+
+fn fdg_serialize_ast node out_b refs_seen refs_list inc_lines
+    if node == 0
+        buf_write_byte(out_b, 0)
+        return 0
+    end
+    buf_write_byte(out_b, 1)
+    k = node.kind
+    fdg_buf_write_str(out_b, k)
+    fdg_buf_write_str(out_b, node.name)
+    fdg_buf_write_str(out_b, node.op)
+    fdg_buf_write_str(out_b, node.target)
+    fdg_buf_write_str(out_b, node.variable)
+    fdg_buf_write_str(out_b, node.ret_type)
+    fdg_buf_write_u64_le(out_b, node.val)
+    fdg_buf_write_u64_le(out_b, node.tag)
+    if inc_lines == 1 and node.span != 0
+        fdg_buf_write_u64_le(out_b, node.span.span_start_line)
+    end
+
+    if k == "Variable" or k == "Call" or k == "MemberAccess" or k == "StructLit"
+        fdg_add_ref(refs_seen, refs_list, node.name)
+    elif k == "Assign" or k == "AssignOp"
+        fdg_add_ref(refs_seen, refs_list, node.target)
+    elif k == "FnDef" or k == "Function" or k == "কাজ"
+        // Track param types and capabilities deterministically
+        if node.params != 0
+            fdg_buf_write_u64_le(out_b, node.params.len())
+            pi = 0
+            while pi < node.params.len()
+                prm = get(node.params, pi)
+                fdg_buf_write_str(out_b, prm.param_name)
+                fdg_buf_write_str(out_b, prm.param_type)
+                fdg_buf_write_u64_le(out_b, prm.param_is_variadic)
+                fdg_add_ref(refs_seen, refs_list, prm.param_type)
+                pi = pi + 1
+            end
+        else
+            fdg_buf_write_u64_le(out_b, 0)
+        end
+        if node.op == "has_uses" and node.elements != 0
+            fdg_buf_write_u64_le(out_b, node.elements.len())
+            ci_u = 0
+            while ci_u < node.elements.len()
+                fdg_buf_write_str(out_b, get(node.elements, ci_u))
+                ci_u = ci_u + 1
+            end
+        else
+            fdg_buf_write_u64_le(out_b, 0)
+        end
+    end
+    fdg_add_ref(refs_seen, refs_list, node.ret_type)
+
+    fdg_serialize_ast(node.left, out_b, refs_seen, refs_list, inc_lines)
+    fdg_serialize_ast(node.right, out_b, refs_seen, refs_list, inc_lines)
+    fdg_serialize_ast(node.expr, out_b, refs_seen, refs_list, inc_lines)
+    cond_n = node.condition
+    if cond_n == 0 cond_n = node.cond end
+    fdg_serialize_ast(cond_n, out_b, refs_seen, refs_list, inc_lines)
+    fdg_serialize_ast(node.value, out_b, refs_seen, refs_list, inc_lines)
+    fdg_serialize_ast(node.func, out_b, refs_seen, refs_list, inc_lines)
+    fdg_serialize_ast(node.iterable, out_b, refs_seen, refs_list, inc_lines)
+    fdg_serialize_ast(node.index, out_b, refs_seen, refs_list, inc_lines)
+
+    // Serialize body, then_body, else_body, args
+    lists_arr = [node.body, node.then_body, node.else_body, node.args]
+    li = 0
+    while li < 4
+        sub_l = get(lists_arr, li)
+        if sub_l != 0
+            fdg_buf_write_u64_le(out_b, sub_l.len())
+            si = 0
+            while si < sub_l.len()
+                fdg_serialize_ast(get(sub_l, si), out_b, refs_seen, refs_list, inc_lines)
+                si = si + 1
+            end
+        else
+            fdg_buf_write_u64_le(out_b, 0)
+        end
+        li = li + 1
+    end
+
+    if k == "ArrayLit" and node.elements != 0
+        fdg_buf_write_u64_le(out_b, node.elements.len())
+        ei = 0
+        while ei < node.elements.len()
+            fdg_serialize_ast(get(node.elements, ei), out_b, refs_seen, refs_list, inc_lines)
+            ei = ei + 1
+        end
+    elif k == "IfStmt" and node.elif_branches != 0
+        fdg_buf_write_u64_le(out_b, node.elif_branches.len())
+        ebi = 0
+        while ebi < node.elif_branches.len()
+            eb = get(node.elif_branches, ebi)
+            if eb != 0
+                fdg_serialize_ast(eb.elif_condition, out_b, refs_seen, refs_list, inc_lines)
+                if eb.elif_body != 0
+                    fdg_buf_write_u64_le(out_b, eb.elif_body.len())
+                    bi_e = 0
+                    while bi_e < eb.elif_body.len()
+                        fdg_serialize_ast(get(eb.elif_body, bi_e), out_b, refs_seen, refs_list, inc_lines)
+                        bi_e = bi_e + 1
+                    end
+                else
+                    fdg_buf_write_u64_le(out_b, 0)
+                end
+            end
+            ebi = ebi + 1
+        end
+    elif (k == "MapLit" or k == "MatchStmt") and node.elements != 0
+        // Mark map/match raw structural count conservatively
+        fdg_buf_write_u64_le(out_b, node.elements.len())
+    end
+    return 0
+
+fn fdg_fn_merkle_key target_arch opt_level mode_flags decl sch mod_const_map mod_mut_globals
+    // WHY: Computes deterministic per-function SHA-256 Merkle key over compiler fingerprint,
+    // flags, canonical AST body/signature, and ONLY referenced callees/structs/constants/globals.
+    inc_lines = mode_flags % 2
+    mb = buf_new(1024)
+    fdg_buf_write_str(mb, "FDF1|" + fdg_compiler_fingerprint() + "|" + str(target_arch) + "|" + str(opt_level) + "|" + str(mode_flags) + "|" + str(sch.sch_mod_has_float_cont))
+
+    refs_seen = dict()
+    refs_list = list()
+    fdg_serialize_ast(decl, mb, refs_seen, refs_list, inc_lines)
+    fdg_sort_str_list(refs_list)
+
+    // Append dependency hashes for referenced symbols deterministically in sorted order
+    ri = 0
+    while ri < refs_list.len()
+        rname = get(refs_list, ri)
+        if sch.sch_fn_idx_map != 0 and has_key(sch.sch_fn_idx_map, rname) == 1
+            f_idx = sch.sch_fn_idx_map[rname] - 1
+            if f_idx >= 0 and f_idx < sch.sch_fn_ret_types.len()
+                fdg_buf_write_str(mb, "F:" + rname + ":" + get(sch.sch_fn_ret_types, f_idx) + ":" + str(get(sch.sch_fn_param_cnts, f_idx)))
+                pts = get(sch.sch_fn_param_types, f_idx)
+                if pts != 0
+                    pi = 0
+                    while pi < pts.len()
+                        fdg_buf_write_str(mb, get(pts, pi))
+                        pi = pi + 1
+                    end
+                end
+            end
+            if sch.sch_mod_fn_set != 0 and has_key(sch.sch_mod_fn_set, rname) == 1
+                fdg_buf_write_u64_le(mb, sch.sch_mod_fn_set[rname])
+            end
+        end
+        if sch.sch_struct_idx_map != 0 and has_key(sch.sch_struct_idx_map, rname) == 1
+            s_idx = sch.sch_struct_idx_map[rname] - 1
+            if s_idx >= 0 and s_idx < sch.sch_struct_fields.len()
+                fdg_buf_write_str(mb, "S:" + rname)
+                flds = get(sch.sch_struct_fields, s_idx)
+                fi = 0
+                while fi < flds.len()
+                    fdg_buf_write_str(mb, get(flds, fi))
+                    fi = fi + 1
+                end
+            end
+        end
+        if mod_const_map != 0 and has_key(mod_const_map, rname) == 1
+            fdg_buf_write_str(mb, "C:" + rname + "=" + str(mod_const_map[rname]))
+        end
+        if mod_mut_globals != 0 and has_key(mod_mut_globals, rname) == 1
+            fdg_buf_write_str(mb, "G:" + rname + "=1")
+        end
+        ri = ri + 1
+    end
+
+    key_hex = fdg_sha256_hex_generic(buf_ptr(mb), 0, buf_len(mb))
+    buf_free(mb)
+    return key_hex
+
+fn fdg_l2_fn_path cache_dir key_hex
+    if len(cache_dir) == 0 or len(key_hex) != 64
+        return ""
+    end
+    b2 = str_sub(key_hex, 0, 2)
+    return cache_dir + "/fn/" + b2 + "/" + key_hex + ".fdf"
+
+fn fdg_l2_read_cache cache_dir key_hex
+    // WHY: Validates L2 container ("FDF1", 140B header + raw payload) key and SHA-256 digest.
+    cpath = fdg_l2_fn_path(cache_dir, key_hex)
+    if len(cpath) == 0 or file_exists(cpath) == 0
+        return 0
+    end
+    fd = syscall(2, cpath, 0, 0, 0, 0, 0)
+    if fd < 0 return 0 end
+    st_b = buf_new(160)
+    fstat_rc = syscall(5, fd, buf_ptr(st_b), 0, 0, 0, 0)
+    f_sz = 0
+    if fstat_rc == 0
+        f_sz = mem_read(buf_ptr(st_b), 48)
+    end
+    buf_free(st_b)
+    if f_sz < 140
+        syscall(3, fd, 0, 0, 0, 0, 0)
+        return 0
+    end
+    c_buf = fdg_read_fd_into_buf(fd, f_sz)
+    syscall(3, fd, 0, 0, 0, 0, 0)
+    if c_buf == 0 return 0 end
+    cp = buf_ptr(c_buf)
+    if mem_byte_read(cp, 0) != 70 or mem_byte_read(cp, 1) != 68 or mem_byte_read(cp, 2) != 70 or mem_byte_read(cp, 3) != 49
+        buf_free(c_buf)
+        return 0
+    end
+    ki = 0
+    while ki < 64
+        if (mem_byte_read(cp, 4 + ki) & 255) != (mem_byte_read(key_hex, ki) & 255)
+            buf_free(c_buf)
+            return 0
+        end
+        ki = ki + 1
+    end
+    plen = mem_read(cp, 68)
+    if plen <= 0 or 140 + plen != f_sz
+        buf_free(c_buf)
+        return 0
+    end
+    actual_pay_hex = fdg_sha256_hex_generic(cp, 140, plen)
+    pi = 0
+    while pi < 64
+        if (mem_byte_read(cp, 76 + pi) & 255) != (mem_byte_read(actual_pay_hex, pi) & 255)
+            buf_free(c_buf)
+            return 0
+        end
+        pi = pi + 1
+    end
+    return c_buf
+
+fn fdg_l2_write_cache cache_dir key_hex pay_ptr plen
+    if len(cache_dir) == 0 or len(key_hex) != 64 or pay_ptr == 0 or plen <= 0
+        return 0
+    end
+    b2 = str_sub(key_hex, 0, 2)
+    bdir = cache_dir + "/fn/" + b2
+    fdg_ensure_dir(bdir)
+    cpath = bdir + "/" + key_hex + ".fdf"
+    pay_hex = fdg_sha256_hex_generic(pay_ptr, 0, plen)
+    if len(pay_hex) != 64 return 0 end
+
+    c_buf = buf_new(140 + plen)
+    cp = buf_ptr(c_buf)
+    mem_byte_write(cp, 0, 70) // 'F'
+    mem_byte_write(cp, 1, 68) // 'D'
+    mem_byte_write(cp, 2, 70) // 'F'
+    mem_byte_write(cp, 3, 49) // '1'
+    ki = 0
+    while ki < 64
+        mem_byte_write(cp, 4 + ki, mem_byte_read(key_hex, ki) & 255)
+        ki = ki + 1
+    end
+    mem_write(cp, 68, plen)
+    pi = 0
+    while pi < 64
+        mem_byte_write(cp, 76 + pi, mem_byte_read(pay_hex, pi) & 255)
+        pi = pi + 1
+    end
+    oi = 0
+    while oi + 8 <= plen
+        mem_write(cp + 140, oi, mem_read(pay_ptr, oi))
+        oi = oi + 8
+    end
+    while oi < plen
+        mem_byte_write(cp + 140, oi, mem_byte_read(pay_ptr, oi))
+        oi = oi + 1
+    end
+    pid = syscall(39, 0, 0, 0, 0, 0, 0)
+    tmp_c = cpath + ".tmp." + str(pid)
+    ok = fdg_write_ptr_atomic(tmp_c, cpath, cp, 140 + plen, 420)
+    buf_free(c_buf)
+    if ok == 1
+        fdg_prune_dir(bdir, 256)
+    end
     return ok

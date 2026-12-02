@@ -1,29 +1,32 @@
 //==============================================================================
-// FONDI E-GRAPH EQUALITY SATURATION PASS (pass_egraph.fd)
-// 100% Pure Fondi / Fondi | Zero C | Zero External Solvers
-////WHY: Performs bounded equality saturation (max_nodes = 512, max_iters = 6)
-//     per basic block over pure integer SSA arithmetic & bitwise DAGs:
-//     1. Commutative/associative congruence closure (hashconsing).
-//     2. Inverse & cancellation rewrites: (x ^ y) ^ y -> x, (x + y) - y -> x,
-//        (x - y) + y -> x, (x + c1) + c2 -> x + (c1 + c2), etc.
-//     3. Safe power-of-two mul -> shl strength reduction (1 <= k <= 62).
-//     4. Strictly skips float (f64) and string/dynamic values to preserve NaN
-//        and pointer/tag invariants.
+// FONDI E-GRAPH EQUALITY SATURATION + COST-MODEL EXTRACTOR (pass_egraph.fd)
+// 100% Pure Fondi | Zero C | Zero External Solvers
+////WHY: Performs true node-creating equality saturation (cap 1024 e-nodes /
+//     512 e-classes, up to 8 iterations) in dominator-tree RPO order over pure
+//     integer SSA DAGs with Target CPU cost-model bottom-up DP extraction:
+//     1. Congruence closure (hashconsing).
+//     2. Constant folding & identity/absorbing/cancellation laws.
+//     3. Node-creating associative reassociation, distributivity factoring
+//        (a*b + a*c -> a*(b+c)), and strength reduction (x*2^k, x*3, x*5, x*9).
+//     4. Bottom-up DP minimum-cost extraction & SSA materialization.
+//     Strictly skips float (f64) and string/dynamic values for IEEE-754 safety.
 //==============================================================================
 
-include "src/compiler/middleend/ir/ir_function.fd"
+include "src/compiler/middleend/opt/analysis/dominator_tree.fd"
 
 fn egraph_is_pure_int_op op
     if op == OP_ADD or op == OP_SUB or op == OP_MUL or op == OP_AND or op == OP_OR or op == OP_XOR or op == OP_SHL or op == OP_SHR
         return 1
     end
     return 0
+end
 
 fn egraph_is_commutative op
     if op == OP_ADD or op == OP_MUL or op == OP_AND or op == OP_OR or op == OP_XOR
         return 1
     end
     return 0
+end
 
 fn egraph_is_int_val v
     if v == 0 return 0 end
@@ -32,6 +35,13 @@ fn egraph_is_int_val v
         return 0
     end
     return 1
+end
+
+fn egraph_op_cost op
+    if op == OP_MUL return 3 end
+    if op == OP_DIV or op == OP_MOD return 12 end
+    return 1
+end
 
 fn egraph_pow2_exp n
     if n <= 1 return 0 - 1 end
@@ -46,6 +56,7 @@ fn egraph_pow2_exp n
         return k
     end
     return 0 - 1
+end
 
 fn egraph_uf_find parents x
     cur = x
@@ -56,6 +67,7 @@ fn egraph_uf_find parents x
         cur = p
     end
     return cur
+end
 
 fn egraph_val_key v
     if v == 0 return "null" end
@@ -63,12 +75,16 @@ fn egraph_val_key v
         return "C:" + str(v.const_val)
     end
     return "V:" + v.id
+end
 
-fn egraph_intern_leaf ec_parents ec_best_val ec_is_const ec_const_val val_to_ec val_obj
-    // WHY: Maps any external or leaf SSAValue/constant to a canonical e-class id <= 511.
+fn egraph_intern_leaf ec_parents ec_best_val ec_is_const ec_const_val ec_has_leaf val_to_ec val_obj is_leaf
     vk = egraph_val_key(val_obj)
     if has_key(val_to_ec, vk) == 1
-        return egraph_uf_find(ec_parents, val_to_ec[vk])
+        r = egraph_uf_find(ec_parents, val_to_ec[vk])
+        if is_leaf == 1
+            list_set(ec_has_leaf, r, 1)
+        end
+        return r
     end
     nid = ec_parents.len()
     if nid >= 512
@@ -76,6 +92,7 @@ fn egraph_intern_leaf ec_parents ec_best_val ec_is_const ec_const_val val_to_ec 
     end
     push(ec_parents, nid)
     push(ec_best_val, val_obj)
+    push(ec_has_leaf, is_leaf)
     if val_obj.kind == VAL_KIND_CONST
         push(ec_is_const, 1)
         push(ec_const_val, val_obj.const_val)
@@ -85,14 +102,14 @@ fn egraph_intern_leaf ec_parents ec_best_val ec_is_const ec_const_val val_to_ec 
     end
     val_to_ec[vk] = nid
     return nid
+end
 
-fn egraph_intern_const ec_parents ec_best_val ec_is_const ec_const_val val_to_ec cval vtype
+fn egraph_intern_const ec_parents ec_best_val ec_is_const ec_const_val ec_has_leaf val_to_ec cval vtype
     cv = ssa_value_new_const(cval, vtype)
-    return egraph_intern_leaf(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, cv)
+    return egraph_intern_leaf(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, val_to_ec, cv, 1)
+end
 
-fn egraph_union ec_parents ec_best_val ec_is_const ec_const_val a_in b_in
-    // WHY: Merges two e-classes while keeping constants as highest-priority canonical representatives
-    // and preserving earliest-defined SSAValue (lowest e-class id) for dominance safety.
+fn egraph_union ec_parents ec_best_val ec_is_const ec_const_val ec_has_leaf a_in b_in
     a = egraph_uf_find(ec_parents, a_in)
     b = egraph_uf_find(ec_parents, b_in)
     if a == b return 0 end
@@ -103,14 +120,20 @@ fn egraph_union ec_parents ec_best_val ec_is_const ec_const_val a_in b_in
         winner = b
         loser = a
     end
-    // Prefer known integer constant over computed non-constant value
     if get(ec_is_const, loser) == 1 and get(ec_is_const, winner) == 0
         list_set(ec_is_const, winner, 1)
         list_set(ec_const_val, winner, get(ec_const_val, loser))
         list_set(ec_best_val, winner, get(ec_best_val, loser))
     end
+    if get(ec_has_leaf, loser) == 1
+        list_set(ec_has_leaf, winner, 1)
+        if get(ec_is_const, winner) == 0 and get(ec_best_val, winner) == 0
+            list_set(ec_best_val, winner, get(ec_best_val, loser))
+        end
+    end
     list_set(ec_parents, loser, winner)
     return 1
+end
 
 fn egraph_node_sig op l_ec r_ec
     a = l_ec
@@ -121,6 +144,7 @@ fn egraph_node_sig op l_ec r_ec
         b = tmp
     end
     return str(op) + "|" + str(a) + "|" + str(b)
+end
 
 fn egraph_eval_const op l r
     if op == OP_ADD return l + r end
@@ -138,24 +162,111 @@ fn egraph_eval_const op l r
         return l >> sh2
     end
     return 0
+end
 
-fn egraph_run_block bb
-    // WHY: Saturates one basic block cleanly within bounded 512 e-nodes and 6 iterations.
+fn egraph_add_synth_node node_op node_l node_r node_ec node_orig ec_parents ec_best_val ec_is_const ec_const_val ec_has_leaf hmap op l_in r_in target_ec
+    l = egraph_uf_find(ec_parents, l_in)
+    r = egraph_uf_find(ec_parents, r_in)
+    if l < 0 or r < 0 return 0 - 1 end
+    sig = egraph_node_sig(op, l, r)
+    if has_key(hmap, sig) == 1
+        ex_ec = egraph_uf_find(ec_parents, hmap[sig])
+        if target_ec >= 0
+            egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, target_ec, ex_ec)
+        end
+        return ex_ec
+    end
+    if node_op.len() >= 1024
+        return 0 - 1
+    end
+    ec_out = target_ec
+    if ec_out < 0
+        nid = ec_parents.len()
+        if nid >= 512
+            return 0 - 1
+        end
+        push(ec_parents, nid)
+        push(ec_best_val, 0)
+        push(ec_is_const, 0)
+        push(ec_const_val, 0)
+        push(ec_has_leaf, 0)
+        ec_out = nid
+    else
+        ec_out = egraph_uf_find(ec_parents, target_ec)
+    end
+    push(node_op, op)
+    push(node_l, l)
+    push(node_r, r)
+    push(node_ec, ec_out)
+    push(node_orig, 0)
+    hmap[sig] = ec_out
+    return ec_out
+end
+
+fn egraph_materialize_ec bb anchor_inst fn_obj ec_parents ec_is_const ec_const_val ec_best_val ec_best_node node_op node_l node_r visiting mat_cache new_insts_out
+    c = egraph_uf_find(ec_parents, visiting[0])
+    if c < 0 return 0 end
+    if get(ec_is_const, c) == 1
+        return ssa_value_new_const(get(ec_const_val, c), "i64_int")
+    end
+    ck = str(c)
+    if has_key(mat_cache, ck) == 1
+        return mat_cache[ck]
+    end
+    bv = get(ec_best_val, c)
+    if bv != 0 and bv.def_inst != anchor_inst and (bv.def_inst == 0 or bv.def_inst.is_dead == 0)
+        mat_cache[ck] = bv
+        return bv
+    end
+    // Check if best DP node exists and can materialize without cycle
+    ni = get(ec_best_node, c)
+    if ni < 0 or has_key(visiting[1], ck) == 1
+        if bv != 0 and (bv.def_inst == 0 or bv.def_inst.is_dead == 0)
+            mat_cache[ck] = bv
+            return bv
+        end
+        return 0
+    end
+    visiting[1][ck] = 1
+    op = get(node_op, ni)
+    lc = egraph_uf_find(ec_parents, get(node_l, ni))
+    rc = egraph_uf_find(ec_parents, get(node_r, ni))
+    list_set(visiting, 0, lc)
+    lv = egraph_materialize_ec(bb, anchor_inst, fn_obj, ec_parents, ec_is_const, ec_const_val, ec_best_val, ec_best_node, node_op, node_l, node_r, visiting, mat_cache, new_insts_out)
+    list_set(visiting, 0, rc)
+    rv = egraph_materialize_ec(bb, anchor_inst, fn_obj, ec_parents, ec_is_const, ec_const_val, ec_best_val, ec_best_node, node_op, node_l, node_r, visiting, mat_cache, new_insts_out)
+    del_key(visiting[1], ck)
+    if lv == 0 or rv == 0
+        return 0
+    end
+    nv = ir_function_new_val(fn_obj, "i64_int")
+    si = ir_build_binop(0, op, nv, lv, rv)
+    si.parent_bb = bb
+    push(new_insts_out, si)
+    mat_cache[ck] = nv
+    return nv
+end
+
+fn egraph_run_block bb fn_obj
     if bb == 0 or bb.instructions.len() == 0 return 0 end
 
     ec_parents = list()
     ec_best_val = list()
     ec_is_const = list()
     ec_const_val = list()
+    ec_has_leaf = list()
     val_to_ec = dict()
 
     node_op = list()
     node_l = list()
     node_r = list()
     node_ec = list()
+    node_orig = list()
 
     tracked_idx = list()
     tracked_ec = list()
+    tracked_orig_cost = list()
+    orig_tree_cost = dict()
 
     ii = 0
     ni_len = bb.instructions.len()
@@ -166,16 +277,36 @@ fn egraph_run_block bb
                 l_v = get(inst.operands, 0)
                 r_v = get(inst.operands, 1)
                 if egraph_is_int_val(l_v) == 1 and egraph_is_int_val(r_v) == 1
-                    l_ec = egraph_intern_leaf(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, l_v)
-                    r_ec = egraph_intern_leaf(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, r_v)
-                    res_ec = egraph_intern_leaf(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, inst.result)
+                    l_is_leaf = 0
+                    if l_v.kind != VAL_KIND_INST or l_v.def_inst == 0 or l_v.def_inst.parent_bb != bb or egraph_is_pure_int_op(l_v.def_inst.op) == 0
+                        l_is_leaf = 1
+                    end
+                    r_is_leaf = 0
+                    if r_v.kind != VAL_KIND_INST or r_v.def_inst == 0 or r_v.def_inst.parent_bb != bb or egraph_is_pure_int_op(r_v.def_inst.op) == 0
+                        r_is_leaf = 1
+                    end
+                    l_ec = egraph_intern_leaf(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, val_to_ec, l_v, l_is_leaf)
+                    r_ec = egraph_intern_leaf(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, val_to_ec, r_v, r_is_leaf)
+                    res_ec = egraph_intern_leaf(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, val_to_ec, inst.result, 0)
                     if l_ec >= 0 and r_ec >= 0 and res_ec >= 0
+                        c_left = 0
+                        if l_is_leaf == 0 and has_key(orig_tree_cost, str(l_ec)) == 1
+                            c_left = orig_tree_cost[str(l_ec)]
+                        end
+                        c_right = 0
+                        if r_is_leaf == 0 and has_key(orig_tree_cost, str(r_ec)) == 1
+                            c_right = orig_tree_cost[str(r_ec)]
+                        end
+                        t_cost = egraph_op_cost(inst.op) + c_left + c_right
+                        orig_tree_cost[str(res_ec)] = t_cost
                         push(node_op, inst.op)
                         push(node_l, l_ec)
                         push(node_r, r_ec)
                         push(node_ec, res_ec)
+                        push(node_orig, 1)
                         push(tracked_idx, ii)
                         push(tracked_ec, res_ec)
+                        push(tracked_orig_cost, t_cost)
                     end
                 end
             end
@@ -185,10 +316,10 @@ fn egraph_run_block bb
 
     if node_op.len() == 0 return 0 end
 
-    // Bounded equality saturation loop (up to 6 iterations, bounded at 512 e-classes)
+    // Bounded node-creating equality saturation (cap 1024 e-nodes / 512 e-classes, up to 8 iters)
     iter = 0
     changed = 1
-    while changed == 1 and iter < 6
+    while changed == 1 and iter < 8
         changed = 0
         hmap = dict()
         ni = 0
@@ -202,11 +333,11 @@ fn egraph_run_block bb
             list_set(node_r, ni, r)
             list_set(node_ec, ni, ec)
 
-            // 1. Congruence hashconsing (subsumes local commutative GVN)
+            // 1. Congruence closure
             sig = egraph_node_sig(op, l, r)
             if has_key(hmap, sig) == 1
                 prev_ec = hmap[sig]
-                if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, prev_ec) == 1
+                if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, prev_ec) == 1
                     changed = 1
                 end
             else
@@ -219,77 +350,93 @@ fn egraph_run_block bb
             lv = get(ec_const_val, l)
             rv = get(ec_const_val, r)
 
-            // 2. Constant evaluation inside e-classes
+            // 2. Constant evaluation
             if lc_flag == 1 and rc_flag == 1
                 cv = egraph_eval_const(op, lv, rv)
-                c_ec = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, cv, "i64_int")
-                if c_ec >= 0 and egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, c_ec) == 1
+                c_ec = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, val_to_ec, cv, "i64_int")
+                if c_ec >= 0 and egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, c_ec) == 1
                     changed = 1
                 end
             end
 
-            // 3. Identity & absorbing laws (commutative pairs canonicalized so r holds constant)
+            // 3. Identity & absorbing rules
             if rc_flag == 1
                 if (op == OP_ADD or op == OP_SUB or op == OP_OR or op == OP_XOR or op == OP_SHL or op == OP_SHR) and rv == 0
-                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, l) == 1
-                        changed = 1
-                    end
+                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, l) == 1 changed = 1 end
                 elif op == OP_MUL and rv == 1
-                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, l) == 1
-                        changed = 1
-                    end
+                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, l) == 1 changed = 1 end
                 elif (op == OP_MUL or op == OP_AND) and rv == 0
-                    z_ec = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, 0, "i64_int")
-                    if z_ec >= 0 and egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, z_ec) == 1
-                        changed = 1
-                    end
+                    z_ec = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, val_to_ec, 0, "i64_int")
+                    if z_ec >= 0 and egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, z_ec) == 1 changed = 1 end
                 elif op == OP_AND and rv == (0 - 1)
-                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, l) == 1
-                        changed = 1
-                    end
+                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, l) == 1 changed = 1 end
                 elif op == OP_OR and rv == (0 - 1)
-                    m_ec = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, 0 - 1, "i64_int")
-                    if m_ec >= 0 and egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, m_ec) == 1
-                        changed = 1
-                    end
+                    m_ec = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, val_to_ec, 0 - 1, "i64_int")
+                    if m_ec >= 0 and egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, m_ec) == 1 changed = 1 end
                 end
             end
             if lc_flag == 1 and egraph_is_commutative(op) == 1
                 if (op == OP_ADD or op == OP_OR or op == OP_XOR) and lv == 0
-                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, r) == 1
-                        changed = 1
-                    end
+                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, r) == 1 changed = 1 end
                 elif op == OP_MUL and lv == 1
-                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, r) == 1
-                        changed = 1
-                    end
+                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, r) == 1 changed = 1 end
                 elif (op == OP_MUL or op == OP_AND) and lv == 0
-                    z_ec2 = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, 0, "i64_int")
-                    if z_ec2 >= 0 and egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, z_ec2) == 1
-                        changed = 1
-                    end
+                    z_ec2 = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, val_to_ec, 0, "i64_int")
+                    if z_ec2 >= 0 and egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, z_ec2) == 1 changed = 1 end
                 elif op == OP_AND and lv == (0 - 1)
-                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, r) == 1
-                        changed = 1
-                    end
+                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, r) == 1 changed = 1 end
                 end
             end
 
             // 4. Self-cancellation / idempotence
             if l == r
                 if op == OP_SUB or op == OP_XOR
-                    z_ec3 = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, 0, "i64_int")
-                    if z_ec3 >= 0 and egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, z_ec3) == 1
-                        changed = 1
-                    end
+                    z_ec3 = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, val_to_ec, 0, "i64_int")
+                    if z_ec3 >= 0 and egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, z_ec3) == 1 changed = 1 end
                 elif op == OP_AND or op == OP_OR
-                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, l) == 1
-                        changed = 1
+                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, l) == 1 changed = 1 end
+                end
+            end
+
+            // 5. Node-creating strength reduction for constant multiplies (x * 2^k, x * 3, x * 5, x * 9)
+            if op == OP_MUL and (rc_flag == 1 or lc_flag == 1) and node_op.len() < 960
+                mul_x = l
+                mul_c = rv
+                if rc_flag == 0
+                    mul_x = r
+                    mul_c = lv
+                end
+                pk2 = egraph_pow2_exp(mul_c)
+                if pk2 >= 1 and pk2 <= 62
+                    sh_ec = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, val_to_ec, pk2, "i64_int")
+                    if sh_ec >= 0
+                        s_sig = egraph_node_sig(OP_SHL, mul_x, sh_ec)
+                        if has_key(hmap, s_sig) == 0
+                            if egraph_add_synth_node(node_op, node_l, node_r, node_ec, node_orig, ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, hmap, OP_SHL, mul_x, sh_ec, ec) >= 0
+                                changed = 1
+                            end
+                        end
+                    end
+                elif mul_c == 3 or mul_c == 5 or mul_c == 9
+                    sh_amt = 1
+                    if mul_c == 5 sh_amt = 2 end
+                    if mul_c == 9 sh_amt = 3 end
+                    sh_ec2 = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, val_to_ec, sh_amt, "i64_int")
+                    if sh_ec2 >= 0
+                        shifted_ec = egraph_add_synth_node(node_op, node_l, node_r, node_ec, node_orig, ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, hmap, OP_SHL, mul_x, sh_ec2, 0 - 1)
+                        if shifted_ec >= 0
+                            s_add_sig = egraph_node_sig(OP_ADD, shifted_ec, mul_x)
+                            if has_key(hmap, s_add_sig) == 0
+                                if egraph_add_synth_node(node_op, node_l, node_r, node_ec, node_orig, ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, hmap, OP_ADD, shifted_ec, mul_x, ec) >= 0
+                                    changed = 1
+                                end
+                            end
+                        end
                     end
                 end
             end
 
-            // 5. Two-step inverse & associative constant rewrites across existing e-nodes
+            // 6. Node-creating two-step inverse, associative constant folding & distributivity factoring
             nj = 0
             while nj < ncnt
                 inner_op = get(node_op, nj)
@@ -299,52 +446,99 @@ fn egraph_run_block bb
                 if iec == l
                     if op == OP_XOR and inner_op == OP_XOR
                         if ir == r
-                            if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, il) == 1 changed = 1 end
+                            if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, il) == 1 changed = 1 end
                         elif il == r
-                            if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, ir) == 1 changed = 1 end
+                            if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, ir) == 1 changed = 1 end
                         end
                     elif op == OP_SUB and inner_op == OP_ADD
                         if ir == r
-                            if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, il) == 1 changed = 1 end
+                            if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, il) == 1 changed = 1 end
                         elif il == r
-                            if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, ir) == 1 changed = 1 end
+                            if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, ir) == 1 changed = 1 end
                         end
                     elif op == OP_ADD and inner_op == OP_SUB and ir == r
-                        if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, il) == 1 changed = 1 end
-                    elif rc_flag == 1 and inner_op == op and get(ec_is_const, ir) == 1 and egraph_is_commutative(op) == 1 and node_op.len() < 500
-                        // Associative constant folding: (x op c1) op c2 -> x op (c1 op c2)
-                        comb_c = egraph_eval_const(op, get(ec_const_val, ir), rv)
-                        comb_ec = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, comb_c, "i64_int")
-                        if comb_ec >= 0
-                            sig_f = egraph_node_sig(op, il, comb_ec)
-                            if has_key(hmap, sig_f) == 1
-                                if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, hmap[sig_f]) == 1
-                                    changed = 1
-                                end
-                            elif (op == OP_ADD and comb_c == 0) or (op == OP_XOR and comb_c == 0) or (op == OP_OR and comb_c == 0) or (op == OP_MUL and comb_c == 1)
-                                if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, il) == 1
-                                    changed = 1
-                                end
-                            elif (op == OP_MUL and comb_c == 0) or (op == OP_AND and comb_c == 0)
-                                zc_ec = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, 0, "i64_int")
-                                if zc_ec >= 0 and egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, zc_ec) == 1
-                                    changed = 1
+                        if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, il) == 1 changed = 1 end
+                    elif rc_flag == 1 and inner_op == op and get(ec_is_const, ir) == 1 and (egraph_is_commutative(op) == 1 or op == OP_SUB or op == OP_SHL) and node_op.len() < 960
+                        // (x op c1) op c2 -> add synthesized node x op comb_c
+                        comb_ok = 1
+                        comb_c = 0
+                        comb_op = op
+                        if op == OP_SUB
+                            comb_c = get(ec_const_val, ir) + rv
+                        elif op == OP_SHL
+                            comb_c = get(ec_const_val, ir) + rv
+                            if get(ec_const_val, ir) < 0 or rv < 0 or comb_c >= 64
+                                comb_ok = 0
+                            end
+                        else
+                            comb_c = egraph_eval_const(op, get(ec_const_val, ir), rv)
+                        end
+                        if comb_ok == 1
+                            comb_ec = egraph_intern_const(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, val_to_ec, comb_c, "i64_int")
+                            if comb_ec >= 0
+                                sig_f = egraph_node_sig(comb_op, il, comb_ec)
+                                if has_key(hmap, sig_f) == 1
+                                    if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, hmap[sig_f]) == 1 changed = 1 end
+                                else
+                                    if egraph_add_synth_node(node_op, node_l, node_r, node_ec, node_orig, ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, hmap, comb_op, il, comb_ec, ec) >= 0
+                                        changed = 1
+                                    end
                                 end
                             end
                         end
+                    elif rc_flag == 1 and op == OP_SHL and inner_op == OP_ADD and get(ec_is_const, ir) == 1
+                        //Wait skip unsafe unless needed
                     end
                 elif iec == r and egraph_is_commutative(op) == 1
                     if op == OP_XOR and inner_op == OP_XOR
                         if ir == l
-                            if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, il) == 1 changed = 1 end
+                            if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, il) == 1 changed = 1 end
                         elif il == l
-                            if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, ir) == 1 changed = 1 end
+                            if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, ir) == 1 changed = 1 end
                         end
                     elif op == OP_ADD and inner_op == OP_SUB and ir == l
-                        if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec, il) == 1 changed = 1 end
+                        if egraph_union(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, ec, il) == 1 changed = 1 end
                     end
                 end
                 nj = nj + 1
+            end
+
+            // 7. Distributivity factoring: (a*b) +/- (a*c) -> a * (b +/- c)
+            if (op == OP_ADD or op == OP_SUB) and node_op.len() < 960
+                n_a = 0
+                while n_a < ncnt
+                    if get(node_op, n_a) == OP_MUL and egraph_uf_find(ec_parents, get(node_ec, n_a)) == l
+                        a0 = egraph_uf_find(ec_parents, get(node_l, n_a))
+                        b0 = egraph_uf_find(ec_parents, get(node_r, n_a))
+                        n_b = 0
+                        while n_b < ncnt
+                            if get(node_op, n_b) == OP_MUL and egraph_uf_find(ec_parents, get(node_ec, n_b)) == r
+                                a1 = egraph_uf_find(ec_parents, get(node_l, n_b))
+                                c1 = egraph_uf_find(ec_parents, get(node_r, n_b))
+                                common = 0 - 1
+                                rem_l = 0 - 1
+                                rem_r = 0 - 1
+                                if a0 == a1 common = a0 rem_l = b0 rem_r = c1
+                                elif a0 == c1 common = a0 rem_l = b0 rem_r = a1
+                                elif b0 == a1 common = b0 rem_l = a0 rem_r = c1
+                                elif b0 == c1 common = b0 rem_l = a0 rem_r = a1 end
+                                if common >= 0
+                                    sum_ec = egraph_add_synth_node(node_op, node_l, node_r, node_ec, node_orig, ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, hmap, op, rem_l, rem_r, 0 - 1)
+                                    if sum_ec >= 0
+                                        m_sig = egraph_node_sig(OP_MUL, common, sum_ec)
+                                        if has_key(hmap, m_sig) == 0
+                                            if egraph_add_synth_node(node_op, node_l, node_r, node_ec, node_orig, ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, hmap, OP_MUL, common, sum_ec, ec) >= 0
+                                                changed = 1
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                            n_b = n_b + 1
+                        end
+                    end
+                    n_a = n_a + 1
+                end
             end
 
             ni = ni + 1
@@ -352,17 +546,60 @@ fn egraph_run_block bb
         iter = iter + 1
     end
 
-    // Extract best representatives & strength-reduce x * (2^k) -> x << k cleanly
+    // Bottom-Up Cost-Model DP over all e-classes
+    n_ec = ec_parents.len()
+    ec_cost = list()
+    ec_best_node = list()
+    ci = 0
+    while ci < n_ec
+        if get(ec_has_leaf, ci) == 1 or get(ec_is_const, ci) == 1
+            push(ec_cost, 0)
+        else
+            push(ec_cost, 999999)
+        end
+        push(ec_best_node, 0 - 1)
+        ci = ci + 1
+    end
+
+    dp_it = 0
+    dp_ch = 1
+    while dp_ch == 1 and dp_it < 8
+        dp_ch = 0
+        ni = 0
+        ncnt = node_op.len()
+        while ni < ncnt
+            c = egraph_uf_find(ec_parents, get(node_ec, ni))
+            lc = egraph_uf_find(ec_parents, get(node_l, ni))
+            rc = egraph_uf_find(ec_parents, get(node_r, ni))
+            c_l = get(ec_cost, lc)
+            c_r = get(ec_cost, rc)
+            if c_l < 999999 and c_r < 999999
+                cand = egraph_op_cost(get(node_op, ni)) + c_l + c_r
+                cur_c = get(ec_cost, c)
+                cur_bn = get(ec_best_node, c)
+                if cand < cur_c or (cand == cur_c and get(node_orig, ni) == 1 and (cur_bn < 0 or get(node_orig, cur_bn) == 0))
+                    list_set(ec_cost, c, cand)
+                    list_set(ec_best_node, c, ni)
+                    dp_ch = 1
+                end
+            end
+            ni = ni + 1
+        end
+        dp_it = dp_it + 1
+    end
+
+    // Extract minimum-cost representatives & materialize synthesized cheaper instructions
     hits = 0
     dead_indices = dict()
+    insert_before_map = dict()
+    mat_cache = dict()
     ti = 0
     while ti < tracked_idx.len()
         idx_i = get(tracked_idx, ti)
         ec_i = egraph_uf_find(ec_parents, get(tracked_ec, ti))
         inst_t = get(bb.instructions, idx_i)
         best_v = get(ec_best_val, ec_i)
-        if best_v != 0 and best_v != inst_t.result
-            // Keep SSA value type matching for non-constant replacements to avoid typed vreg confusion
+        if best_v != 0 and best_v != inst_t.result and (best_v.def_inst == 0 or best_v.def_inst.is_dead == 0)
             if best_v.kind == VAL_KIND_CONST or best_v.vtype == inst_t.result.vtype
                 ssa_value_replace_all_uses_with(inst_t.result, best_v)
                 ssa_instr_remove_from_operands_use_lists(inst_t)
@@ -373,40 +610,52 @@ fn egraph_run_block bb
                 continue
             end
         end
-        // Strength reduction for remaining live OP_MUL x * (2^k) -> OP_SHL x, k (1 <= k <= 62)
-        if inst_t.is_dead == 0 and inst_t.op == OP_MUL and len(inst_t.operands) == 2
-            ml = get(inst_t.operands, 0)
-            mr = get(inst_t.operands, 1)
-            k_sh = 0 - 1
-            keep_x = 0
-            drop_c = 0
-            if mr.kind == VAL_KIND_CONST
-                k_sh = egraph_pow2_exp(mr.const_val)
-                keep_x = ml
-                drop_c = mr
-            elif ml.kind == VAL_KIND_CONST
-                k_sh = egraph_pow2_exp(ml.const_val)
-                keep_x = mr
-                drop_c = ml
-            end
-            if k_sh >= 1 and k_sh <= 62
-                sh_c = ssa_value_new_const(k_sh, "i64_int")
-                ssa_value_remove_use(drop_c, inst_t)
-                inst_t.op = OP_SHL
-                list_set(inst_t.operands, 0, keep_x)
-                list_set(inst_t.operands, 1, sh_c)
-                ssa_value_add_use(sh_c, inst_t)
+        best_ni = get(ec_best_node, ec_i)
+        orig_cost = get(tracked_orig_cost, ti)
+        if inst_t.is_dead == 0 and best_ni >= 0 and get(node_orig, best_ni) == 0 and get(ec_cost, ec_i) < orig_cost and fn_obj != 0
+            // Materialize lower-cost synthesized node tree before inst_t
+            new_insts_out = list()
+            visiting = [ec_i, dict()]
+            mat_v = egraph_materialize_ec(bb, inst_t, fn_obj, ec_parents, ec_is_const, ec_const_val, ec_best_val, ec_best_node, node_op, node_l, node_r, visiting, mat_cache, new_insts_out)
+            if mat_v != 0 and mat_v != inst_t.result and (mat_v.def_inst == 0 or mat_v.def_inst.is_dead == 0)
+                if inst_t.result != 0 and inst_t.result.vtype != ""
+                    mat_v.vtype = inst_t.result.vtype
+                end
+                ssa_value_replace_all_uses_with(inst_t.result, mat_v)
+                ssa_instr_remove_from_operands_use_lists(inst_t)
+                inst_t.is_dead = 1
+                list_set(ec_best_val, ec_i, mat_v)
+                dead_indices[str(idx_i)] = 1
+                insert_before_map[str(idx_i)] = new_insts_out
                 hits = hits + 1
+                ti = ti + 1
+                continue
+            else
+                // Clean up any partial unattached instruction uses on rollback
+                ri_c = 0
+                while ri_c < new_insts_out.len()
+                    ssa_instr_remove_from_operands_use_lists(get(new_insts_out, ri_c))
+                    ri_c = ri_c + 1
+                end
             end
         end
         ti = ti + 1
     end
 
-    if hits > 0 and len(dead_indices) > 0
+    if hits > 0 and (len(dead_indices) > 0 or len(insert_before_map) > 0)
         kept = list()
         ki = 0
         while ki < bb.instructions.len()
-            if has_key(dead_indices, str(ki)) == 0
+            k_str = str(ki)
+            if has_key(insert_before_map, k_str) == 1
+                mlist = insert_before_map[k_str]
+                mi = 0
+                while mi < mlist.len()
+                    push(kept, get(mlist, mi))
+                    mi = mi + 1
+                end
+            end
+            if has_key(dead_indices, k_str) == 0
                 push(kept, get(bb.instructions, ki))
             end
             ki = ki + 1
@@ -414,14 +663,23 @@ fn egraph_run_block bb
         bb.instructions = kept
     end
     return hits
+end
 
 fn pass_egraph_run fn_obj
-    // WHY: Runs bounded E-Graph equality saturation across every basic block of fn_obj.
     if fn_obj == 0 return 0 end
     total_hits = 0
+    if len(fn_obj.blocks) <= 1
+        if len(fn_obj.blocks) == 1
+            total_hits = egraph_run_block(get(fn_obj.blocks, 0), fn_obj)
+        end
+        return total_hits
+    end
+    // Traverse blocks in RPO / dominator-safe order
+    rpo = cfg_compute_rpo(fn_obj)
     bi = 0
-    while bi < len(fn_obj.blocks)
-        total_hits = total_hits + egraph_run_block(get(fn_obj.blocks, bi))
+    while bi < len(rpo)
+        total_hits = total_hits + egraph_run_block(get(rpo, bi), fn_obj)
         bi = bi + 1
     end
     return total_hits
+end

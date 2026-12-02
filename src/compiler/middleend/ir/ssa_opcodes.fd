@@ -48,6 +48,28 @@ OP_FIELD_STORE = 30 // Null-guarded struct field write: field_store %obj, %val, 
 OP_FNEG     = 31  // IEEE-754 f64 sign-bit negation: %res = fneg %a
 OP_ADD_DYN  = 32  // Dynamic int/string addition: %res = add_dyn %a, %b
 OP_CMP_DYN  = 33  // Dynamic int/string comparison: %res = cmp_dyn pred, %a, %b
+OP_GLOBAL_LOAD        = 34 // Mutable global read: %res = global_load @name
+OP_GLOBAL_STORE       = 35 // Mutable global write: global_store %val, @name
+OP_SYSCALL            = 36 // Hardware syscall intrinsic: %res = syscall nr, [args...]
+OP_LIST_GET_UNCHECKED = 37 // Proven in-bounds list read: %res = list_get_unchecked %list, %idx
+OP_LIST_SET_UNCHECKED = 38 // Proven in-bounds list write: list_set_unchecked %list, %idx, %val
+OP_VLOAD              = 39 // Vector load: %vres = vload %ptr
+OP_VSTORE             = 40 // Vector store: vstore %val, %ptr
+OP_VADD               = 41 // Vector integer add: %vres = vadd %a, %b
+OP_VSUB               = 42 // Vector integer sub: %vres = vsub %a, %b
+OP_VMUL               = 43 // Vector integer mul: %vres = vmul %a, %b
+OP_VSPLAT             = 44 // Vector scalar splat: %vres = vsplat %scalar
+OP_VREDUCE_ADD        = 45 // Vector horizontal sum: %res = vreduce_add %vec
+OP_POOL_GET           = 46 // Generational handle read: %res = pool_get %pool, %handle
+OP_POOL_SET           = 47 // Generational handle write: pool_set %pool, %handle, %val
+OP_TABLE_COL_LOAD     = 48 // Columnar table load: %res = table_col_load %tbl, %idx, col_off
+OP_TABLE_COL_STORE    = 49 // Columnar table write: table_col_store %tbl, %idx, %val, col_off
+OP_COPY               = 50 // SSA register-to-register copy (phi deconstruction): %res = copy %val
+
+//── 1b. Per-Instruction Proof & Semantics Flags (stored in SSAInstr.extra_int) ─
+INST_FLAG_NO_DIV0     = 1  // Proven non-zero divisor (skip runtime _fondi_div_by_zero check)
+INST_FLAG_NO_NULL     = 2  // Proven non-null pointer (skip runtime _fondi_throw_null_deref check)
+INST_FLAG_UNSIGNED    = 4  // Unsigned arithmetic/shift semantics (div/udiv, rem/urem, shr/lshr)
 
 //── 2. Comparison Predicates ──────────────────────────────────────────────────
 //WHY: Unifying relational comparisons under a single OP_CMP opcode with a predicate
@@ -60,6 +82,10 @@ CMP_SLT     = 3   // Signed Less Than (<)
 CMP_SLE     = 4   // Signed Less Than or Equal (<=)
 CMP_SGT     = 5   // Signed Greater Than (>)
 CMP_SGE     = 6   // Signed Greater Than or Equal (>=)
+CMP_ULT     = 7   // Unsigned Less Than (<)
+CMP_ULE     = 8   // Unsigned Less Than or Equal (<=)
+CMP_UGT     = 9   // Unsigned Greater Than (>)
+CMP_UGE     = 10  // Unsigned Greater Than or Equal (>=)
 
 //── 3. Opcode Mnemonic Names ──────────────────────────────────────────────────
 //WHY: Human-readable string representations are essential for debug dumps,
@@ -100,6 +126,23 @@ fn ssa_opcode_name op
     if op == OP_FNEG return "fneg"
     if op == OP_ADD_DYN return "add_dyn"
     if op == OP_CMP_DYN return "cmp_dyn"
+    if op == OP_GLOBAL_LOAD return "global_load"
+    if op == OP_GLOBAL_STORE return "global_store"
+    if op == OP_SYSCALL return "syscall"
+    if op == OP_LIST_GET_UNCHECKED return "list_get_unchecked"
+    if op == OP_LIST_SET_UNCHECKED return "list_set_unchecked"
+    if op == OP_VLOAD return "vload"
+    if op == OP_VSTORE return "vstore"
+    if op == OP_VADD return "vadd"
+    if op == OP_VSUB return "vsub"
+    if op == OP_VMUL return "vmul"
+    if op == OP_VSPLAT return "vsplat"
+    if op == OP_VREDUCE_ADD return "vreduce_add"
+    if op == OP_POOL_GET return "pool_get"
+    if op == OP_POOL_SET return "pool_set"
+    if op == OP_TABLE_COL_LOAD return "table_col_load"
+    if op == OP_TABLE_COL_STORE return "table_col_store"
+    if op == OP_COPY return "copy"
     return "unknown_op"
 
 fn ssa_cmp_pred_name pred
@@ -109,6 +152,10 @@ fn ssa_cmp_pred_name pred
     if pred == CMP_SLE return "sle"
     if pred == CMP_SGT return "sgt"
     if pred == CMP_SGE return "sge"
+    if pred == CMP_ULT return "ult"
+    if pred == CMP_ULE return "ule"
+    if pred == CMP_UGT return "ugt"
+    if pred == CMP_UGE return "uge"
     return "unknown_pred"
 
 //── 4. Opcode Classification Queries ──────────────────────────────────────────
@@ -163,6 +210,13 @@ fn ssa_has_side_effects op
     if op == OP_FIELD_LOAD return 1
     if op == OP_FIELD_STORE return 1
     if op == OP_ADD_DYN return 1
+    if op == OP_GLOBAL_STORE return 1
+    if op == OP_SYSCALL return 1
+    if op == OP_LIST_GET_UNCHECKED return 1
+    if op == OP_LIST_SET_UNCHECKED return 1
+    if op == OP_VSTORE return 1
+    if op == OP_POOL_SET return 1
+    if op == OP_TABLE_COL_STORE return 1
     return 0
 
 //Returns 1 if the instruction defines an SSA output value register
@@ -172,4 +226,9 @@ fn ssa_produces_value op
     if op == OP_BR return 0
     if op == OP_JMP return 0
     if op == OP_FIELD_STORE return 0
+    if op == OP_GLOBAL_STORE return 0
+    if op == OP_LIST_SET_UNCHECKED return 0
+    if op == OP_VSTORE return 0
+    if op == OP_POOL_SET return 0
+    if op == OP_TABLE_COL_STORE return 0
     return 1

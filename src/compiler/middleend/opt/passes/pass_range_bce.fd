@@ -1,0 +1,304 @@
+//==============================================================================
+// FONDI COMPILER — SSA DOMINANCE RANGE & BOUNDS-CHECK ELIMINATION PASS
+// File: src/compiler/middleend/opt/passes/pass_range_bce.fd
+// 100% Pure Fondi | 0% C | 0% Libc | Zero Placeholders
+//==============================================================================
+// WHY: Performs SSA dominator-tree range/non-zero/non-null propagation and
+//      induction-variable Bounds Check Elimination (BCE) at -O2/-O3:
+//      1. Propagates non-null proofs (OP_ALLOCA, OP_STRUCT_NEW, prior field
+//         deref, >= 4096 branch guards) to elide redundant null checks.
+//      2. Propagates non-zero divisor proofs (non-zero constants, dominated
+//         CMP_NE/SGT/SLT/etc. branches) -> INST_FLAG_NO_DIV0.
+//      3. Promotes in-loop `_fondi_list_get(arr, iv)` / `_fondi_list_set(arr, iv, val)`
+//         on provably LIST-typed containers under `0 <= iv < _fondi_len(arr)`
+//         without shrink/escape calls -> OP_LIST_GET_UNCHECKED / OP_LIST_SET_UNCHECKED.
+
+include "src/compiler/middleend/opt/analysis/loop_info.fd"
+include "src/compiler/middleend/ir/ir_verifier.fd"
+
+fn _prb_is_const_val v
+    if v == 0 return 0 end
+    if v.kind == VAL_KIND_CONST return 1 end
+    return 0
+end
+
+fn _prb_add_dom_fact fact_map id_key bb_lbl
+    if id_key == "" or bb_lbl == "" return 0 end
+    if has_key(fact_map, id_key) == 0
+        fact_map[id_key] = [bb_lbl]
+        return 1
+    end
+    lst = fact_map[id_key]
+    i = 0
+    while i < len(lst)
+        if get(lst, i) == bb_lbl return 0 end
+        i = i + 1
+    end
+    push(lst, bb_lbl)
+    return 1
+end
+
+fn _prb_is_proven_in_bb dt fact_map val cur_lbl
+    if val == 0 return 0 end
+    if has_key(fact_map, val.id) == 0 return 0 end
+    if dt == 0
+        // Single-block function: entry dominates all
+        lst0 = fact_map[val.id]
+        return len(lst0) > 0
+    end
+    lst = fact_map[val.id]
+    i = 0
+    while i < len(lst)
+        def_lbl = get(lst, i)
+        if def_lbl == cur_lbl or dom_tree_dominates(dt, def_lbl, cur_lbl) == 1
+            return 1
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+fn _prb_record_cmp_guards cmp_inst taken_true out_nz out_nn tgt_lbl
+    if cmp_inst == 0 or cmp_inst.op != OP_CMP or len(cmp_inst.operands) < 2
+        return 0
+    end
+    pred = cmp_inst.extra_int
+    a = get(cmp_inst.operands, 0)
+    b = get(cmp_inst.operands, 1)
+    if a == 0 or b == 0 return 0 end
+
+    a_const = _prb_is_const_val(a)
+    b_const = _prb_is_const_val(b)
+    if a_const == 0 and b_const == 0 return 0 end
+
+    // Normalize swapped constant so `val` is compared against `k` with predicate `p`
+    val = a
+    k = 0
+    p = pred
+    if b_const == 1
+        val = a
+        k = b.const_val
+    else
+        val = b
+        k = a.const_val
+        if pred == CMP_SLT p = CMP_SGT
+        elif pred == CMP_SLE p = CMP_SGE
+        elif pred == CMP_SGT p = CMP_SLT
+        elif pred == CMP_SGE p = CMP_SLE
+        elif pred == CMP_ULT p = CMP_UGT
+        elif pred == CMP_ULE p = CMP_UGE
+        elif pred == CMP_UGT p = CMP_ULT
+        elif pred == CMP_UGE p = CMP_ULE
+        end
+    end
+
+    // Invert predicate if following false edge
+    if taken_true == 0
+        if p == CMP_EQ p = CMP_NE
+        elif p == CMP_NE p = CMP_EQ
+        elif p == CMP_SLT p = CMP_SGE
+        elif p == CMP_SLE p = CMP_SGT
+        elif p == CMP_SGT p = CMP_SLE
+        elif p == CMP_SGE p = CMP_SLT
+        elif p == CMP_ULT p = CMP_UGE
+        elif p == CMP_ULE p = CMP_UGT
+        elif p == CMP_UGT p = CMP_ULE
+        elif p == CMP_UGE p = CMP_ULT
+        end
+    end
+
+    if p == CMP_NE and k == 0
+        _prb_add_dom_fact(out_nz, val.id, tgt_lbl)
+    elif (p == CMP_SGT or p == CMP_UGT) and k >= 0
+        _prb_add_dom_fact(out_nz, val.id, tgt_lbl)
+        if k >= 4095
+            _prb_add_dom_fact(out_nn, val.id, tgt_lbl)
+        end
+    elif (p == CMP_SGE or p == CMP_UGE) and k >= 1
+        _prb_add_dom_fact(out_nz, val.id, tgt_lbl)
+        if k >= 4096
+            _prb_add_dom_fact(out_nn, val.id, tgt_lbl)
+        end
+    elif p == CMP_SLT and k <= 0
+        _prb_add_dom_fact(out_nz, val.id, tgt_lbl)
+    elif p == CMP_SLE and k <= -1
+        _prb_add_dom_fact(out_nz, val.id, tgt_lbl)
+    end
+    return 1
+end
+
+fn _prb_is_proven_list arr
+    if arr == 0 return 0 end
+    if arr.vtype != 0 and len(arr.vtype) >= 4
+        if str_sub(arr.vtype, 0, 4) == "list" return 1 end
+    end
+    d = arr.def_inst
+    if d != 0 and d.op == OP_CALL
+        if d.extra_str == "fondi_fn_list" or d.extra_str == "fondi_fn_argv"
+            return 1
+        end
+    end
+    return 0
+end
+
+fn _prb_loop_is_bce_safe fn_obj lp
+    if lp == 0 or fn_obj == 0 return 0 end
+    bi = 0
+    while bi < len(lp.loop_blocks)
+        bb = ir_function_find_block(fn_obj, get(lp.loop_blocks, bi))
+        if bb != 0
+            ii = 0
+            while ii < len(bb.instructions)
+                inst = get(bb.instructions, ii)
+                if inst.op == OP_CALL
+                    cn = inst.extra_str
+                    if cn != "_fondi_list_get" and cn != "_fondi_list_set" and cn != "_fondi_len" and cn != "_fondi_print_dynamic" and cn != "_fondi_print_float" and cn != "_fondi_print_uint"
+                        return 0
+                    end
+                end
+                ii = ii + 1
+            end
+        end
+        bi = bi + 1
+    end
+    return 1
+end
+
+fn pass_range_bce_run fn_obj
+    if fn_obj == 0 return 0 end
+    bcnt = len(fn_obj.blocks)
+    if bcnt == 0 return 0 end
+
+    dt = 0
+    rpo = fn_obj.blocks
+    if bcnt > 1
+        dt = dom_tree_compute(fn_obj)
+        rpo = cfg_compute_rpo(fn_obj)
+    end
+
+    hits = 0
+    nz_facts = dict()
+    nn_facts = dict()
+
+    // Phase 1: Dominator-Order Non-Null & Non-Zero Proof Propagation
+    ri = 0
+    rcnt = len(rpo)
+    while ri < rcnt
+        bb = get(rpo, ri)
+        insts = bb.instructions
+        icnt = len(insts)
+        ii = 0
+        while ii < icnt
+            inst = get(insts, ii)
+            op = inst.op
+
+            if (op == OP_ALLOCA or op == OP_STRUCT_NEW) and inst.result != 0
+                _prb_add_dom_fact(nn_facts, inst.result.id, bb.label)
+            elif op == OP_FIELD_LOAD or op == OP_FIELD_STORE
+                if len(inst.operands) >= 1
+                    ptr_v = get(inst.operands, 0)
+                    if ptr_v != 0
+                        if inst.extra_str == "nonnull"
+                            _prb_add_dom_fact(nn_facts, ptr_v.id, bb.label)
+                        elif _prb_is_proven_in_bb(dt, nn_facts, ptr_v, bb.label) == 1
+                            inst.extra_str = "nonnull"
+                            hits = hits + 1
+                        else
+                            // First field access traps on null; dominates subsequent accesses
+                            _prb_add_dom_fact(nn_facts, ptr_v.id, bb.label)
+                        end
+                    end
+                end
+            elif (op == OP_DIV or op == OP_MOD) and len(inst.operands) >= 2
+                if (inst.extra_int & INST_FLAG_NO_DIV0) == 0
+                    rhs = get(inst.operands, 1)
+                    if rhs != 0
+                        if _prb_is_const_val(rhs) == 1 and rhs.const_val != 0
+                            inst.extra_int = inst.extra_int | INST_FLAG_NO_DIV0
+                            hits = hits + 1
+                        elif _prb_is_proven_in_bb(dt, nz_facts, rhs, bb.label) == 1
+                            inst.extra_int = inst.extra_int | INST_FLAG_NO_DIV0
+                            hits = hits + 1
+                        end
+                    end
+                end
+            elif op == OP_BR and len(inst.operands) >= 1 and len(inst.extra_list) >= 2
+                cond_v = get(inst.operands, 0)
+                t_lbl = get(inst.extra_list, 0)
+                e_lbl = get(inst.extra_list, 1)
+                if cond_v != 0 and cond_v.def_inst != 0
+                    t_bb = ir_function_find_block(fn_obj, t_lbl)
+                    if t_bb != 0 and len(t_bb.predecessors) == 1 and t_lbl != bb.label
+                        _prb_record_cmp_guards(cond_v.def_inst, 1, nz_facts, nn_facts, t_lbl)
+                    end
+                    e_bb = ir_function_find_block(fn_obj, e_lbl)
+                    if e_bb != 0 and len(e_bb.predecessors) == 1 and e_lbl != bb.label
+                        _prb_record_cmp_guards(cond_v.def_inst, 0, nz_facts, nn_facts, e_lbl)
+                    end
+                end
+            end
+
+            ii = ii + 1
+        end
+        ri = ri + 1
+    end
+
+    // Phase 2: Loop Induction-Bound BCE (`_fondi_list_get`/`_fondi_list_set` -> unchecked)
+    if dt != 0
+        loops = loop_info_detect_loops(fn_obj, dt)
+        li = 0
+        while li < len(loops)
+            lp = get(loops, li)
+            iv = lp.loop_ind_var
+            if iv != 0 and lp.loop_ind_step_val == 1 and lp.loop_ind_pred == CMP_SLT
+                init_v = lp.loop_ind_init_ssa
+                bnd_v = lp.loop_ind_bound_val
+                if init_v != 0 and _prb_is_const_val(init_v) == 1 and init_v.const_val >= 0 and bnd_v != 0 and bnd_v.def_inst != 0
+                    len_def = bnd_v.def_inst
+                    if len_def.op == OP_CALL and len_def.extra_str == "_fondi_len" and len(len_def.operands) >= 1
+                        arr_v = get(len_def.operands, 0)
+                        if _prb_is_proven_list(arr_v) == 1 and _prb_loop_is_bce_safe(fn_obj, lp) == 1
+                            // Scan loop blocks excluding preheader; only body/latch blocks strictly guarded by header branch
+                            // Wait: header itself executes before `br iv < len(arr)`; only promote in non-header loop blocks!
+                            lbi = 0
+                            while lbi < len(lp.loop_blocks)
+                                blbl = get(lp.loop_blocks, lbi)
+                                if blbl != lp.loop_header_lbl
+                                    lbb = ir_function_find_block(fn_obj, blbl)
+                                    if lbb != 0
+                                        lii = 0
+                                        while lii < len(lbb.instructions)
+                                            ci = get(lbb.instructions, lii)
+                                            if ci.op == OP_CALL and ci.extra_str == "_fondi_list_get" and len(ci.operands) == 2
+                                                if get(ci.operands, 0) == arr_v and get(ci.operands, 1) == iv and ci.result != 0
+                                                    ci.op = OP_LIST_GET_UNCHECKED
+                                                    ci.extra_str = ""
+                                                    hits = hits + 1
+                                                end
+                                            elif ci.op == OP_CALL and ci.extra_str == "_fondi_list_set" and len(ci.operands) == 3
+                                                rhs_s = get(ci.operands, 2)
+                                                if get(ci.operands, 0) == arr_v and get(ci.operands, 1) == iv and rhs_s != 0 and rhs_s.vtype != "f64" and rhs_s.vtype != "str"
+                                                    if ci.result == 0 or len(ci.result.uses) == 0
+                                                        ci.op = OP_LIST_SET_UNCHECKED
+                                                        ci.extra_str = ""
+                                                        ci.result = 0
+                                                        hits = hits + 1
+                                                    end
+                                                end
+                                            end
+                                            lii = lii + 1
+                                        end
+                                    end
+                                end
+                                lbi = lbi + 1
+                            end
+                        end
+                    end
+                end
+            end
+            li = li + 1
+        end
+    end
+
+    return hits
+end

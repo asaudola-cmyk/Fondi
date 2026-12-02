@@ -602,6 +602,59 @@ import "src/compiler/backend/formats/macho/load_commands.fd"
   return macho_build_adhoc_codesig_ex(binary_prefix, code_limit, code_limit, 4096, 12)
 @end
 
+@fn macho_pack_uleb128(val)
+  v = val
+  out = []
+  more = 1
+  @while more == 1
+    b = v & 127
+    v = v >> 7
+    @if v != 0
+      out = out.push(b | 128)
+    @else
+      out = out.push(b)
+      more = 0
+    @end
+  @end
+  return out
+@end
+
+@fn macho_build_chained_fixups_blob()
+  // WHY: Emits valid 48-byte dyld_chained_fixups_header + dyld_chained_starts_in_image (4 segments, no fixup chains).
+  b = []
+  b = macho_concat(b, macho_pack_u32_le(0))  // fixups_version = 0
+  b = macho_concat(b, macho_pack_u32_le(28)) // starts_offset = 28
+  b = macho_concat(b, macho_pack_u32_le(48)) // imports_offset = 48
+  b = macho_concat(b, macho_pack_u32_le(48)) // symbols_offset = 48
+  b = macho_concat(b, macho_pack_u32_le(0))  // imports_count = 0
+  b = macho_concat(b, macho_pack_u32_le(1))  // imports_format = DYLD_CHAINED_IMPORT
+  b = macho_concat(b, macho_pack_u32_le(0))  // symbols_format = 0
+  // dyld_chained_starts_in_image: seg_count = 4, seg_info_offset[0..3] = 0
+  b = macho_concat(b, macho_pack_u32_le(4))
+  b = macho_concat(b, macho_pack_u32_le(0))
+  b = macho_concat(b, macho_pack_u32_le(0))
+  b = macho_concat(b, macho_pack_u32_le(0))
+  b = macho_concat(b, macho_pack_u32_le(0))
+  return b
+@end
+
+@fn macho_build_exports_trie_blob(main_offset)
+  // WHY: Emits a 32-byte Mach-O dyld export trie exporting `_main` at __TEXT offset `main_offset`.
+  addr_u = macho_pack_uleb128(main_offset)
+  term_sz = 1 + addr_u.len()
+  // Root node: terminalSize=0, edgeCount=1, edge="_main\0", child_offset=9
+  b = [0, 1, 95, 109, 97, 105, 110, 0, 9]
+  // Terminal node at offset 9: terminalSize, flags=0 (EXPORT_SYMBOL_FLAGS_KIND_REGULAR), addr(uleb), children=0
+  b = b.push(term_sz)
+  b = b.push(0)
+  b = macho_concat(b, addr_u)
+  b = b.push(0)
+  @while b.len() < 32
+    b = b.push(0)
+  @end
+  return b
+@end
+
 @fn macho_emit_executable(code_bytes, data_bytes, bss_size, cputype, output_path)
   // WHY: Comprehensive Mach-O 64 binary generator with Apple Silicon 16KB paging & v0x20400 CodeDirectory.
   page_size = 4096
@@ -636,12 +689,13 @@ import "src/compiler/backend/formats/macho/load_commands.fd"
   @end
   has_data = 1
 
-  // 11 Load Commands (784B total -> header 32 + 784 = 816, 16-byte aligned):
+  // 13 Load Commands (816B total -> header 32 + 816 = 848, 16-byte aligned):
   //   1: __PAGEZERO (72)  2: __TEXT+__text (152)  3: LC_LOAD_DYLINKER (32)  4: LC_LOAD_DYLIB (56)
   //   5: LC_BUILD_VERSION (24)  6: LC_MAIN (24)  7: __DATA+__data+__bss (232)
-  //   8: __LINKEDIT (72)  9: LC_SYMTAB (24)  10: LC_DYSYMTAB (80)  11: LC_CODE_SIGNATURE (16)
-  ncmds = 11
-  sizeofcmds = 72 + 152 + 32 + 56 + 24 + 24 + 232 + 72 + 24 + 80 + 16 // = 784 bytes
+  //   8: __LINKEDIT (72)  9: LC_DYLD_CHAINED_FIXUPS (16)  10: LC_DYLD_EXPORTS_TRIE (16)
+  //   11: LC_SYMTAB (24)  12: LC_DYSYMTAB (80)  13: LC_CODE_SIGNATURE (16)
+  ncmds = 13
+  sizeofcmds = 72 + 152 + 32 + 56 + 24 + 24 + 232 + 72 + 16 + 16 + 24 + 80 + 16 // = 816 bytes
 
   header_and_cmds_size = 32 + sizeofcmds
 
@@ -679,17 +733,22 @@ import "src/compiler/backend/formats/macho/load_commands.fd"
     data_file_aligned = data_file_aligned + (page_size - rem_dfp)
   @end
 
-  // 2b. Configure __LINKEDIT: [symtab 16B (1 nlist_64: _main)] + [strtab 8B ("\0_main\0\0")] + [8B pad] + [CodeSignature]
+  // 2b. Configure __LINKEDIT in strict dyld order:
+  //     [chained_fixups 48B] + [exports_trie 32B] + [symtab 16B] + [strtab 8B + 8B pad] + [CodeSignature]
   linkedit_offset = data_offset + data_file_aligned
   linkedit_vmaddr = data_vmaddr + data_vmsize
-  symtab_off = linkedit_offset
+  fixups_off = linkedit_offset
+  fixups_sz = 48
+  exports_off = linkedit_offset + 48
+  exports_sz = 32
+  symtab_off = linkedit_offset + 80
   strtab_off = symtab_off + 16
   strtab_sz = 8
-  codesig_offset = linkedit_offset + 32 // 16-byte aligned!
+  codesig_offset = linkedit_offset + 112 // 16-byte aligned!
   n_cs_slots = (codesig_offset + cs_page - 1) / cs_page
   @if n_cs_slots < 1 n_cs_slots = 1 @end
   codesig_size = 20 + 88 + 9 + (n_cs_slots * 32)
-  linkedit_filesize = 32 + codesig_size
+  linkedit_filesize = 112 + codesig_size
   linkedit_vmsize = linkedit_filesize
   rem_lpage = linkedit_vmsize % page_size
   @if rem_lpage != 0
@@ -748,9 +807,11 @@ import "src/compiler/backend/formats/macho/load_commands.fd"
     cmd_data_bytes = macho_concat(cmd_data_bytes, sec_bss_bytes)
   @end
 
-  // Cmd 8..11: __LINKEDIT, LC_SYMTAB, LC_DYSYMTAB, LC_CODE_SIGNATURE
+  // Cmd 8..13: __LINKEDIT, LC_DYLD_CHAINED_FIXUPS, LC_DYLD_EXPORTS_TRIE, LC_SYMTAB, LC_DYSYMTAB, LC_CODE_SIGNATURE
   seg_linkedit = macho_segment_linkedit(linkedit_vmaddr, linkedit_vmsize, linkedit_offset, linkedit_filesize)
   cmd_linkedit_bytes = macho_segment_header_serialize(seg_linkedit) // 72 bytes
+  cmd_fixups_bytes = macho_lc_chained_fixups_serialize(fixups_off, fixups_sz) // 16 bytes
+  cmd_exports_bytes = macho_lc_exports_trie_serialize(exports_off, exports_sz) // 16 bytes
   cmd_symtab_bytes = macho_lc_symtab_serialize(symtab_off, 1, strtab_off, strtab_sz) // 24 bytes
   cmd_dysymtab_bytes = macho_lc_dysymtab_serialize(0, 1, 1) // 80 bytes
   cmd_codesig_bytes = macho_lc_code_signature_serialize(codesig_offset, codesig_size) // 16 bytes
@@ -769,6 +830,8 @@ import "src/compiler/backend/formats/macho/load_commands.fd"
     binary = macho_concat(binary, cmd_data_bytes)
   @end
   binary = macho_concat(binary, cmd_linkedit_bytes)
+  binary = macho_concat(binary, cmd_fixups_bytes)
+  binary = macho_concat(binary, cmd_exports_bytes)
   binary = macho_concat(binary, cmd_symtab_bytes)
   binary = macho_concat(binary, cmd_dysymtab_bytes)
   binary = macho_concat(binary, cmd_codesig_bytes)
@@ -789,10 +852,12 @@ import "src/compiler/backend/formats/macho/load_commands.fd"
     binary = macho_concat(binary, full_data_bytes)
   @end
 
-  // Pad up to linkedit_offset and emit 16B nlist_64 (_main) + 8B strtab ("\0_main\0\0") + 8B pad
+  // Pad up to linkedit_offset and emit chained_fixups (48B) + exports_trie (32B) + nlist_64 (16B) + strtab (16B)
   @while binary.len() < linkedit_offset
     binary = binary.push(0)
   @end
+  binary = macho_concat(binary, macho_build_chained_fixups_blob())
+  binary = macho_concat(binary, macho_build_exports_trie_blob(text_offset))
   // nlist_64: n_strx=1(4B), n_type=0x0F (N_EXT|N_SECT)(1B), n_sect=1(__text)(1B), n_desc=0(2B), n_value=text_vmaddr(8B)
   binary = macho_concat(binary, macho_pack_u32_le(1))
   binary = binary.push(15)

@@ -1,0 +1,79 @@
+#![loose]
+//============================================================================
+// Fondi 0.0.01 Test Suite: Wave 7 PE32+, Mach-O Chained Fixups, DWARF v5, Verilog, ABI
+// File: tests/test_wave7_pe_macho_dwarf5.fd
+//============================================================================
+
+import "src/compiler/backend/formats/pe/pe_writer.fd"
+import "src/compiler/backend/formats/macho/macho_writer.fd"
+import "src/compiler/backend/formats/debug/dwarf_line.fd"
+import "src/compiler/backend/formats/debug/dwarf_info.fd"
+import "src/compiler/backend/emulators/win64_pe_runner.fd"
+import "src/compiler/backend/emulators/macho_runner.fd"
+include "utso/std/abi"
+
+@extern("c", "m")
+fn w7t_ext_sin_stub(x: i64) -> i64 uses [Abi]
+
+fn w7_assert(cond: i64, msg: str) -> i64 {
+    if cond == 0 {
+        say "FAIL: " + msg
+        exit(1)
+    }
+    return 1
+}
+
+fn main() -> i64 {
+    // 1. PE32+ Multi-DLL + 4096B Win64 stub (while keeping legacy 12 KERNEL32 import list exact)
+    sample = [184, 0, 0, 0, 0, 195]
+    p_res = pe_emit_executable(sample, [], [], 0, 0, "")
+    w7_assert(p_res.pe_success == 1, "PE32+ multi-DLL emit succeeds")
+    pr = win64_pe_runner_new()
+    win64_pe_runner_load_bytes(pr, p_res.pe_bytes)
+    w7_assert(pr.wpr_is_valid_pe == 1, "Win64PERunner validates PE32+")
+    w7_assert(pr.wpr_has_ws2_32 == 1, "PE32+ imports WS2_32.dll")
+    w7_assert(pr.wpr_has_iocp == 1, "PE32+ imports KERNEL32 IOCP APIs")
+    w7_assert(pr.wpr_has_win32_threads == 1, "PE32+ imports CreateThread/WaitForSingleObject")
+    w7_assert(pr.wpr_has_dynload == 1, "PE32+ imports LoadLibraryA/GetProcAddress")
+    w7_assert(pr.wpr_import_functions.len() == 12, "Core 12 KERNEL32 IAT list invariant preserved")
+    w7_assert(pr.wpr_ext_import_count == 16, "Extended 16 Winsock2/IOCP/Thread/Dynload imports present")
+    w7_assert(pr.wpr_linux_syscall_count == 0, "Zero raw Linux syscalls in PE32+ .text")
+
+    // 2. Mach-O LC_DYLD_CHAINED_FIXUPS + LC_DYLD_EXPORTS_TRIE + CodeSignature
+    arm_sample = [0, 0, 128, 210, 192, 3, 95, 214]
+    m_res = macho_emit_executable(arm_sample, [], 0, CPU_TYPE_ARM64(), "")
+    w7_assert(m_res.mw_success == 1, "Mach-O emit succeeds")
+    mr = macho_runner_new()
+    macho_runner_load_bytes(mr, m_res.mw_bytes)
+    w7_assert(mr.mor_is_valid_macho == 1, "MachORunner validates ARM64 Mach-O")
+    w7_assert(mr.mor_has_chained_fixups == 1, "Mach-O contains LC_DYLD_CHAINED_FIXUPS")
+    w7_assert(mr.mor_has_exports_trie == 1, "Mach-O contains LC_DYLD_EXPORTS_TRIE")
+    w7_assert(mr.mor_has_codesig == 1, "Mach-O contains LC_CODE_SIGNATURE")
+
+    // 3. DWARF v5 .debug_line + .debug_info
+    lb5 = dwarf_line_builder_new(5)
+    dwarf_line_add_dir(lb5, ".")
+    dwarf_line_add_file(lb5, "w7.fd", 1)
+    dwarf_line_emit_set_address(lb5, 4194480)
+    dwarf_line_emit_advance_line(lb5, 4)
+    dwarf_line_emit_copy(lb5)
+    dwarf_line_end_sequence(lb5, 4194496)
+    dl5 = dwarf_line_serialize(lb5)
+    w7_assert(dl5[4] == 5 and dl5[6] == 8, "DWARF v5 .debug_line version=5 & addr_size=8")
+
+    cu5 = dwarf_unit_create("Fondi 0.0.01", "w7.fd", ".", 4194480, 4194496, 0)
+    dwarf_unit_add_function(cu5, "main", 4194480, 4194496, 1, 5)
+    di5 = dwarf_info_serialize_v5(cu5)
+    w7_assert(di5[4] == 5 and di5[6] == 1 and di5[7] == 8, "DWARF v5 .debug_info version=5, unit_type=DW_UT_compile, addr=8")
+
+    // 4. Multi-OS @extern ABI & library path resolution
+    w_spec = c_abi_spec_for_os("send_fn", "windows", 6, 0, 1)
+    w7_assert(w_spec.abi_callconv == "win64_ms" and w_spec.abi_stack_bytes == 48, "Win64 ABI frame calculation")
+    w7_assert(c_abi_lib_resolve_path("m", "macos") == "libm.dylib", "macOS .dylib path resolution")
+    w7_assert(c_abi_lib_resolve_path("ws2_32", "windows") == "WS2_32.dll", "Windows WS2_32.dll resolution")
+
+    say "PASS: test_wave7_pe_macho_dwarf5"
+    return 0
+}
+
+main()

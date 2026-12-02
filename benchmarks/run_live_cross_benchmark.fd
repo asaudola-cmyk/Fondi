@@ -133,7 +133,7 @@ fn main
         json = json + ",\n    {\"suite\":\"loop_10m\",\"lang\":\"C GCC -O3\",\"best_ms\":" + bench_fmt_ms(c_loop_ns) + ",\"bin_kb\":" + str(c_loop_sz) + "}"
         syscall(87, "/tmp/fondi_live_loop_c", 0, 0, 0, 0, 0)
 
-    // ── Suite 2: 1,000,000 Row ColumnStore Scan (total += i % 100, expected 49500000) ──
+    // ── Suite 2: 1,000,000 Row Stambha ColumnStore Scan ────────────────────────
     say "\n▶ [SUITE 2] 1,000,000 Row ColumnStore Analytical Scan (total += i % 100)"
     if bench_spawn("bin/fondic", "benchmarks/bench_columnstore_canonical.fd", "-o", "/tmp/fondi_live_cs", "") != 0
         say "  [FAIL] FAIL: Could not compile benchmarks/bench_columnstore_canonical.fd"
@@ -149,6 +149,44 @@ fn main
         say "   C (GCC -O3 live compile)    : " + bench_fmt_ms(c_cs_ns) + " ms | Binary: " + str(c_cs_sz) + " KB"
         json = json + ",\n    {\"suite\":\"columnstore_1m\",\"lang\":\"C GCC -O3\",\"best_ms\":" + bench_fmt_ms(c_cs_ns) + ",\"bin_kb\":" + str(c_cs_sz) + "}"
         syscall(87, "/tmp/fondi_live_cs_c", 0, 0, 0, 0, 0)
+
+    // ── Suite 3: Kshetra Zero-GC Zone vs Dynamic Heap Allocation ──────────────
+    say "\n▶ [SUITE 3] Kshetra Region (Zone) vs Dynamic Heap Allocation (100k ops)"
+    zone_src = "#![no_gc]\nfn main() -> i64 {\n  i = 0\n  acc = 0\n  while i < 100000 {\n    zone z {\n      arr = [i, i + 1, i + 2]\n      acc = acc + arr[0] + arr[2]\n    }\n    i = i + 1\n  }\n  if acc != 10000100000 { return 1 }\n  return 0\n}\n"
+    heap_src = "fn main() -> i64 uses [Memory] {\n  i = 0\n  acc = 0\n  while i < 100000 {\n    p = alloc(24)\n    mem_write(p, 0, i)\n    mem_write(p, 16, i + 2)\n    acc = acc + mem_read(p, 0) + mem_read(p, 16)\n    free(p)\n    i = i + 1\n  }\n  if acc != 10000100000 { return 1 }\n  return 0\n}\n"
+    bench_write_file("/tmp/fondi_live_zone.fd", zone_src)
+    bench_write_file("/tmp/fondi_live_heap.fd", heap_src)
+    if bench_spawn("bin/fondic", "/tmp/fondi_live_zone.fd", "-O2", "-o", "/tmp/fondi_live_zone") == 0
+        zone_ns = bench_measure_bin(ts_buf, "/tmp/fondi_live_zone", runs)
+        say "   Fondi Kshetra (#![no_gc] zone): " + bench_fmt_ms(zone_ns) + " ms"
+        json = json + ",\n    {\"suite\":\"kshetra_100k\",\"lang\":\"Fondi Zone\",\"best_ms\":" + bench_fmt_ms(zone_ns) + "}"
+        syscall(87, "/tmp/fondi_live_zone", 0, 0, 0, 0, 0)
+    if bench_spawn("bin/fondic", "/tmp/fondi_live_heap.fd", "-O2", "-o", "/tmp/fondi_live_heap") == 0
+        heap_ns = bench_measure_bin(ts_buf, "/tmp/fondi_live_heap", runs)
+        say "   Fondi Heap (alloc + free)     : " + bench_fmt_ms(heap_ns) + " ms"
+        json = json + ",\n    {\"suite\":\"kshetra_100k\",\"lang\":\"Fondi Heap\",\"best_ms\":" + bench_fmt_ms(heap_ns) + "}"
+        syscall(87, "/tmp/fondi_live_heap", 0, 0, 0, 0, 0)
+    syscall(87, "/tmp/fondi_live_zone.fd", 0, 0, 0, 0, 0)
+    syscall(87, "/tmp/fondi_live_heap.fd", 0, 0, 0, 0, 0)
+
+    // ── Suite 4: Stambha 64B SoA Auto-SIMD Table + Pravaha Chase-Lev Pool ─────
+    say "\n▶ [SUITE 4] Stambha 64B SoA Table Reduction & Pravaha Work-Stealing Pool"
+    stambha_src = "table VecRow {\n  x: i64\n  y: i64\n}\nfn sum_tbl(v: VecRow) -> i64 {\n  i = 0\n  n = v.len\n  tot = 0\n  while i < n {\n    tot = tot + VecRow_get_x(v, i) + VecRow_get_y(v, i)\n    i = i + 1\n  }\n  return tot\n}\nfn main() -> i64 {\n  t = VecRow_new(1024)\n  k = 0\n  while k < 1024 {\n    VecRow_push(t, k, k + 1)\n    k = k + 1\n  }\n  r = 0\n  s = 0\n  while r < 200 {\n    s = s + sum_tbl(t)\n    r = r + 1\n  }\n  VecRow_free(t)\n  if s != 209715200 { return 1 }\n  return 0\n}\n"
+    pravaha_src = "include \"utso/std/flow\"\nfn task_fn(x: i64) -> i64 {\n  i = 0\n  a = 0\n  while i < 2000 {\n    a = a + ((x + i) % 13)\n    i = i + 1\n  }\n  return a\n}\nfn main() -> i64 uses [Silicon] {\n  fns = [fn_ptr(task_fn), fn_ptr(task_fn), fn_ptr(task_fn), fn_ptr(task_fn)]\n  args = [1, 2, 3, 4]\n  outs = flow_steal_pool_run(fns, args, 2)\n  if len(outs) != 4 { return 1 }\n  return 0\n}\n"
+    bench_write_file("/tmp/fondi_live_stambha.fd", stambha_src)
+    bench_write_file("/tmp/fondi_live_pravaha.fd", pravaha_src)
+    if bench_spawn("bin/fondic", "/tmp/fondi_live_stambha.fd", "-O2", "-o", "/tmp/fondi_live_stambha") == 0
+        st_ns = bench_measure_bin(ts_buf, "/tmp/fondi_live_stambha", runs)
+        say "   Fondi Stambha (64B SoA -O2)  : " + bench_fmt_ms(st_ns) + " ms"
+        json = json + ",\n    {\"suite\":\"stambha_soa\",\"lang\":\"Fondi Stambha\",\"best_ms\":" + bench_fmt_ms(st_ns) + "}"
+        syscall(87, "/tmp/fondi_live_stambha", 0, 0, 0, 0, 0)
+    if bench_spawn("bin/fondic", "/tmp/fondi_live_pravaha.fd", "-O2", "-o", "/tmp/fondi_live_pravaha") == 0
+        pr_ns = bench_measure_bin(ts_buf, "/tmp/fondi_live_pravaha", runs)
+        say "   Fondi Pravaha (Chase-Lev Pool): " + bench_fmt_ms(pr_ns) + " ms"
+        json = json + ",\n    {\"suite\":\"pravaha_pool\",\"lang\":\"Fondi Pravaha\",\"best_ms\":" + bench_fmt_ms(pr_ns) + "}"
+        syscall(87, "/tmp/fondi_live_pravaha", 0, 0, 0, 0, 0)
+    syscall(87, "/tmp/fondi_live_stambha.fd", 0, 0, 0, 0, 0)
+    syscall(87, "/tmp/fondi_live_pravaha.fd", 0, 0, 0, 0, 0)
 
     syscall(87, "/tmp/fondi_live_loop", 0, 0, 0, 0, 0)
     syscall(87, "/tmp/fondi_live_cs", 0, 0, 0, 0, 0)

@@ -447,13 +447,19 @@ fn x86_synth_compile_fn_def s toks pos_box
                         while cri < cri_end
                             jp_c = slr.slr_call_relocs[cri]
                             if jp_c.sjp_offset >= ssa_off and jp_c.sjp_offset < (ssa_off + ssa_sz)
-                                crel = X86CallReloc()
-                                crel.cr_patch_offset = dst_ssa_base + (jp_c.sjp_offset - ssa_off)
-                                crel.cr_call_site_end = crel.cr_patch_offset + 4
-                                crel.cr_target_name = jp_c.sjp_target
-                                push(s.synth_call_relocs, crel)
-                                if jp_c.sjp_target == "_fondi_user_alloc"
-                                    s.synth_needs_alloc = 1
+                                if jp_c.sjp_kind == 30
+                                    mg_slot = x86_synth_alloc_mutable_global(s, jp_c.sjp_target)
+                                    push(s.synth_global_rw_patch_offs, dst_ssa_base + (jp_c.sjp_offset - ssa_off))
+                                    push(s.synth_global_rw_slot_offs, mg_slot)
+                                else
+                                    crel = X86CallReloc()
+                                    crel.cr_patch_offset = dst_ssa_base + (jp_c.sjp_offset - ssa_off)
+                                    crel.cr_call_site_end = crel.cr_patch_offset + 4
+                                    crel.cr_target_name = jp_c.sjp_target
+                                    push(s.synth_call_relocs, crel)
+                                    if jp_c.sjp_target == "_fondi_user_alloc"
+                                        s.synth_needs_alloc = 1
+                                    end
                                 end
                             end
                             cri = cri + 1
@@ -954,6 +960,12 @@ fn x86_synth_compile_program_opt_internal tokens opt_const_names opt_const_vals 
         s.synth_globals_rw_len_patch = s.synth_code.len()
         x86_synth_emit_u64(s, 0)
         x86_synth_emit_bytes(s, [72, 137, 8]) // mov [rax], rcx
+        if s.synth_no_gc == 1
+            x86_synth_emit_bytes(s, [72, 184]) // movabs rax, <rw_vaddr + 392> (_gc_flags = 0x188)
+            s.synth_nogc_rw_ptr_patch = s.synth_code.len()
+            x86_synth_emit_u64(s, 0)
+            x86_synth_emit_bytes(s, [72, 199, 0, 2, 0, 0, 0]) // mov qword [rax], 2
+        end
     end
     s.synth_source_toks = tokens
     x86_synth_prescan_signatures(s, tokens)
@@ -1301,6 +1313,10 @@ fn x86_synth_compile_program_opt_internal tokens opt_const_names opt_const_vals 
             gc_glob_span = bss_end_gc - 512
         end
         x86_synth_patch_u64(s, s.synth_globals_rw_len_patch, gc_glob_span)
+    end
+    if s.synth_nogc_rw_ptr_patch > 0
+        x86_synth_patch_u64(s, s.synth_nogc_rw_ptr_patch, rw_vaddr - (0 - 392))
+        x86_synth_record_reloc_patch(s, s.synth_nogc_rw_ptr_patch, rw_file_off + 392)
     end
     if s.synth_lsym_ptrs_off > 0
         lsym_vaddr = rodata_base_vaddr - (0 - lsym_ro_off)

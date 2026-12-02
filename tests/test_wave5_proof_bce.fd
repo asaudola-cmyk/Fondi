@@ -1,0 +1,66 @@
+//============================================================================
+// Fondi 0.0.01 Test Suite: Wave 5 Refinement Proofs & -O2 SSA Range/BCE
+// File: tests/test_wave5_proof_bce.fd
+//============================================================================
+
+type BoundedPct = i64 where self >= 0 and self <= 100
+type NonZeroDiv = i64 where self > 0 and self <= 1000
+
+struct ProofBox {
+    val: i64
+}
+
+fn check_assert(cond: i64, msg: str) -> i64 uses [Io] {
+    if cond == 0 {
+        say "FAIL: " + msg
+        exit(1)
+    }
+    return 1
+}
+
+fn pct_half(p: BoundedPct) -> i64 {
+    return p / 2
+}
+
+fn safe_mod_step(n: i64, d: NonZeroDiv) -> i64 {
+    return (n % d) + (100 / d)
+}
+
+fn sum_bounded_list(xs: list, hi: i64) -> i64 {
+    n = xs.len()
+    lim = n
+    if hi < lim {
+        lim = hi
+    }
+    i = 0
+    acc = 0
+    while i < lim {
+        acc = acc + xs[i]
+        i = i + 1
+    }
+    return acc
+}
+
+fn read_box_sum(b: ProofBox) -> i64 {
+    if b != 0 {
+        return b.val + 10
+    }
+    return 0
+}
+
+fn main() -> i64 uses [Io] {
+    p: BoundedPct = 82
+    d: NonZeroDiv = 10
+    check_assert(pct_half(p) == 41, "conjunction refinement where predicate x >= 0 and x <= 100")
+    check_assert(safe_mod_step(37, d) == 17, "non-zero refinement divisor proof")
+
+    arr = [10, 20, 30, 40]
+    check_assert(sum_bounded_list(arr, 4) == 100, "loop induction BCE promotion in sum_bounded_list")
+
+    bx = ProofBox()
+    bx.val = 30
+    check_assert(read_box_sum(bx) == 40, "dominator non-null ProofBox field load")
+
+    say "PASS: test_wave5_proof_bce"
+    return 0
+}

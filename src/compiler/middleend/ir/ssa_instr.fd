@@ -256,6 +256,141 @@ fn ir_build_field_store id obj_val val byte_off
     ssa_value_add_use(val, inst)
     return inst
 
+//%res = copy %val (SSA register-to-register move)
+fn ir_build_copy id result_val val
+    inst = ssa_instr_new(id, OP_COPY, result_val, 0)
+    push(inst.operands, val)
+    ssa_value_add_use(val, inst)
+    return inst
+
+//%res = global_load @name
+fn ir_build_global_load id result_val g_name
+    inst = ssa_instr_new(id, OP_GLOBAL_LOAD, result_val, 0)
+    inst.extra_str = g_name
+    return inst
+
+//global_store %val, @name
+fn ir_build_global_store id val g_name
+    inst = ssa_instr_new(id, OP_GLOBAL_STORE, 0, 0)
+    inst.extra_str = g_name
+    push(inst.operands, val)
+    ssa_value_add_use(val, inst)
+    return inst
+
+//%res = syscall args_list ([nr, a1, ...])
+fn ir_build_syscall id result_val args_list
+    inst = ssa_instr_new(id, OP_SYSCALL, result_val, 0)
+    i = 0
+    cnt = len(args_list)
+    while i < cnt
+        arg = get(args_list, i)
+        push(inst.operands, arg)
+        ssa_value_add_use(arg, inst)
+        i = i + 1
+    end
+    return inst
+
+//%res = list_get_unchecked %list, %idx
+fn ir_build_list_get_unchecked id result_val list_val idx_val
+    inst = ssa_instr_new(id, OP_LIST_GET_UNCHECKED, result_val, 0)
+    push(inst.operands, list_val)
+    push(inst.operands, idx_val)
+    ssa_value_add_use(list_val, inst)
+    ssa_value_add_use(idx_val, inst)
+    return inst
+
+//list_set_unchecked %list, %idx, %val
+fn ir_build_list_set_unchecked id list_val idx_val val
+    inst = ssa_instr_new(id, OP_LIST_SET_UNCHECKED, 0, 0)
+    push(inst.operands, list_val)
+    push(inst.operands, idx_val)
+    push(inst.operands, val)
+    ssa_value_add_use(list_val, inst)
+    ssa_value_add_use(idx_val, inst)
+    ssa_value_add_use(val, inst)
+    return inst
+
+//%res = pool_get %pool, %handle
+fn ir_build_pool_get id result_val pool_val handle_val
+    inst = ssa_instr_new(id, OP_POOL_GET, result_val, 0)
+    push(inst.operands, pool_val)
+    push(inst.operands, handle_val)
+    ssa_value_add_use(pool_val, inst)
+    ssa_value_add_use(handle_val, inst)
+    return inst
+
+//pool_set %pool, %handle, %val
+fn ir_build_pool_set id pool_val handle_val val
+    inst = ssa_instr_new(id, OP_POOL_SET, 0, 0)
+    push(inst.operands, pool_val)
+    push(inst.operands, handle_val)
+    push(inst.operands, val)
+    ssa_value_add_use(pool_val, inst)
+    ssa_value_add_use(handle_val, inst)
+    ssa_value_add_use(val, inst)
+    return inst
+
+//%res = table_col_load %tbl, %idx, col_off
+fn ir_build_table_col_load id result_val tbl_val idx_val col_off
+    inst = ssa_instr_new(id, OP_TABLE_COL_LOAD, result_val, 0)
+    inst.extra_int = col_off
+    push(inst.operands, tbl_val)
+    push(inst.operands, idx_val)
+    ssa_value_add_use(tbl_val, inst)
+    ssa_value_add_use(idx_val, inst)
+    return inst
+
+//table_col_store %tbl, %idx, %val, col_off
+fn ir_build_table_col_store id tbl_val idx_val val col_off
+    inst = ssa_instr_new(id, OP_TABLE_COL_STORE, 0, 0)
+    inst.extra_int = col_off
+    push(inst.operands, tbl_val)
+    push(inst.operands, idx_val)
+    push(inst.operands, val)
+    ssa_value_add_use(tbl_val, inst)
+    ssa_value_add_use(idx_val, inst)
+    ssa_value_add_use(val, inst)
+    return inst
+
+//%vres = vsplat %scalar
+fn ir_build_vsplat id result_val scalar_val
+    inst = ssa_instr_new(id, OP_VSPLAT, result_val, 0)
+    push(inst.operands, scalar_val)
+    ssa_value_add_use(scalar_val, inst)
+    return inst
+
+//%vres = vload %ptr
+fn ir_build_vload id result_val ptr_val
+    inst = ssa_instr_new(id, OP_VLOAD, result_val, 0)
+    push(inst.operands, ptr_val)
+    ssa_value_add_use(ptr_val, inst)
+    return inst
+
+//vstore %ptr, %vval
+fn ir_build_vstore id ptr_val vval
+    inst = ssa_instr_new(id, OP_VSTORE, 0, 0)
+    push(inst.operands, ptr_val)
+    push(inst.operands, vval)
+    ssa_value_add_use(ptr_val, inst)
+    ssa_value_add_use(vval, inst)
+    return inst
+
+//%vres = vadd/vsub/vmul %va, %vb
+fn ir_build_vbin op_code id result_val lhs rhs
+    inst = ssa_instr_new(id, op_code, result_val, 0)
+    push(inst.operands, lhs)
+    push(inst.operands, rhs)
+    ssa_value_add_use(lhs, inst)
+    ssa_value_add_use(rhs, inst)
+    return inst
+
+//%res = vreduce_add %vec
+fn ir_build_vreduce_add id result_val vec_val
+    inst = ssa_instr_new(id, OP_VREDUCE_ADD, result_val, 0)
+    push(inst.operands, vec_val)
+    ssa_value_add_use(vec_val, inst)
+    return inst
+
 //── 4. Operand Manipulation & Use-Chain Maintenance ───────────────────────────
 
 //Replaces all occurrences of old_val in this instruction's operands with new_val

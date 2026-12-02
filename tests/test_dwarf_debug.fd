@@ -164,25 +164,31 @@ if found_str != 1
     exit(1)
 say "   Section .shstrtab verified (SHT_STRTAB)"
 
-//── Step 4: Validate DWARF v4 .debug_line Standard Header ─────────────────────
-say "[4/4] Validating DWARF v4 Line Number Header Spec..."
+//── Step 4: Validate DWARF v4/v5 .debug_line Standard Header ──────────────────
+say "[4/4] Validating DWARF v4/v5 Line Number Header Spec..."
 
 d_ver = mem_byte_read(buf, dbg_file_off + 4)
-if d_ver != 4
-    say "FAIL: Expected DWARF Version 4, got: " + str(d_ver)
+if d_ver != 4 and d_ver != 5
+    say "FAIL: Expected DWARF Version 4 or 5, got: " + str(d_ver)
     exit(1)
 
-min_inst = mem_byte_read(buf, dbg_file_off + 10)
+min_off = 10
+op_off = 15
+if d_ver >= 5
+    min_off = 12
+    op_off = 17
+
+min_inst = mem_byte_read(buf, dbg_file_off + min_off)
 if min_inst != 1
     say "FAIL: Expected min_inst_len == 1, got: " + str(min_inst)
     exit(1)
 
-op_base = mem_byte_read(buf, dbg_file_off + 15)
+op_base = mem_byte_read(buf, dbg_file_off + op_off)
 if op_base != 13
     say "FAIL: Expected opcode_base == 13, got: " + str(op_base)
     exit(1)
 
-say "   DWARF v4 Line Matrix Header validated (ver 4, opcode_base 13, min_inst 1)"
+say "   DWARF v" + str(d_ver) + " Line Matrix Header validated (ver " + str(d_ver) + ", opcode_base 13, min_inst 1)"
 
 syscall(11, buf, 65536, 0, 0, 0, 0) // munmap
 

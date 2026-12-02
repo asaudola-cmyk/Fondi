@@ -666,6 +666,55 @@ end
 fn kavach_check_caps_node kv fn_name caller_caps node fn_caps_map fn_enforced_map
   if node == 0 or is_str(node) == 1 return 0 end
   k = node.kind
+  if k == "PerformExpr"
+    eff_nm = node.name
+    if eff_nm != "" and kavach_caps_contains(caller_caps, eff_nm) == 0
+      kavach_record_cap_error(kv, fn_name, eff_nm, "perform " + eff_nm + "." + node.op)
+    end
+    if node.args != 0
+      ai_p = 0
+      while ai_p < node.args.len()
+        kavach_check_caps_node(kv, fn_name, caller_caps, node.args[ai_p], fn_caps_map, fn_enforced_map)
+        ai_p = ai_p + 1
+      end
+    end
+    return 0
+  end
+  if k == "HandleStmt"
+    inner_caps = list()
+    if caller_caps != 0
+      ci_h = 0
+      while ci_h < caller_caps.len()
+        push(inner_caps, caller_caps[ci_h])
+        ci_h = ci_h + 1
+      end
+    end
+    if node.elements != 0
+      ei_h = 0
+      while ei_h < node.elements.len()
+        heff = node.elements[ei_h]
+        if is_str(heff) == 1 and heff != "" and kavach_caps_contains(inner_caps, heff) == 0
+          push(inner_caps, heff)
+        end
+        ei_h = ei_h + 1
+      end
+    end
+    if node.body != 0
+      bi_h = 0
+      while bi_h < node.body.len()
+        kavach_check_caps_node(kv, fn_name, inner_caps, node.body[bi_h], fn_caps_map, fn_enforced_map)
+        bi_h = bi_h + 1
+      end
+    end
+    if node.else_body != 0
+      eli_h = 0
+      while eli_h < node.else_body.len()
+        kavach_check_caps_node(kv, fn_name, caller_caps, node.else_body[eli_h], fn_caps_map, fn_enforced_map)
+        eli_h = eli_h + 1
+      end
+    end
+    return 0
+  end
   if k == "Call" or k == "CallExpr" or node.tag == AST_TAG_CALL()
     cn = node.name
     if cn == "" and node.func != 0

@@ -357,3 +357,236 @@ fn verilog_synth_gemm_tile mod_name tile_dim data_width
     code = code + "endmodule\n"
     return code
 
+fn _verilog_ssa_val_expr(val) {
+    if val == 0 { return "64'd0" }
+    if val.kind == 2 or val.val_kind == 2 {
+        cv = val.const_val
+        if cv < 0 {
+            return "-64'sd" + str(0 - cv)
+        }
+        return "64'd" + str(cv)
+    }
+    if val.kind == 3 or val.val_kind == 3 {
+        return "in_arg"
+    }
+    vn = val.id
+    if len(vn) > 1 and char_at(vn, 0) == "%" {
+        vn = str_sub(vn, 1, len(vn))
+    }
+    clean = ""
+    i = 0
+    while i < len(vn) {
+        ch = char_at(vn, i)
+        o = ord(ch)
+        if (o >= 48 and o <= 57) or (o >= 65 and o <= 90) or (o >= 97 and o <= 122) or o == 95 {
+            clean = clean + ch
+        } else {
+            clean = clean + "_"
+        }
+        i = i + 1
+    }
+    if len(clean) == 0 { return "64'd0" }
+    return "v_" + clean
+}
+
+fn verilog_synth_compile_ssa_module(ssa_mod, file_path) {
+    // WHY: Unified Dataflow-to-Verilog RTL compiler lowering optimized SSA IR functions
+    // and basic-block CFGs directly into synthesizable IEEE 1364-2001 synchronous state machines.
+    res = verilog_synth_result_new()
+    mod_name = verilog_synth_extract_module_name(file_path)
+    res.vs_module_name = mod_name
+    if ssa_mod == 0 or ssa_mod.functions.len() == 0 {
+        return res
+    }
+
+    target_fn = ssa_mod.functions[0]
+    fi = 0
+    while fi < ssa_mod.functions.len() {
+        cand_f = ssa_mod.functions[fi]
+        if cand_f.name == "main" or cand_f.name == "fondi_main" {
+            target_fn = cand_f
+            break
+        }
+        fi = fi + 1
+    }
+    if target_fn == 0 or target_fn.blocks.len() == 0 {
+        return res
+    }
+
+    code = "// ==============================================================================\n"
+    code = code + "// FONDI UNIFIED SSA-TO-VERILOG RTL SYNTHESIS (IEEE 1364-2001)\n"
+    code = code + "// Module: " + mod_name + " (lowered from SSA fn `" + target_fn.name + "`)\n"
+    code = code + "// Generated from: " + file_path + "\n"
+    code = code + "// ==============================================================================\n\n"
+    code = code + "`timescale 1ns / 1ps\n\n"
+    code = code + "module " + mod_name + " (\n"
+    code = code + "  input wire clk,\n"
+    code = code + "  input wire rst_n,\n"
+    code = code + "  input wire start,\n"
+    code = code + "  input wire [63:0] in_arg,\n"
+    code = code + "  output reg ready,\n"
+    code = code + "  output reg done,\n"
+    code = code + "  output reg [63:0] result_out\n"
+    code = code + ");\n\n"
+
+    nb = target_fn.blocks.len()
+    code = code + "  localparam [15:0] ST_IDLE = 16'd0;\n"
+    bb_idx_map = dict()
+    bi = 0
+    while bi < nb {
+        bb = target_fn.blocks[bi]
+        bb_idx_map[bb.label] = bi + 1
+        code = code + "  localparam [15:0] ST_BB_" + str(bi) + " = 16'd" + str(bi + 1) + "; // " + bb.label + "\n"
+        bi = bi + 1
+    }
+    st_done = nb + 1
+    code = code + "  localparam [15:0] ST_DONE = 16'd" + str(st_done) + ";\n\n"
+    code = code + "  reg [15:0] state;\n"
+
+    declared_regs = dict()
+    reg_names = list()
+    bi = 0
+    while bi < nb {
+        bb = target_fn.blocks[bi]
+        ii = 0
+        while ii < bb.instructions.len() {
+            inst = bb.instructions[ii]
+            if inst.is_dead == 0 and inst.result != 0 {
+                rn = _verilog_ssa_val_expr(inst.result)
+                if len(rn) > 2 and str_sub(rn, 0, 2) == "v_" and has_key(declared_regs, rn) == 0 {
+                    declared_regs[rn] = 1
+                    push(reg_names, rn)
+                }
+            }
+            ii = ii + 1
+        }
+        bi = bi + 1
+    }
+    ri = 0
+    while ri < reg_names.len() {
+        code = code + "  reg [63:0] " + reg_names[ri] + ";\n"
+        ri = ri + 1
+    }
+    code = code + "\n  always @(posedge clk or negedge rst_n) begin\n"
+    code = code + "    if (!rst_n) begin\n"
+    code = code + "      state      <= ST_IDLE;\n"
+    code = code + "      ready      <= 1'b1;\n"
+    code = code + "      done       <= 1'b0;\n"
+    code = code + "      result_out <= 64'd0;\n"
+    ri = 0
+    while ri < reg_names.len() {
+        code = code + "      " + reg_names[ri] + " <= 64'd0;\n"
+        ri = ri + 1
+    }
+    code = code + "    end else begin\n"
+    code = code + "      case (state)\n"
+    code = code + "        ST_IDLE: begin\n"
+    code = code + "          done <= 1'b0;\n"
+    code = code + "          ready <= 1'b1;\n"
+    code = code + "          if (start) begin\n"
+    code = code + "            ready <= 1'b0;\n"
+    code = code + "            state <= ST_BB_0;\n"
+    code = code + "          end\n"
+    code = code + "        end\n"
+
+    bi = 0
+    while bi < nb {
+        bb = target_fn.blocks[bi]
+        code = code + "        ST_BB_" + str(bi) + ": begin\n"
+        saw_term = 0
+        ii = 0
+        while ii < bb.instructions.len() {
+            inst = bb.instructions[ii]
+            if inst.is_dead == 0 {
+                iop = inst.op
+                dst_s = _verilog_ssa_val_expr(inst.result)
+                ops = inst.operands
+                if iop == 4 and ops.len() >= 2 {
+                    code = code + "          " + dst_s + " <= " + _verilog_ssa_val_expr(ops[0]) + " + " + _verilog_ssa_val_expr(ops[1]) + ";\n"
+                } elif iop == 5 and ops.len() >= 2 {
+                    code = code + "          " + dst_s + " <= " + _verilog_ssa_val_expr(ops[0]) + " - " + _verilog_ssa_val_expr(ops[1]) + ";\n"
+                } elif iop == 6 and ops.len() >= 2 {
+                    code = code + "          " + dst_s + " <= " + _verilog_ssa_val_expr(ops[0]) + " * " + _verilog_ssa_val_expr(ops[1]) + ";\n"
+                } elif iop == 10 and ops.len() >= 2 {
+                    code = code + "          " + dst_s + " <= " + _verilog_ssa_val_expr(ops[0]) + " << " + _verilog_ssa_val_expr(ops[1]) + ";\n"
+                } elif iop == 11 and ops.len() >= 2 {
+                    code = code + "          " + dst_s + " <= " + _verilog_ssa_val_expr(ops[0]) + " >> " + _verilog_ssa_val_expr(ops[1]) + ";\n"
+                } elif iop == 12 and ops.len() >= 2 {
+                    code = code + "          " + dst_s + " <= " + _verilog_ssa_val_expr(ops[0]) + " & " + _verilog_ssa_val_expr(ops[1]) + ";\n"
+                } elif iop == 13 and ops.len() >= 2 {
+                    code = code + "          " + dst_s + " <= " + _verilog_ssa_val_expr(ops[0]) + " | " + _verilog_ssa_val_expr(ops[1]) + ";\n"
+                } elif iop == 14 and ops.len() >= 2 {
+                    code = code + "          " + dst_s + " <= " + _verilog_ssa_val_expr(ops[0]) + " ^ " + _verilog_ssa_val_expr(ops[1]) + ";\n"
+                } elif iop == 9 and ops.len() >= 1 {
+                    code = code + "          " + dst_s + " <= 64'd0 - " + _verilog_ssa_val_expr(ops[0]) + ";\n"
+                } elif iop == 50 and ops.len() >= 1 {
+                    code = code + "          " + dst_s + " <= " + _verilog_ssa_val_expr(ops[0]) + ";\n"
+                } elif iop == 15 and ops.len() >= 2 {
+                    a_s = _verilog_ssa_val_expr(ops[0])
+                    b_s = _verilog_ssa_val_expr(ops[1])
+                    pr = inst.extra_int
+                    cmp_e = a_s + " == " + b_s
+                    if pr == 2 { cmp_e = a_s + " != " + b_s
+                    } elif pr == 3 { cmp_e = "$signed(" + a_s + ") < $signed(" + b_s + ")"
+                    } elif pr == 4 { cmp_e = "$signed(" + a_s + ") <= $signed(" + b_s + ")"
+                    } elif pr == 5 { cmp_e = "$signed(" + a_s + ") > $signed(" + b_s + ")"
+                    } elif pr == 6 { cmp_e = "$signed(" + a_s + ") >= $signed(" + b_s + ")"
+                    } elif pr == 7 { cmp_e = a_s + " < " + b_s
+                    } elif pr == 8 { cmp_e = a_s + " <= " + b_s
+                    } elif pr == 9 { cmp_e = a_s + " > " + b_s
+                    } elif pr == 10 { cmp_e = a_s + " >= " + b_s }
+                    code = code + "          " + dst_s + " <= (" + cmp_e + ") ? 64'd1 : 64'd0;\n"
+                } elif iop == 16 and ops.len() >= 1 and inst.extra_list.len() >= 2 {
+                    c_s = _verilog_ssa_val_expr(ops[0])
+                    t_lbl = inst.extra_list[0]
+                    f_lbl = inst.extra_list[1]
+                    t_st = "ST_DONE"
+                    f_st = "ST_DONE"
+                    if has_key(bb_idx_map, t_lbl) == 1 { t_st = "ST_BB_" + str(bb_idx_map[t_lbl] - 1) }
+                    if has_key(bb_idx_map, f_lbl) == 1 { f_st = "ST_BB_" + str(bb_idx_map[f_lbl] - 1) }
+                    code = code + "          state <= (" + c_s + " != 64'd0) ? " + t_st + " : " + f_st + ";\n"
+                    saw_term = 1
+                } elif iop == 17 {
+                    j_lbl = inst.extra_str
+                    j_st = "ST_DONE"
+                    if has_key(bb_idx_map, j_lbl) == 1 { j_st = "ST_BB_" + str(bb_idx_map[j_lbl] - 1) }
+                    code = code + "          state <= " + j_st + ";\n"
+                    saw_term = 1
+                } elif iop == 18 {
+                    if ops.len() >= 1 {
+                        code = code + "          result_out <= " + _verilog_ssa_val_expr(ops[0]) + ";\n"
+                    }
+                    code = code + "          done <= 1'b1;\n"
+                    code = code + "          state <= ST_DONE;\n"
+                    saw_term = 1
+                }
+            }
+            ii = ii + 1
+        }
+        if saw_term == 0 {
+            if bi + 1 < nb {
+                code = code + "          state <= ST_BB_" + str(bi + 1) + ";\n"
+            } else {
+                code = code + "          done <= 1'b1;\n          state <= ST_DONE;\n"
+            }
+        }
+        code = code + "        end\n"
+        bi = bi + 1
+    }
+
+    code = code + "        ST_DONE: begin\n"
+    code = code + "          done <= 1'b1;\n"
+    code = code + "          ready <= 1'b0;\n"
+    code = code + "          if (!start) state <= ST_IDLE;\n"
+    code = code + "        end\n"
+    code = code + "      endcase\n"
+    code = code + "    end\n"
+    code = code + "  end\n\n"
+    code = code + "endmodule\n"
+
+    res.vs_verilog_code = code
+    res.vs_code_bytes = len(code)
+    res.vs_success = 1
+    return res
+}
+

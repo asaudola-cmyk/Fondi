@@ -48,17 +48,28 @@ fn gc_pool_has pool reg_id
     end
     return 0
 
+fn gc_uf_find parents x
+    cur = x
+    while get(parents, cur) != cur
+        p = get(parents, cur)
+        gp = get(parents, p)
+        list_set(parents, cur, gp)
+        cur = p
+    end
+    return cur
+end
+
 fn gc_collect_copy_partners fn_obj vreg_to_idx n_iv adj caller_cnt callee_cnt intervals
-    // WHY: Conservative Briggs move-hint collector for OP_PHI (%res = phi [%v0, %v1, ...])
-    // pairs: merges register preference hints only when non-interfering, ABI-compatible,
-    // and combined active neighbors are fewer than K_lim.
-    partners = list()
+    // WHY: Multi-partner Briggs move-coalescing union-find collector for OP_PHI and OP_COPY:
+    // merges register preference groups across copy chains when non-interfering, ABI-compatible,
+    // and combined active interference degree stays below K_lim.
+    coal_parent = list()
     pi = 0
     while pi < n_iv
-        push(partners, 0 - 1)
+        push(coal_parent, pi)
         pi = pi + 1
     end
-    if fn_obj == 0 return partners end
+    if fn_obj == 0 return coal_parent end
     total_k = caller_cnt + callee_cnt
     bi = 0
     while bi < fn_obj.blocks.len()
@@ -66,40 +77,82 @@ fn gc_collect_copy_partners fn_obj vreg_to_idx n_iv adj caller_cnt callee_cnt in
         ii = 0
         while ii < bb.instructions.len()
             inst = get(bb.instructions, ii)
-            if inst != 0 and inst.is_dead == 0 and inst.op == OP_PHI and inst.result != 0 and len(inst.operands) >= 1 and has_key(vreg_to_idx, inst.result.id) == 1
-                u = vreg_to_idx[inst.result.id]
+            if inst != 0 and inst.is_dead == 0 and (inst.op == OP_PHI or inst.op == OP_COPY) and inst.result != 0 and len(inst.operands) >= 1 and has_key(vreg_to_idx, inst.result.id) == 1
+                u0 = vreg_to_idx[inst.result.id]
                 oi = 0
                 while oi < len(inst.operands)
                     src_v = get(inst.operands, oi)
                     if src_v != 0 and has_key(vreg_to_idx, src_v.id) == 1
-                        v = vreg_to_idx[src_v.id]
-                        if u != v and u >= 0 and u < n_iv and v >= 0 and v < n_iv
-                            row_u = get(adj, u)
-                            if get(row_u, v) == 0 and get(partners, u) < 0 and get(partners, v) < 0
-                                iv_u = get(intervals, u)
-                                iv_v = get(intervals, v)
-                                k_lim = total_k
-                                abi_ok = 1
-                                if iv_u.spans_call == 1 or iv_v.spans_call == 1
-                                    k_lim = callee_cnt
-                                    if iv_u.spans_call != iv_v.spans_call and callee_cnt == 0
-                                        abi_ok = 0
+                        v0 = vreg_to_idx[src_v.id]
+                        ru = gc_uf_find(coal_parent, u0)
+                        rv = gc_uf_find(coal_parent, v0)
+                        if ru != rv and u0 >= 0 and u0 < n_iv and v0 >= 0 and v0 < n_iv
+                            // Reject if any member of ru interferes with any member of rv, or find combined neighbors
+                            interferes = 0
+                            any_calls = 0
+                            m1 = 0
+                            while m1 < n_iv and interferes == 0
+                                if gc_uf_find(coal_parent, m1) == ru
+                                    iv1 = get(intervals, m1)
+                                    if iv1.spans_call == 1 any_calls = 1 end
+                                    row1 = get(adj, m1)
+                                    m2 = 0
+                                    while m2 < n_iv
+                                        if gc_uf_find(coal_parent, m2) == rv
+                                            if get(row1, m2) == 1
+                                                interferes = 1
+                                                break
+                                            end
+                                        end
+                                        m2 = m2 + 1
                                     end
                                 end
-                                if abi_ok == 1 and k_lim > 0
-                                    row_v = get(adj, v)
+                                m1 = m1 + 1
+                            end
+                            m2b = 0
+                            while m2b < n_iv and any_calls == 0
+                                if gc_uf_find(coal_parent, m2b) == rv
+                                    if get(intervals, m2b).spans_call == 1
+                                        any_calls = 1
+                                        break
+                                    end
+                                end
+                                m2b = m2b + 1
+                            end
+                            if interferes == 0
+                                k_lim = total_k
+                                if any_calls == 1
+                                    k_lim = callee_cnt
+                                end
+                                if k_lim > 0
                                     sig_deg = 0
                                     wi = 0
                                     while wi < n_iv
-                                        if wi != u and wi != v and (get(row_u, wi) == 1 or get(row_v, wi) == 1)
-                                            sig_deg = sig_deg + 1
+                                        rw = gc_uf_find(coal_parent, wi)
+                                        if rw != ru and rw != rv
+                                            has_e = 0
+                                            row_w = get(adj, wi)
+                                            mi = 0
+                                            while mi < n_iv
+                                                rm = gc_uf_find(coal_parent, mi)
+                                                if (rm == ru or rm == rv) and get(row_w, mi) == 1
+                                                    has_e = 1
+                                                    break
+                                                end
+                                                mi = mi + 1
+                                            end
+                                            if has_e == 1
+                                                sig_deg = sig_deg + 1
+                                            end
                                         end
                                         wi = wi + 1
                                     end
                                     if sig_deg < k_lim
-                                        list_set(partners, u, v)
-                                        list_set(partners, v, u)
-                                        break
+                                        if ru < rv
+                                            list_set(coal_parent, rv, ru)
+                                        else
+                                            list_set(coal_parent, ru, rv)
+                                        end
                                     end
                                 end
                             end
@@ -112,7 +165,7 @@ fn gc_collect_copy_partners fn_obj vreg_to_idx n_iv adj caller_cnt callee_cnt in
         end
         bi = bi + 1
     end
-    return partners
+    return coal_parent
 
 fn graph_color_allocate_function fn_obj caller_regs callee_regs word_size
     // WHY: Chaitin-Briggs Coalescing Graph-Coloring register allocator (-O2/-O3).
@@ -240,40 +293,47 @@ fn graph_color_allocate_function fn_obj caller_regs callee_regs word_size
         end
     end
 
-    // 4. Select Phase: pop stack & assign lowest-cost legal physical register (with coalesced bias)
+    // 4. Select Phase: pop stack & assign lowest-cost legal physical register (with coalesced bias & spill slot coloring)
     used_callee = list()
     spill_count = 0
     spill_offset = 0 - word_size
+    spill_slot_offs = list()
+    spill_slot_nodes = list()
     while select_stack.len() > 0
         node = list_pop(select_stack)
         iv_n = get(intervals, node)
         row_n = get(adj, node)
         chosen = 0 - 1
 
-        // Helper bias check: if coalesced partner already colored with an ABI-legal free reg, reuse it!
-        pt = get(partners, node)
-        if pt >= 0
-            pt_reg = get(assigned, pt)
-            if pt_reg >= 0
-                pt_abi_ok = 1
-                if iv_n.spans_call == 1 and gc_pool_has(callee_regs, pt_reg) == 0
-                    pt_abi_ok = 0
-                end
-                if pt_abi_ok == 1
-                    conflict = 0
-                    ci = 0
-                    while ci < n_iv
-                        if get(row_n, ci) == 1 and get(assigned, ci) == pt_reg
-                            conflict = 1
+        // Helper bias check: if any member of node's coalescing group already has an ABI-legal free reg, reuse it!
+        node_root = gc_uf_find(partners, node)
+        pt = 0
+        while pt < n_iv
+            if pt != node and gc_uf_find(partners, pt) == node_root
+                pt_reg = get(assigned, pt)
+                if pt_reg >= 0
+                    pt_abi_ok = 1
+                    if iv_n.spans_call == 1 and gc_pool_has(callee_regs, pt_reg) == 0
+                        pt_abi_ok = 0
+                    end
+                    if pt_abi_ok == 1
+                        conflict = 0
+                        ci = 0
+                        while ci < n_iv
+                            if get(row_n, ci) == 1 and get(assigned, ci) == pt_reg
+                                conflict = 1
+                                break
+                            end
+                            ci = ci + 1
+                        end
+                        if conflict == 0
+                            chosen = pt_reg
                             break
                         end
-                        ci = ci + 1
-                    end
-                    if conflict == 0
-                        chosen = pt_reg
                     end
                 end
             end
+            pt = pt + 1
         end
 
         // Non-call-spanning nodes prefer caller-saved registers first
@@ -329,10 +389,39 @@ fn graph_color_allocate_function fn_obj caller_regs callee_regs word_size
                 push(used_callee, chosen)
             end
         else
+            // Graph-colored stack spill slot reuse: share slot if zero interference with current occupants!
+            reused_slot = 0
+            s_idx = 0
+            while s_idx < spill_slot_offs.len()
+                occ = get(spill_slot_nodes, s_idx)
+                s_conf = 0
+                oi_s = 0
+                while oi_s < occ.len()
+                    if get(row_n, get(occ, oi_s)) == 1
+                        s_conf = 1
+                        break
+                    end
+                    oi_s = oi_s + 1
+                end
+                if s_conf == 0
+                    reused_slot = get(spill_slot_offs, s_idx)
+                    push(occ, node)
+                    break
+                end
+                s_idx = s_idx + 1
+            end
             iv_n.assigned_reg = 0 - 1
             iv_n.is_spilled = 1
-            iv_n.spill_slot = spill_offset
-            spill_offset = spill_offset - word_size
+            if reused_slot != 0
+                iv_n.spill_slot = reused_slot
+            else
+                iv_n.spill_slot = spill_offset
+                push(spill_slot_offs, spill_offset)
+                new_occ = list()
+                push(new_occ, node)
+                push(spill_slot_nodes, new_occ)
+                spill_offset = spill_offset - word_size
+            end
             spill_count = spill_count + 1
         end
     end

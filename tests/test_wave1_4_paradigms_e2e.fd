@@ -1,0 +1,78 @@
+//============================================================================
+// Fondi 0.0.01 Test Suite: Waves 1-4 Integrated End-to-End Parity
+// (SSA + E-Graph + FDF1 Cache + Kshetra Zone/@linear + Stambha SoA Auto-SIMD)
+// File: tests/test_wave1_4_paradigms_e2e.fd
+//============================================================================
+
+@linear
+struct LinearToken {
+    tag: i64
+}
+
+table MetricRow {
+    weight: i64
+    score: i64
+}
+
+fn e2e_assert(cond: i64, msg: str) -> i64 uses [Io] {
+    if cond == 0 {
+        say "FAIL: " + msg
+        exit(1)
+    }
+    return 1
+}
+
+fn consume_linear(t: LinearToken) -> i64 {
+    res = t.tag * 3
+    move(t)
+    return res
+}
+
+fn compute_weighted_sum(tbl: MetricRow) -> i64 {
+    n = tbl.len
+    acc = 0
+    i = 0
+    while i < n {
+        acc = acc + MetricRow_get_weight(tbl, i) + MetricRow_get_score(tbl, i)
+        i = i + 1
+    }
+    return acc
+}
+
+fn algebraic_fold(x: i64) -> i64 {
+    // E-Graph identities: (x + 0) * 1 + (x ^ x) == x
+    return ((x + 0) * 1) + (x ^ x)
+}
+
+fn main() -> i64 uses [Io, Memory] {
+    // 1. E-Graph + SSA identity optimization
+    e2e_assert(algebraic_fold(42) == 42, "E-Graph algebraic identity preserves 42")
+
+    // 2. Kshetra scoped zone reset + @linear ownership consume
+    zone_sum = 0
+    zone scratch {
+        zs = [11, 22, 33]
+        zone_sum = zs[0] + zs[1] + zs[2]
+    }
+    e2e_assert(zone_sum == 66, "Kshetra zone computation == 66")
+
+    tok = LinearToken()
+    tok.tag = 7
+    e2e_assert(consume_linear(tok) == 21, "@linear struct consumed cleanly == 21")
+
+    // 3. Stambha 64B cache-line-aligned SoA table + Auto-SIMD eligible reduction
+    tbl = MetricRow_new(16)
+    e2e_assert((tbl.__slab_ptr % 64) == 0, "Stambha slab_ptr strictly 64-byte aligned")
+    i = 0
+    while i < 8 {
+        MetricRow_push(tbl, i, i * 2)
+        i = i + 1
+    }
+    wsum = compute_weighted_sum(tbl)
+    MetricRow_free(tbl)
+    // sum(i + 2*i for i in 0..7) = 3 * 28 = 84
+    e2e_assert(wsum == 84, "Stambha SoA reduction == 84")
+
+    say "PASS: test_wave1_4_paradigms_e2e"
+    return 0
+}

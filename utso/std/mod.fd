@@ -2,7 +2,7 @@
 //Fondi 0.0.01 Standard Library — Umbrella Module Index
 //Module: utso/std/mod.fd
 //============================================================================
-////WHY: Re-exports all 18 pure & capability-scoped Fondi 0.0.01 standard library
+////WHY: Re-exports all 20 pure & capability-scoped Fondi 0.0.01 standard library
 //modules cleanly under a single include (`include "utso/std/mod.fd"`).
 
 include "utso/std/silicon.fd"
@@ -13,8 +13,10 @@ include "utso/std/env.fd"
 include "utso/std/time.fd"
 include "utso/std/net.fd"
 include "utso/std/abi.fd"
+include "utso/std/effect.fd"
 include "utso/std/flow.fd"
 include "utso/std/ring_io.fd"
+include "utso/std/chaos.fd"
 include "utso/std/crypto.fd"
 include "utso/std/blake3.fd"
 include "utso/std/argon2id.fd"

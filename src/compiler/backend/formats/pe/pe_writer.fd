@@ -49,6 +49,7 @@ import "src/compiler/backend/formats/pe/coff_header.fd"
   pi_get_fattr_iat_rva: i64    // RVA of GetFileAttributesA slot
   pi_virtual_free_iat_rva: i64 // RVA of VirtualFree slot
   pi_get_command_line_iat_rva: i64 // RVA of GetCommandLineA slot
+  pi_ws2_iat_rva: i64          // RVA of WS2_32.dll IAT base (0 if unused)
 @end
 
 //============================================================================
@@ -114,92 +115,33 @@ import "src/compiler/backend/formats/pe/coff_header.fd"
 //============================================================================
 
 @fn pe_build_kernel32_idata(idata_rva)
-  // WHY: Constructs a Microsoft PE32+ .idata section for KERNEL32.DLL (12 imports, 450 bytes):
-  //   [0..39]:    Import Directory Table (40 bytes)
-  //   [40..143]:  ILT (12 thunks + null = 104 bytes)
-  //   [144..247]: IAT (12 thunks + null = 104 bytes)
-  //   [248..435]: 2-byte aligned Hint/Name entries
-  //   [436..449]: "KERNEL32.dll\0\0"
-  import_dir_rva = idata_rva
-  import_dir_size = 40
-  ilt_rva = idata_rva + 40
-  ilt_size = 104
-  iat_rva = idata_rva + 144
-  iat_size = 104
-
-  hint_exit_rva = idata_rva + 248
-  hint_getstd_rva = idata_rva + 262
-  hint_write_rva = idata_rva + 278
-  hint_valloc_rva = idata_rva + 290
-  hint_cfile_rva = idata_rva + 306
-  hint_rfile_rva = idata_rva + 320
-  hint_close_rva = idata_rva + 332
-  hint_tick64_rva = idata_rva + 346
-  hint_setfp_rva = idata_rva + 364
-  hint_gfattr_rva = idata_rva + 382
-  hint_vfree_rva = idata_rva + 404
-  hint_getcmd_rva = idata_rva + 418
-  dll_name_rva = idata_rva + 436
-
-  desc_k32 = ImageImportDescriptor()
-  desc_k32.iid_original_first_thunk = ilt_rva
-  desc_k32.iid_time_date_stamp = 0
-  desc_k32.iid_forwarder_chain = 0
-  desc_k32.iid_name_rva = dll_name_rva
-  desc_k32.iid_first_thunk = iat_rva
-  k32_bytes = pe_import_descriptor_serialize(desc_k32)
-
-  null_desc = pe_import_descriptor_null()
-  null_bytes = pe_import_descriptor_serialize(null_desc)
-
-  thunks = []
-  thunks = pe_concat(thunks, pe_pack_u64(hint_exit_rva))
-  thunks = pe_concat(thunks, pe_pack_u64(hint_getstd_rva))
-  thunks = pe_concat(thunks, pe_pack_u64(hint_write_rva))
-  thunks = pe_concat(thunks, pe_pack_u64(hint_valloc_rva))
-  thunks = pe_concat(thunks, pe_pack_u64(hint_cfile_rva))
-  thunks = pe_concat(thunks, pe_pack_u64(hint_rfile_rva))
-  thunks = pe_concat(thunks, pe_pack_u64(hint_close_rva))
-  thunks = pe_concat(thunks, pe_pack_u64(hint_tick64_rva))
-  thunks = pe_concat(thunks, pe_pack_u64(hint_setfp_rva))
-  thunks = pe_concat(thunks, pe_pack_u64(hint_gfattr_rva))
-  thunks = pe_concat(thunks, pe_pack_u64(hint_vfree_rva))
-  thunks = pe_concat(thunks, pe_pack_u64(hint_getcmd_rva))
-  thunks = pe_concat(thunks, pe_pack_u64(0))
-
-  hints_bytes = [
-    0, 0, 69, 120, 105, 116, 80, 114, 111, 99, 101, 115, 115, 0,
-    0, 0, 71, 101, 116, 83, 116, 100, 72, 97, 110, 100, 108, 101, 0, 0,
-    0, 0, 87, 114, 105, 116, 101, 70, 105, 108, 101, 0,
-    0, 0, 86, 105, 114, 116, 117, 97, 108, 65, 108, 108, 111, 99, 0, 0,
-    0, 0, 67, 114, 101, 97, 116, 101, 70, 105, 108, 101, 65, 0,
-    0, 0, 82, 101, 97, 100, 70, 105, 108, 101, 0, 0,
-    0, 0, 67, 108, 111, 115, 101, 72, 97, 110, 100, 108, 101, 0,
-    0, 0, 71, 101, 116, 84, 105, 99, 107, 67, 111, 117, 110, 116, 54, 52, 0, 0,
-    0, 0, 83, 101, 116, 70, 105, 108, 101, 80, 111, 105, 110, 116, 101, 114, 0, 0,
-    0, 0, 71, 101, 116, 70, 105, 108, 101, 65, 116, 116, 114, 105, 98, 117, 116, 101, 115, 65, 0, 0,
-    0, 0, 86, 105, 114, 116, 117, 97, 108, 70, 114, 101, 101, 0,
-    0, 0, 71, 101, 116, 67, 111, 109, 109, 97, 110, 100, 76, 105, 110, 101, 65, 0
+  // WHY: Constructs a multi-DLL Microsoft PE32+ .idata section containing:
+  //   1. KERNEL32.dll (19 APIs: exact 12 original slots +0..+88 preserved, plus +96..+144 for
+  //      CreateThread, WaitForSingleObject, IOCP async I/O, and LoadLibraryA/GetProcAddress)
+  //   2. WS2_32.dll (9 Winsock2 networking APIs at pi_ws2_iat_rva +0..+64)
+  k32_fns = [
+    "ExitProcess", "GetStdHandle", "WriteFile", "VirtualAlloc",
+    "CreateFileA", "ReadFile", "CloseHandle", "GetTickCount64",
+    "SetFilePointer", "GetFileAttributesA", "VirtualFree", "GetCommandLineA",
+    "CreateThread", "WaitForSingleObject", "CreateIoCompletionPort",
+    "GetQueuedCompletionStatus", "PostQueuedCompletionStatus", "LoadLibraryA", "GetProcAddress"
   ]
-
-  dll_bytes = [
-    75, 69, 82, 78, 69, 76, 51, 50, 46, 100, 108, 108, 0, 0
+  ws2_fns = [
+    "WSAStartup", "socket", "bind", "listen", "accept",
+    "connect", "send", "recv", "closesocket"
   ]
-
-  all_bytes = []
-  all_bytes = pe_concat(all_bytes, k32_bytes)
-  all_bytes = pe_concat(all_bytes, null_bytes)
-  all_bytes = pe_concat(all_bytes, thunks)
-  all_bytes = pe_concat(all_bytes, thunks)
-  all_bytes = pe_concat(all_bytes, hints_bytes)
-  all_bytes = pe_concat(all_bytes, dll_bytes)
+  specs = [["KERNEL32.dll", k32_fns], ["WS2_32.dll", ws2_fns]]
+  built = pe_build_multi_dll_idata(idata_rva, specs)
+  per_dll = built[5]
+  iat_rva = per_dll[0]
+  ws2_rva = per_dll[1]
 
   info = PeIdataInfo()
-  info.pi_idata_bytes = all_bytes
-  info.pi_import_dir_rva = import_dir_rva
-  info.pi_import_dir_size = import_dir_size
-  info.pi_iat_rva = iat_rva
-  info.pi_iat_size = iat_size
+  info.pi_idata_bytes = built[0]
+  info.pi_import_dir_rva = built[1]
+  info.pi_import_dir_size = built[2]
+  info.pi_iat_rva = built[3]
+  info.pi_iat_size = built[4]
   info.pi_exit_process_iat_rva = iat_rva + 0
   info.pi_get_std_handle_iat_rva = iat_rva + 8
   info.pi_write_file_iat_rva = iat_rva + 16
@@ -212,6 +154,7 @@ import "src/compiler/backend/formats/pe/coff_header.fd"
   info.pi_get_fattr_iat_rva = iat_rva + 72
   info.pi_virtual_free_iat_rva = iat_rva + 80
   info.pi_get_command_line_iat_rva = iat_rva + 88
+  info.pi_ws2_iat_rva = ws2_rva
   return info
 @end
 
@@ -319,11 +262,11 @@ import "src/compiler/backend/formats/pe/coff_header.fd"
 @end
 
 //============================================================================
-//5. WINDOWS X64 ENTRY BOOTSTRAP STUB + WIN32 KERNEL32 TRAMPOLINES (1920 BYTES)
+//5. WINDOWS X64 ENTRY BOOTSTRAP STUB + WIN32 MULTI-DLL TRAMPOLINES (4096 BYTES)
 //============================================================================
 
 @fn PE_WIN64_STUB_SIZE()
-  return 1920
+  return 4096
 @end
 
 @fn pe_emit_jmp_to(stub, target_off)
@@ -357,21 +300,18 @@ import "src/compiler/backend/formats/pe/coff_header.fd"
   return stub
 @end
 
-@fn pe_build_start_stub_with_data(main_entry_offset, exit_process_iat_rva, text_rva, win_rw_vaddr)
-  // WHY: Windows x64 entry stub + 12 native KERNEL32.dll Win64 ABI trampolines (exact 1920 bytes):
-  //   [0..63]      _start (+14 = ExitProcess exit point)
-  //   [64..191]    __win64_write_stdout
-  //   [192..319]   __win64_virtual_alloc
-  //   [320..447]   __win64_virtual_free
-  //   [448..575]   __win64_write_fd
-  //   [576..767]   __win64_open_file
-  //   [768..895]   __win64_read_fd
-  //   [896..1023]  __win64_close_fd
-  //   [1024..1151] __win64_clock_gettime
-  //   [1152..1279] __win64_lseek_fd
-  //   [1280..1407] __win64_access_file
-  //   [1408..1663] __win64_init_cmdline
-  //   [1664..1919] __win64_dyn_syscall
+@fn pe_emit_call_stub_slot(stub, target_off)
+  rel = target_off - (stub.len() + 5)
+  rb = pe_pack_u32(rel)
+  stub = stub.push(232)
+  stub = stub.push(rb[0]) stub = stub.push(rb[1]) stub = stub.push(rb[2]) stub = stub.push(rb[3])
+  return stub
+@end
+
+@fn pe_build_start_stub_with_data_ex(main_entry_offset, exit_process_iat_rva, ws2_iat_rva, text_rva, win_rw_vaddr)
+  // WHY: Windows x64 entry stub + 27 native KERNEL32.dll & WS2_32.dll Win64 ABI trampolines (exact 4096 bytes).
+  // Bytes [0..1919] remain bit-exact for the 12 core KERNEL32 trampolines; [1920..4095] add
+  // Winsock2 (WSAStartup/socket/bind/listen/accept/connect/send/recv/closesocket), Win32 Threads, IOCP, and LoadLibraryA/GetProcAddress.
   stub_total = PE_WIN64_STUB_SIZE()
   stub = []
   // 1. [0..63] _start
@@ -571,11 +511,201 @@ import "src/compiler/backend/formats/pe/coff_header.fd"
   stub = pe_concat(stub, [61, 228, 0, 0, 0, 117, 5])
   stub = pe_emit_jmp_to(stub, 1024)
   stub = pe_concat(stub, [72, 199, 192, 218, 255, 255, 255, 195])
+  @while stub.len() < 1920
+    stub = stub.push(144)
+  @end
+
+  // 13. [1920..2047] __win64_wsa_ensure (lazy WSAStartup(0x0202, win_rw_vaddr+264) guarded by win_rw_vaddr+256)
+  stub = pe_emit_win64_save_regs(stub, 48)
+  @if ws2_iat_rva > 0 && win_rw_vaddr > 0
+    stub = pe_concat(stub, [72, 184])
+    stub = pe_concat(stub, pe_pack_u64(win_rw_vaddr))
+    // cmp qword [rax+256], 0 -> jne +29 (skip WSAStartup); else set [rax+256]=1, ecx=0x0202, rdx=rax+264, call WSAStartup
+    stub = pe_concat(stub, [72, 131, 184, 0, 1, 0, 0, 0, 117, 29, 72, 199, 128, 0, 1, 0, 0, 1, 0, 0, 0, 185, 2, 2, 0, 0, 72, 141, 144, 8, 1, 0, 0])
+    stub = pe_emit_win64_iat_call(stub, ws2_iat_rva + 0, text_rva)
+    stub = pe_concat(stub, [235, 2, 49, 192])
+  @else
+    stub = pe_concat(stub, [49, 192])
+  @end
+  stub = pe_emit_win64_restore_ret(stub, 48)
+  @while stub.len() < 2048
+    stub = stub.push(144)
+  @end
+
+  // 14. [2048..2175] __win64_socket (rdi=af, rsi=type, rdx=proto)
+  stub = pe_emit_win64_save_regs(stub, 48)
+  @if ws2_iat_rva > 0
+    stub = pe_emit_call_stub_slot(stub, 1920)
+    stub = pe_concat(stub, [72, 139, 77, 56, 72, 139, 85, 48, 76, 139, 69, 40])
+    stub = pe_emit_win64_iat_call(stub, ws2_iat_rva + 8, text_rva)
+  @else
+    stub = pe_concat(stub, [72, 199, 192, 255, 255, 255, 255])
+  @end
+  stub = pe_emit_win64_restore_ret(stub, 48)
+  @while stub.len() < 2176
+    stub = stub.push(144)
+  @end
+
+  // 15. [2176..2303] __win64_bind (rdi=s, rsi=addr, rdx=namelen)
+  stub = pe_emit_win64_save_regs(stub, 48)
+  @if ws2_iat_rva > 0
+    stub = pe_concat(stub, [72, 137, 249, 73, 137, 208, 72, 137, 242])
+    stub = pe_emit_win64_iat_call(stub, ws2_iat_rva + 16, text_rva)
+  @else
+    stub = pe_concat(stub, [72, 199, 192, 255, 255, 255, 255])
+  @end
+  stub = pe_emit_win64_restore_ret(stub, 48)
+  @while stub.len() < 2304
+    stub = stub.push(144)
+  @end
+
+  // 16. [2304..2431] __win64_listen (rdi=s, rsi=backlog)
+  stub = pe_emit_win64_save_regs(stub, 48)
+  @if ws2_iat_rva > 0
+    stub = pe_concat(stub, [72, 137, 249, 72, 137, 242])
+    stub = pe_emit_win64_iat_call(stub, ws2_iat_rva + 24, text_rva)
+  @else
+    stub = pe_concat(stub, [72, 199, 192, 255, 255, 255, 255])
+  @end
+  stub = pe_emit_win64_restore_ret(stub, 48)
+  @while stub.len() < 2432
+    stub = stub.push(144)
+  @end
+
+  // 17. [2432..2559] __win64_accept (rdi=s, rsi=addr, rdx=addrlen_ptr)
+  stub = pe_emit_win64_save_regs(stub, 48)
+  @if ws2_iat_rva > 0
+    stub = pe_concat(stub, [72, 137, 249, 73, 137, 208, 72, 137, 242])
+    stub = pe_emit_win64_iat_call(stub, ws2_iat_rva + 32, text_rva)
+  @else
+    stub = pe_concat(stub, [72, 199, 192, 255, 255, 255, 255])
+  @end
+  stub = pe_emit_win64_restore_ret(stub, 48)
+  @while stub.len() < 2560
+    stub = stub.push(144)
+  @end
+
+  // 18. [2560..2687] __win64_connect (rdi=s, rsi=addr, rdx=namelen)
+  stub = pe_emit_win64_save_regs(stub, 48)
+  @if ws2_iat_rva > 0
+    stub = pe_emit_call_stub_slot(stub, 1920)
+    stub = pe_concat(stub, [72, 139, 77, 56, 72, 139, 85, 48, 76, 139, 69, 40])
+    stub = pe_emit_win64_iat_call(stub, ws2_iat_rva + 40, text_rva)
+  @else
+    stub = pe_concat(stub, [72, 199, 192, 255, 255, 255, 255])
+  @end
+  stub = pe_emit_win64_restore_ret(stub, 48)
+  @while stub.len() < 2688
+    stub = stub.push(144)
+  @end
+
+  // 19. [2688..2815] __win64_send (rdi=s, rsi=buf, rdx=len, rcx=flags)
+  stub = pe_emit_win64_save_regs(stub, 48)
+  @if ws2_iat_rva > 0
+    stub = pe_concat(stub, [73, 137, 201, 72, 137, 249, 73, 137, 208, 72, 137, 242])
+    stub = pe_emit_win64_iat_call(stub, ws2_iat_rva + 48, text_rva)
+  @else
+    stub = pe_concat(stub, [72, 199, 192, 255, 255, 255, 255])
+  @end
+  stub = pe_emit_win64_restore_ret(stub, 48)
+  @while stub.len() < 2816
+    stub = stub.push(144)
+  @end
+
+  // 20. [2816..2943] __win64_recv (rdi=s, rsi=buf, rdx=len, rcx=flags)
+  stub = pe_emit_win64_save_regs(stub, 48)
+  @if ws2_iat_rva > 0
+    stub = pe_concat(stub, [73, 137, 201, 72, 137, 249, 73, 137, 208, 72, 137, 242])
+    stub = pe_emit_win64_iat_call(stub, ws2_iat_rva + 56, text_rva)
+  @else
+    stub = pe_concat(stub, [72, 199, 192, 255, 255, 255, 255])
+  @end
+  stub = pe_emit_win64_restore_ret(stub, 48)
+  @while stub.len() < 2944
+    stub = stub.push(144)
+  @end
+
+  // 21. [2944..3071] __win64_closesocket (rdi=s)
+  stub = pe_emit_win64_save_regs(stub, 48)
+  @if ws2_iat_rva > 0
+    stub = pe_concat(stub, [72, 137, 249])
+    stub = pe_emit_win64_iat_call(stub, ws2_iat_rva + 64, text_rva)
+  @else
+    stub = pe_concat(stub, [72, 199, 192, 255, 255, 255, 255])
+  @end
+  stub = pe_emit_win64_restore_ret(stub, 48)
+  @while stub.len() < 3072
+    stub = stub.push(144)
+  @end
+
+  // 22. [3072..3199] __win64_create_thread (rdi=start_fn, rsi=param) -> KERNEL32.CreateThread (+96)
+  stub = pe_emit_win64_save_regs(stub, 64)
+  stub = pe_concat(stub, [49, 201, 49, 210, 73, 137, 248, 73, 137, 241, 49, 192, 72, 137, 68, 36, 32, 72, 137, 68, 36, 40])
+  stub = pe_emit_win64_iat_call(stub, exit_process_iat_rva + 96, text_rva)
+  stub = pe_emit_win64_restore_ret(stub, 64)
+  @while stub.len() < 3200
+    stub = stub.push(144)
+  @end
+
+  // 23. [3200..3327] __win64_wait_single (rdi=handle, rsi=ms) -> KERNEL32.WaitForSingleObject (+104)
+  stub = pe_emit_win64_save_regs(stub, 48)
+  stub = pe_concat(stub, [72, 137, 249, 137, 242])
+  stub = pe_emit_win64_iat_call(stub, exit_process_iat_rva + 104, text_rva)
+  stub = pe_emit_win64_restore_ret(stub, 48)
+  @while stub.len() < 3328
+    stub = stub.push(144)
+  @end
+
+  // 24. [3328..3455] __win64_iocp_create (rdi=file, rsi=existing, rdx=key, rcx=threads) -> +112
+  stub = pe_emit_win64_save_regs(stub, 48)
+  stub = pe_concat(stub, [65, 137, 201, 72, 137, 249, 73, 137, 208, 72, 137, 242])
+  stub = pe_emit_win64_iat_call(stub, exit_process_iat_rva + 112, text_rva)
+  stub = pe_emit_win64_restore_ret(stub, 48)
+  @while stub.len() < 3456
+    stub = stub.push(144)
+  @end
+
+  // 25. [3456..3583] __win64_iocp_get (rdi=port, rsi=bytes_p, rdx=key_p, rcx=ov_pp, r8=ms) -> +120
+  stub = pe_emit_win64_save_regs(stub, 64)
+  stub = pe_concat(stub, [68, 137, 68, 36, 32, 73, 137, 201, 72, 137, 249, 73, 137, 208, 72, 137, 242])
+  stub = pe_emit_win64_iat_call(stub, exit_process_iat_rva + 120, text_rva)
+  stub = pe_emit_win64_restore_ret(stub, 64)
+  @while stub.len() < 3584
+    stub = stub.push(144)
+  @end
+
+  // 26. [3584..3711] __win64_iocp_post (rdi=port, rsi=bytes, rdx=key, rcx=ov) -> +128
+  stub = pe_emit_win64_save_regs(stub, 48)
+  stub = pe_concat(stub, [73, 137, 201, 72, 137, 249, 73, 137, 208, 137, 242])
+  stub = pe_emit_win64_iat_call(stub, exit_process_iat_rva + 128, text_rva)
+  stub = pe_emit_win64_restore_ret(stub, 48)
+  @while stub.len() < 3712
+    stub = stub.push(144)
+  @end
+
+  // 27. [3712..3839] __win64_load_library (rdi=name_cstr) -> +136
+  stub = pe_emit_win64_save_regs(stub, 48)
+  stub = pe_concat(stub, [72, 137, 249])
+  stub = pe_emit_win64_iat_call(stub, exit_process_iat_rva + 136, text_rva)
+  stub = pe_emit_win64_restore_ret(stub, 48)
+  @while stub.len() < 3840
+    stub = stub.push(144)
+  @end
+
+  // 28. [3840..3967] __win64_get_proc_addr (rdi=hmod, rsi=sym_cstr) -> +144
+  stub = pe_emit_win64_save_regs(stub, 48)
+  stub = pe_concat(stub, [72, 137, 249, 72, 137, 242])
+  stub = pe_emit_win64_iat_call(stub, exit_process_iat_rva + 144, text_rva)
+  stub = pe_emit_win64_restore_ret(stub, 48)
   @while stub.len() < stub_total
     stub = stub.push(144)
   @end
 
   return stub
+@end
+
+@fn pe_build_start_stub_with_data(main_entry_offset, exit_process_iat_rva, text_rva, win_rw_vaddr)
+  return pe_build_start_stub_with_data_ex(main_entry_offset, exit_process_iat_rva, 0, text_rva, win_rw_vaddr)
 @end
 
 @fn pe_build_start_stub(main_entry_offset, exit_process_iat_rva, text_rva)
@@ -717,6 +847,13 @@ import "src/compiler/backend/formats/pe/coff_header.fd"
       @if nr9 == 9 w9_target = 192 @end
       @if nr9 == 11 w9_target = 320 @end
       @if nr9 == 21 w9_target = 1280 @end
+      @if nr9 == 41 w9_target = 2048 @end
+      @if nr9 == 42 w9_target = 2560 @end
+      @if nr9 == 43 w9_target = 2432 @end
+      @if nr9 == 44 w9_target = 2688 @end
+      @if nr9 == 45 w9_target = 2816 @end
+      @if nr9 == 49 w9_target = 2176 @end
+      @if nr9 == 50 w9_target = 2304 @end
       @if w9_target >= 0
         w9_rel = w9_target - (stub_sz + idx + 5)
         w9b = pe_pack_u32(w9_rel)
@@ -750,6 +887,13 @@ import "src/compiler/backend/formats/pe/coff_header.fd"
       @if nr7 == 9 w7_target = 192 @end
       @if nr7 == 11 w7_target = 320 @end
       @if nr7 == 21 w7_target = 1280 @end
+      @if nr7 == 41 w7_target = 2048 @end
+      @if nr7 == 42 w7_target = 2560 @end
+      @if nr7 == 43 w7_target = 2432 @end
+      @if nr7 == 44 w7_target = 2688 @end
+      @if nr7 == 45 w7_target = 2816 @end
+      @if nr7 == 49 w7_target = 2176 @end
+      @if nr7 == 50 w7_target = 2304 @end
       @if w7_target >= 0
         w7_rel = w7_target - (stub_sz + idx + 5)
         w7b = pe_pack_u32(w7_rel)
@@ -948,7 +1092,7 @@ import "src/compiler/backend/formats/pe/coff_header.fd"
   size_of_headers = pe_align_to(raw_headers_size, file_align)
 
   // 2. Compute Memory Layout & RVAs
-  // Section 1: .text (1920-byte Win64 stub & trampolines + User code)
+  // Section 1: .text (4096-byte Win64 multi-DLL stub & trampolines + User code)
   stub_len = PE_WIN64_STUB_SIZE()
   user_code = code_bytes
   @if user_code.len() == 0
@@ -992,7 +1136,7 @@ import "src/compiler/backend/formats/pe/coff_header.fd"
   next_ptr = idata_raw_ptr + idata_raw_size
 
   // 3. Build Windows x64 entry bootstrap stub, relocate user code, & emit .reloc section
-  start_stub = pe_build_start_stub_with_data(0, idata_info.pi_exit_process_iat_rva, text_rva, image_base + data_rva)
+  start_stub = pe_build_start_stub_with_data_ex(0, idata_info.pi_exit_process_iat_rva, idata_info.pi_ws2_iat_rva, text_rva, image_base + data_rva)
   patched_user_code = pe_patch_win64_code(user_code, image_base, rdata_rva, rdata_vsize, data_rva)
   fixup_rvas = pe_collect_text_reloc_rvas(start_stub, patched_user_code, text_rva, image_base, rdata_rva, rdata_vsize, data_rva, data_vsize)
   reloc_bytes = pe_build_reloc_section(fixup_rvas, text_rva)

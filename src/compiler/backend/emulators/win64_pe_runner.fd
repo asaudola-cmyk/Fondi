@@ -39,6 +39,11 @@ struct Win64PERunner
     wpr_reloc_rva           // Base Relocation Table RVA (DataDirectory[5])
     wpr_reloc_size          // Base Relocation Table Size (DataDirectory[5])
     wpr_has_reloc_section   // 1 if .reloc section is present
+    wpr_has_ws2_32          // 1 if WS2_32.dll Winsock2 imports present
+    wpr_has_iocp            // 1 if CreateIoCompletionPort / GetQueuedCompletionStatus present
+    wpr_has_win32_threads   // 1 if CreateThread / WaitForSingleObject present
+    wpr_has_dynload         // 1 if LoadLibraryA / GetProcAddress present
+    wpr_ext_import_count    // Extended multi-DLL import count beyond the core 12 KERNEL32 APIs
 end
 
 fn win64_pe_runner_new
@@ -62,6 +67,11 @@ fn win64_pe_runner_new
     r.wpr_reloc_rva = 0
     r.wpr_reloc_size = 0
     r.wpr_has_reloc_section = 0
+    r.wpr_has_ws2_32 = 0
+    r.wpr_has_iocp = 0
+    r.wpr_has_win32_threads = 0
+    r.wpr_has_dynload = 0
+    r.wpr_ext_import_count = 0
     return r
 
 fn pe_read_u16 bytes_list off
@@ -240,6 +250,36 @@ fn win64_pe_runner_load_bytes runner bytes_list
                 if str_contains(idata_ascii, "GetCommandLineA") == 1
                     push(runner.wpr_import_functions, "GetCommandLineA")
                 end
+                if str_contains(idata_ascii, "WS2_32.dll") == 1
+                    runner.wpr_has_ws2_32 = 1
+                end
+                if str_contains(idata_ascii, "CreateIoCompletionPort") == 1 and str_contains(idata_ascii, "GetQueuedCompletionStatus") == 1
+                    runner.wpr_has_iocp = 1
+                end
+                if str_contains(idata_ascii, "CreateThread") == 1 and str_contains(idata_ascii, "WaitForSingleObject") == 1
+                    runner.wpr_has_win32_threads = 1
+                end
+                if str_contains(idata_ascii, "LoadLibraryA") == 1 and str_contains(idata_ascii, "GetProcAddress") == 1
+                    runner.wpr_has_dynload = 1
+                end
+                ext_cnt = 0
+                if str_contains(idata_ascii, "CreateThread") == 1 ext_cnt = ext_cnt + 1 end
+                if str_contains(idata_ascii, "WaitForSingleObject") == 1 ext_cnt = ext_cnt + 1 end
+                if str_contains(idata_ascii, "CreateIoCompletionPort") == 1 ext_cnt = ext_cnt + 1 end
+                if str_contains(idata_ascii, "GetQueuedCompletionStatus") == 1 ext_cnt = ext_cnt + 1 end
+                if str_contains(idata_ascii, "PostQueuedCompletionStatus") == 1 ext_cnt = ext_cnt + 1 end
+                if str_contains(idata_ascii, "LoadLibraryA") == 1 ext_cnt = ext_cnt + 1 end
+                if str_contains(idata_ascii, "GetProcAddress") == 1 ext_cnt = ext_cnt + 1 end
+                if str_contains(idata_ascii, "WSAStartup") == 1 ext_cnt = ext_cnt + 1 end
+                if str_contains(idata_ascii, "socket") == 1 ext_cnt = ext_cnt + 1 end
+                if str_contains(idata_ascii, "bind") == 1 ext_cnt = ext_cnt + 1 end
+                if str_contains(idata_ascii, "listen") == 1 ext_cnt = ext_cnt + 1 end
+                if str_contains(idata_ascii, "accept") == 1 ext_cnt = ext_cnt + 1 end
+                if str_contains(idata_ascii, "connect") == 1 ext_cnt = ext_cnt + 1 end
+                if str_contains(idata_ascii, "send") == 1 ext_cnt = ext_cnt + 1 end
+                if str_contains(idata_ascii, "recv") == 1 ext_cnt = ext_cnt + 1 end
+                if str_contains(idata_ascii, "closesocket") == 1 ext_cnt = ext_cnt + 1 end
+                runner.wpr_ext_import_count = ext_cnt
             end
         end
         s_idx = s_idx + 1

@@ -59,6 +59,7 @@ struct AstToSsaContext
     ctx_defer_mask_slot // stack slot holding 64-bit dynamic reached-defer bitmask
     ctx_emitting_defer  // 1 while replaying deferred statements at function exit
     ctx_has_may_throw_call // 1 if function invokes a user/external function that could unwind
+    ctx_active_regions  // LIFO stack of arena_mark() SSAValues for active enclosing `region` blocks
 
 fn ast_to_ssa_context_new mod_obj fn_obj
     // WHY: Initializes isolated lowering context with pristine scope tables
@@ -97,6 +98,7 @@ fn ast_to_ssa_context_new mod_obj fn_obj
     ctx.ctx_defer_mask_slot = 0
     ctx.ctx_emitting_defer = 0
     ctx.ctx_has_may_throw_call = 0
+    ctx.ctx_active_regions = list()
     return ctx
 
 fn ast_to_ssa_body_has_defer stmts
@@ -814,7 +816,15 @@ fn ast_to_ssa_lower_expr ctx expr
         if ctx.ctx_mod_const_map != 0 and has_key(ctx.ctx_mod_const_map, var_name) == 1
             return ssa_value_new_const(ctx.ctx_mod_const_map[var_name], "i64_int")
         end
-        // Fallback for unbound / mutable global symbols
+        if ctx.ctx_target_name == "x86_64" and ast_to_ssa_is_mut_global(ctx, var_name) == 1
+            fn_obj = ctx.ctx_curr_fn
+            g_res = fn_obj.new_val("i64")
+            g_ld = ir_build_global_load(ctx.ctx_inst_counter, g_res, var_name)
+            ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
+            basic_block_append_inst(ctx.ctx_curr_bb, g_ld)
+            return g_res
+        end
+        // Fallback for unbound symbols or non-x86_64 globals
         ctx.ctx_has_unsupported = 1
         return ssa_value_new_const(0, "i64")
 
@@ -849,7 +859,11 @@ fn ast_to_ssa_lower_expr ctx expr
         end
         fn_obj = ctx.ctx_curr_fn
         get_res = fn_obj.new_val("i64")
-        get_inst = ir_build_call(ctx.ctx_inst_counter, get_res, "_fondi_list_get", [cont_v, idx_v])
+        if (expr.proof_flags & 4) != 0 and saved_mb_idx == 0 and ctx.ctx_fn_has_float_cont == 0 and ctx.ctx_has_float_dict == 0
+            get_inst = ir_build_list_get_unchecked(ctx.ctx_inst_counter, get_res, cont_v, idx_v)
+        else
+            get_inst = ir_build_call(ctx.ctx_inst_counter, get_res, "_fondi_list_get", [cont_v, idx_v])
+        end
         ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
         basic_block_append_inst(ctx.ctx_curr_bb, get_inst)
         return get_res
@@ -953,6 +967,9 @@ fn ast_to_ssa_lower_expr ctx expr
         fld_t = ast_to_ssa_resolve_field_type(ctx, obj_val.vtype, fname)
         fres = fn_obj.new_val(fld_t)
         fl_inst = ir_build_field_load(ctx.ctx_inst_counter, fres, obj_val, byte_off)
+        if (expr.proof_flags & 2) != 0
+            fl_inst.extra_str = "nonnull"
+        end
         ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
         basic_block_append_inst(ctx.ctx_curr_bb, fl_inst)
         return fres
@@ -1079,10 +1096,11 @@ fn ast_to_ssa_lower_expr ctx expr
         end
         if ast_to_ssa_is_cmp_op(op_str) == 1
             pred = ast_to_ssa_map_cmp(op_str)
-            // WHY: Signed SSA CMP_SLT/SLE/SGT/SGE gives wrong results on unsigned u64/u32/u16/u8 values >= 2^63;
-            // fall back cleanly to legacy unsigned codegen (setb/setbe/seta/setae) for ordered unsigned compares.
-            if is_uint_op == 1 and pred != CMP_EQ and pred != CMP_NE
-                ctx.ctx_has_unsupported = 1
+            if is_uint_op == 1
+                if pred == CMP_SLT pred = CMP_ULT
+                elif pred == CMP_SLE pred = CMP_ULE
+                elif pred == CMP_SGT pred = CMP_UGT
+                elif pred == CMP_SGE pred = CMP_UGE end
             end
             res_val = fn_obj.new_val("bool")
             // WHY: Non-x86_64 targets (WASM/ARM64/RV64) do not have x86_64 STR0 polymorphic
@@ -1097,11 +1115,6 @@ fn ast_to_ssa_lower_expr ctx expr
             return res_val
         else
             op_code = ast_to_ssa_map_binop(op_str)
-            // WHY: Signed SSA OP_DIV/OP_MOD/OP_SHR would silently emit idiv/sar for unsigned struct fields;
-            // fall back cleanly to legacy unsigned codegen (div/shr) for exact hardware unsigned semantics.
-            if is_uint_op == 1 and (op_code == OP_DIV or op_code == OP_MOD or op_code == OP_SHR)
-                ctx.ctx_has_unsupported = 1
-            end
             // WHY: Match canonical x86_64/codegen_operators.fd:951 semantics:
             // (left_is_int OR right_is_int) AND neither side is statically "str" => raw integer/pointer
             // addition; on non-x86_64 targets (WASM/ARM64/RV64), non-string `+` is direct integer OP_ADD.
@@ -1125,6 +1138,12 @@ fn ast_to_ssa_lower_expr ctx expr
             end
             res_val = fn_obj.new_val(bin_res_t)
             bin_inst = ir_build_binop(ctx.ctx_inst_counter, op_code, res_val, lhs_val, rhs_val)
+            if is_uint_op == 1 and (op_code == OP_DIV or op_code == OP_MOD or op_code == OP_SHR)
+                bin_inst.extra_int = bin_inst.extra_int | INST_FLAG_UNSIGNED
+            end
+            if (expr.proof_flags & 1) != 0 and (op_code == OP_DIV or op_code == OP_MOD)
+                bin_inst.extra_int = bin_inst.extra_int | INST_FLAG_NO_DIV0
+            end
             ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
             basic_block_append_inst(ctx.ctx_curr_bb, bin_inst)
             return res_val
@@ -1284,8 +1303,15 @@ fn ast_to_ssa_lower_expr ctx expr
         // 5b. Inter-Function Call to known user function (up to 16 args) OR verified SysV ABI runtime builtin
         ac = arg_values.len()
 
-        // Hardware syscall intrinsics must always be lowered by the target backend, never as a regular user fn call
+        // Hardware syscall intrinsics lower directly to OP_SYSCALL on x86_64
         if callee_name == "syscall" or callee_name == "সিসকল" or callee_name == "sys_syscall"
+            if ctx.ctx_target_name == "x86_64" and ac <= 7
+                sys_res = fn_obj.new_val("i64_int")
+                sys_inst = ir_build_syscall(ctx.ctx_inst_counter, sys_res, arg_values)
+                ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
+                basic_block_append_inst(ctx.ctx_curr_bb, sys_inst)
+                return sys_res
+            end
             ctx.ctx_has_unsupported = 1
             return ssa_value_new_const(0, "i64")
         end
@@ -1326,6 +1352,19 @@ fn ast_to_ssa_lower_expr ctx expr
         elif callee_name == "mem_read_f32" or callee_name == "mem_write_f32"
             ctx.ctx_has_unsupported = 1
             return ssa_value_new_const(0, "f64")
+        elif callee_name == "pool_get" and ac == 2 and fn_obj.name != "pool_get" and fn_obj.name != "fondi_fn_pool_get"
+            ctx.ctx_has_may_throw_call = 1
+            p_res = fn_obj.new_val("i64")
+            p_inst = ir_build_pool_get(ctx.ctx_inst_counter, p_res, arg_values[0], arg_values[1])
+            ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
+            basic_block_append_inst(ctx.ctx_curr_bb, p_inst)
+            return p_res
+        elif callee_name == "pool_set" and ac == 3 and fn_obj.name != "pool_set" and fn_obj.name != "fondi_fn_pool_set"
+            ctx.ctx_has_may_throw_call = 1
+            p_inst = ir_build_pool_set(ctx.ctx_inst_counter, arg_values[0], arg_values[1], arg_values[2])
+            ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
+            basic_block_append_inst(ctx.ctx_curr_bb, p_inst)
+            return ssa_value_new_const(1, "i64_int")
         end
 
         uf_idx = ast_to_ssa_find_user_fn_idx(ctx, callee_name)
@@ -1353,10 +1392,22 @@ fn ast_to_ssa_lower_expr ctx expr
             emit_callee = "fondi_fn_list"
             call_ret_t = "i64"
         elif (callee_name == "get" or callee_name == "নাও" or callee_name == "list_get") and ac == 2
+            if (expr.proof_flags & 4) != 0 and ctx.ctx_fn_has_float_cont == 0 and ctx.ctx_has_float_dict == 0
+                ug_res = fn_obj.new_val("i64")
+                ug_inst = ir_build_list_get_unchecked(ctx.ctx_inst_counter, ug_res, arg_values[0], arg_values[1])
+                ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
+                basic_block_append_inst(ctx.ctx_curr_bb, ug_inst)
+                return ug_res
+            end
             emit_callee = "_fondi_list_get"
             call_ret_t = "i64"
         elif (callee_name == "list_set" or callee_name == "সেট") and ac == 3
-            if arg_values[2].vtype == "f64"
+            if (expr.proof_flags & 4) != 0 and arg_values[2].vtype != "f64" and arg_values[2].vtype != "str" and ctx.ctx_fn_has_float_cont == 0 and ctx.ctx_has_float_dict == 0
+                us_inst = ir_build_list_set_unchecked(ctx.ctx_inst_counter, arg_values[0], arg_values[1], arg_values[2])
+                ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
+                basic_block_append_inst(ctx.ctx_curr_bb, us_inst)
+                return ssa_value_new_const(0, "i64")
+            elif arg_values[2].vtype == "f64"
                 ctx.ctx_has_float_dict = 1
                 emit_callee = "_fondi_list_set_typed"
                 push(arg_values, ssa_value_new_const(1, "i64_int"))
@@ -1739,6 +1790,16 @@ fn ast_to_ssa_lower_stmt ctx stmt
         if ctx.ctx_defers.len() > 0 and ctx.ctx_emitting_defer == 0
             ast_to_ssa_emit_defer_replay(ctx)
         end
+        if ctx.ctx_active_regions != 0 and ctx.ctx_active_regions.len() > 0
+            ari = ctx.ctx_active_regions.len() - 1
+            while ari >= 0
+                rg_rst_r = ctx.ctx_curr_fn.new_val("i64_int")
+                rg_ri_r = ir_build_call(ctx.ctx_inst_counter, rg_rst_r, "_fondi_arena_reset", [get(ctx.ctx_active_regions, ari)])
+                ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
+                basic_block_append_inst(ctx.ctx_curr_bb, rg_ri_r)
+                ari = ari - 1
+            end
+        end
         if ret_expr != 0
             ret_inst = ir_build_ret(ctx.ctx_inst_counter, ret_val)
         else
@@ -1839,6 +1900,12 @@ fn ast_to_ssa_lower_stmt ctx stmt
             idx_v = ast_to_ssa_lower_expr(ctx, stmt.index)
             rhs_v = ast_to_ssa_lower_expr(ctx, stmt.value)
             fn_obj = ctx.ctx_curr_fn
+            if (stmt.proof_flags & 4) != 0 and rhs_v.vtype != "f64" and rhs_v.vtype != "str" and ctx.ctx_fn_has_float_cont == 0 and ctx.ctx_has_float_dict == 0
+                us_idx = ir_build_list_set_unchecked(ctx.ctx_inst_counter, cont_v, idx_v, rhs_v)
+                ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
+                basic_block_append_inst(ctx.ctx_curr_bb, us_idx)
+                return 1
+            end
             s_tmp = fn_obj.new_val("i64")
             if rhs_v.vtype == "f64"
                 ctx.ctx_has_float_dict = 1
@@ -1915,6 +1982,17 @@ fn ast_to_ssa_lower_stmt ctx stmt
         end
         slot_chk = ast_to_ssa_find_var(ctx, target_name)
         if slot_chk == 0 and ast_to_ssa_is_mut_global(ctx, target_name) == 1
+            if ctx.ctx_target_name == "x86_64"
+                g_rhs = ast_to_ssa_lower_expr(ctx, stmt.value)
+                if g_rhs.vtype == "f64"
+                    ctx.ctx_has_unsupported = 1
+                    return 0
+                end
+                gs_inst = ir_build_global_store(ctx.ctx_inst_counter, g_rhs, target_name)
+                ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
+                basic_block_append_inst(ctx.ctx_curr_bb, gs_inst)
+                return 1
+            end
             ctx.ctx_has_unsupported = 1
             return 0
         end
@@ -2074,6 +2152,32 @@ fn ast_to_ssa_lower_stmt ctx stmt
         end
         ao_chk = ast_to_ssa_find_var(ctx, target_name)
         if ao_chk == 0 and ast_to_ssa_is_mut_global(ctx, target_name) == 1
+            if ctx.ctx_target_name == "x86_64"
+                fn_obj = ctx.ctx_curr_fn
+                g_cur = fn_obj.new_val("i64")
+                g_ld2 = ir_build_global_load(ctx.ctx_inst_counter, g_cur, target_name)
+                ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
+                basic_block_append_inst(ctx.ctx_curr_bb, g_ld2)
+                g_rhs2 = ast_to_ssa_lower_expr(ctx, stmt.value)
+                if g_rhs2.vtype == "f64"
+                    ctx.ctx_has_unsupported = 1
+                    return 0
+                end
+                g_op2 = ast_to_ssa_map_binop(stmt.op)
+                if g_op2 == OP_ADD
+                    g_res2 = fn_obj.new_val("i64")
+                    g_bin2 = ir_build_binop(ctx.ctx_inst_counter, OP_ADD_DYN, g_res2, g_cur, g_rhs2)
+                else
+                    g_res2 = fn_obj.new_val("i64_int")
+                    g_bin2 = ir_build_binop(ctx.ctx_inst_counter, g_op2, g_res2, g_cur, g_rhs2)
+                end
+                ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
+                basic_block_append_inst(ctx.ctx_curr_bb, g_bin2)
+                g_st2 = ir_build_global_store(ctx.ctx_inst_counter, g_res2, target_name)
+                ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
+                basic_block_append_inst(ctx.ctx_curr_bb, g_st2)
+                return 1
+            end
             ctx.ctx_has_unsupported = 1
             return 0
         end
@@ -2107,9 +2211,9 @@ fn ast_to_ssa_lower_stmt ctx stmt
             return 1
         end
         op_code = ast_to_ssa_map_binop(stmt.op)
-        if (ssa_is_unsigned_int_type(curr_val.vtype) == 1 or ssa_is_unsigned_int_type(rhs_val.vtype) == 1) and (op_code == OP_DIV or op_code == OP_MOD or op_code == OP_SHR)
-            // WHY: Compound /=, %=, >>= on unsigned values require hardware div/shr in legacy codegen.
-            ctx.ctx_has_unsupported = 1
+        is_uint_ao = 0
+        if ssa_is_unsigned_int_type(curr_val.vtype) == 1 or ssa_is_unsigned_int_type(rhs_val.vtype) == 1
+            is_uint_ao = 1
         end
         is_str_ao = 0
         if curr_val.vtype == "str" or rhs_val.vtype == "str"
@@ -2139,6 +2243,9 @@ fn ast_to_ssa_lower_stmt ctx stmt
         end
         res_val = fn_obj.new_val("i64_int")
         bin_inst = ir_build_binop(ctx.ctx_inst_counter, op_code, res_val, curr_val, rhs_val)
+        if is_uint_ao == 1 and (op_code == OP_DIV or op_code == OP_MOD or op_code == OP_SHR)
+            bin_inst.extra_int = bin_inst.extra_int | INST_FLAG_UNSIGNED
+        end
         ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
         basic_block_append_inst(ctx.ctx_curr_bb, bin_inst)
         if ao_itype != ""
@@ -2153,15 +2260,12 @@ fn ast_to_ssa_lower_stmt ctx stmt
     // 4. Conditional Statement: if / elif / else (and scoped memory `region`)
     if skind == "IfStmt"
         if stmt.op == "region"
-            if ast_to_ssa_stmts_have_return(stmt.then_body) == 1
-                ctx.ctx_has_unsupported = 1
-                return 0
-            end
             fn_obj = ctx.ctx_curr_fn
             rg_mk = fn_obj.new_val("i64_int")
             rg_mi = ir_build_call(ctx.ctx_inst_counter, rg_mk, "_fondi_arena_mark", list())
             ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
             basic_block_append_inst(ctx.ctx_curr_bb, rg_mi)
+            push(ctx.ctx_active_regions, rg_mk)
             if stmt.then_body != 0
                 rbi = 0
                 while rbi < len(stmt.then_body)
@@ -2169,6 +2273,7 @@ fn ast_to_ssa_lower_stmt ctx stmt
                     rbi = rbi + 1
                 end
             end
+            pop(ctx.ctx_active_regions)
             if basic_block_get_terminator(ctx.ctx_curr_bb) == 0
                 rg_rst = fn_obj.new_val("i64_int")
                 rg_ri = ir_build_call(ctx.ctx_inst_counter, rg_rst, "_fondi_arena_reset", [rg_mk])

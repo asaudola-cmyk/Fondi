@@ -1,0 +1,114 @@
+#![loose]
+//============================================================================
+// Fondi 0.0.01 Test Suite: Wave 8 Chaos Scheduler & Coverage-Guided Fuzzer
+// File: tests/test_wave8_fuzz_chaos.fd
+//============================================================================
+
+include "utso/std/chaos"
+include "utso/io"
+
+fn w8_assert(cond: i64, msg: str) -> i64 {
+    if cond == 0 {
+        say "FAIL: " + msg
+        exit(1)
+    }
+    return 1
+}
+
+fn w8_spawn(cmd: str, a1: str, a2: str, a3: str, a4: str) -> i64 {
+    argv = syscall(9, 0, 80, 3, 34, -1, 0)
+    mem_word_write(argv, 0, cmd)
+    idx = 1
+    if len(a1) > 0 { mem_word_write(argv, idx * 8, a1); idx = idx + 1 }
+    if len(a2) > 0 { mem_word_write(argv, idx * 8, a2); idx = idx + 1 }
+    if len(a3) > 0 { mem_word_write(argv, idx * 8, a3); idx = idx + 1 }
+    if len(a4) > 0 { mem_word_write(argv, idx * 8, a4); idx = idx + 1 }
+    mem_word_write(argv, idx * 8, 0)
+    env = syscall(9, 0, 32, 3, 34, -1, 0)
+    p = "PATH=/usr/local/bin:/usr/bin:/bin"
+    mem_word_write(env, 0, p)
+    mem_word_write(env, 8, 0)
+    st = syscall(9, 0, 8, 3, 34, -1, 0)
+    mem_word_write(st, 0, 0)
+    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0 {
+        nfd = syscall(2, "/dev/null", 2, 0, 0, 0, 0)
+        if nfd >= 0 {
+            syscall(33, nfd, 1, 0, 0, 0, 0)
+            syscall(33, nfd, 2, 0, 0, 0, 0)
+            syscall(3, nfd, 0, 0, 0, 0, 0)
+        }
+        syscall(59, cmd, argv, env, 0, 0, 0)
+        syscall(60, 127, 0, 0, 0, 0, 0)
+    }
+    syscall(61, pid, st, 0, 0, 0, 0)
+    raw = mem_word_read(st, 0)
+    code = (raw / 256) % 256
+    if (raw & 127) != 0 { code = 128 + (raw & 127) }
+    syscall(11, argv, 80, 0, 0, 0, 0)
+    syscall(11, env, 32, 0, 0, 0, 0)
+    syscall(11, st, 8, 0, 0, 0, 0)
+    return code
+}
+
+fn main() -> i64 {
+    // 1. Deterministic Chaos Scheduler: identical seed -> identical interleaving & hash
+    s1 = chaos_sched_new(1337)
+    chaos_set_faults(s1, 1, 25)
+    chaos_add_task(s1, "tx", 5)
+    chaos_add_task(s1, "rx", 5)
+    steps1 = chaos_run_all(s1)
+    h1 = chaos_trace_hash(s1)
+
+    s2 = chaos_sched_new(1337)
+    chaos_set_faults(s2, 1, 25)
+    chaos_add_task(s2, "tx", 5)
+    chaos_add_task(s2, "rx", 5)
+    steps2 = chaos_run_all(s2)
+    h2 = chaos_trace_hash(s2)
+
+    s3 = chaos_sched_new(7331)
+    chaos_set_faults(s3, 1, 25)
+    chaos_add_task(s3, "tx", 5)
+    chaos_add_task(s3, "rx", 5)
+    chaos_run_all(s3)
+    h3 = chaos_trace_hash(s3)
+
+    w8_assert(steps1 == 10 and steps2 == 10, "ChaosScheduler executes exact 10 scheduled steps")
+    w8_assert(h1 == h2 and h1 != h3, "ChaosScheduler guarantees exact deterministic seed replay")
+
+    // 2. Coverage-guided instrumentation (--fuzz-cov) 64 KiB edge bitmap emission
+    cov_src = "/tmp/w8_cov_t.fd"
+    cov_bin = "/tmp/w8_cov_t.bin"
+    fd = syscall(2, cov_src, 577, 420, 0, 0, 0)
+    src_s = "fn br_fn(x: i64) -> i64 {\n  if x > 0 {\n    return x + 1\n  }\n  return 0\n}\nfn main() -> i64 {\n  if br_fn(5) > 0 {\n    return 0\n  }\n  return 1\n}\n"
+    syscall(1, fd, src_s, len(src_s), 0, 0, 0)
+    syscall(3, fd, 0, 0, 0, 0, 0)
+
+    c_rc = w8_spawn("bin/fondic", cov_src, "--fuzz-cov", "-o", cov_bin)
+    w8_assert(c_rc == 0, "fondic --fuzz-cov compiles target cleanly")
+
+    syscall(87, "/tmp/fondi_cov_map.bin", 0, 0, 0, 0, 0)
+    r_rc = w8_spawn(cov_bin, "", "", "", "")
+    w8_assert(r_rc == 0, "edge-instrumented binary executes cleanly")
+
+    mfd = syscall(2, "/tmp/fondi_cov_map.bin", 0, 0, 0, 0, 0)
+    w8_assert(mfd >= 0, "64 KiB coverage bitmap /tmp/fondi_cov_map.bin written")
+    mbuf = syscall(9, 0, 65536, 3, 34, -1, 0)
+    mread = syscall(0, mfd, mbuf, 65536, 0, 0, 0)
+    syscall(3, mfd, 0, 0, 0, 0, 0)
+    edges = 0
+    ei = 0
+    while ei < mread {
+        if (mem_byte_read(mbuf, ei) & 255) > 0 { edges = edges + 1 }
+        ei = ei + 1
+    }
+    syscall(11, mbuf, 65536, 0, 0, 0, 0)
+    syscall(87, cov_src, 0, 0, 0, 0, 0)
+    syscall(87, cov_bin, 0, 0, 0, 0, 0)
+    syscall(87, "/tmp/fondi_cov_map.bin", 0, 0, 0, 0, 0)
+    w8_assert(edges >= 3, "64 KiB AFL edge bitmap recorded >= 3 covered edges")
+
+    say "PASS: test_wave8_fuzz_chaos"
+    return 0
+}

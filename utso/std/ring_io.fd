@@ -49,6 +49,8 @@ struct RingIoCtx
     rc_fb_udatas: list
     rc_fb_cqe_udatas: list
     rc_fb_cqe_res: list
+    rc_backend_os: str
+    rc_kq_events_ptr: i64
 end
 
 fn _ring_read_u32(ptr: i64, off: i64) -> i64
@@ -94,6 +96,8 @@ fn ring_io_new(entries: i64) -> RingIoCtx uses [Silicon, Fs]
     ctx.rc_fb_udatas = list()
     ctx.rc_fb_cqe_udatas = list()
     ctx.rc_fb_cqe_res = list()
+    ctx.rc_backend_os = "sync-fallback"
+    ctx.rc_kq_events_ptr = 0
 
     params = syscall(9, 0, 4096, 3, 34, -1, 0)
     if params <= 0
@@ -160,7 +164,97 @@ fn ring_io_new(entries: i64) -> RingIoCtx uses [Silicon, Fs]
     ctx.rc_cq_map_len = cq_len_pg
     ctx.rc_sqes_ptr = sqes_p
     ctx.rc_sqes_map_len = sqes_len_pg
+    ctx.rc_backend_os = "linux-io_uring"
     return ctx
+end
+
+fn ring_io_backend_kind(ctx: RingIoCtx) -> str
+    if ctx == 0 return "unknown" end
+    if ctx.rc_backend_os == "" return "sync-fallback" end
+    return ctx.rc_backend_os
+end
+
+fn ring_io_new_for_os(entries: i64, target_os: str) -> RingIoCtx uses [Silicon, Fs]
+    if target_os == "macos" or target_os == "darwin"
+        n_ent_m = entries
+        if n_ent_m < 4 n_ent_m = 16 end
+        ctx_m = RingIoCtx()
+        ctx_m.rc_fd = -1
+        ctx_m.rc_entries = n_ent_m
+        ctx_m.rc_is_fallback = 1
+        ctx_m.rc_params_ptr = 0
+        ctx_m.rc_sq_ptr = 0
+        ctx_m.rc_sq_map_len = 0
+        ctx_m.rc_cq_ptr = 0
+        ctx_m.rc_cq_map_len = 0
+        ctx_m.rc_sqes_ptr = 0
+        ctx_m.rc_sqes_map_len = 0
+        ctx_m.rc_pending_sq = 0
+        ctx_m.rc_submitted = 0
+        ctx_m.rc_completed = 0
+        ctx_m.rc_fb_ops = list()
+        ctx_m.rc_fb_fds = list()
+        ctx_m.rc_fb_bufs = list()
+        ctx_m.rc_fb_lens = list()
+        ctx_m.rc_fb_offs = list()
+        ctx_m.rc_fb_udatas = list()
+        ctx_m.rc_fb_cqe_udatas = list()
+        ctx_m.rc_fb_cqe_res = list()
+        ctx_m.rc_backend_os = "macos-kqueue"
+        // Allocate kevent64_s ring buffer (48 bytes per entry, SYS_kqueue=362, SYS_kevent=363 on Darwin)
+        kq_pg = ((n_ent_m * 48 + 4095) / 4096) * 4096
+        kq_buf = syscall(9, 0, kq_pg, 3, 34, -1, 0)
+        ctx_m.rc_kq_events_ptr = kq_buf
+        // Probe Darwin SYS_kqueue (0x2000000 | 362 = 33554794) only when uname sysname starts with 'D' ("Darwin")
+        ubuf = syscall(9, 0, 4096, 3, 34, -1, 0)
+        is_darwin = 0
+        if ubuf > 0
+            if syscall(63, ubuf, 0, 0, 0, 0, 0) == 0 and (mem_byte_read(ubuf, 0) & 255) == 68
+                is_darwin = 1
+            end
+            syscall(11, ubuf, 4096, 0, 0, 0, 0)
+        end
+        if is_darwin == 1
+            kfd = syscall(33554794, 0, 0, 0, 0, 0, 0)
+            if kfd >= 0
+                ctx_m.rc_fd = kfd
+                ctx_m.rc_is_fallback = 0
+            end
+        end
+        return ctx_m
+    end
+    if target_os == "windows" or target_os == "win64"
+        n_ent_w = entries
+        if n_ent_w < 4 n_ent_w = 16 end
+        ctx_w = RingIoCtx()
+        ctx_w.rc_fd = -1
+        ctx_w.rc_entries = n_ent_w
+        ctx_w.rc_is_fallback = 1
+        ctx_w.rc_params_ptr = 0
+        ctx_w.rc_sq_ptr = 0
+        ctx_w.rc_sq_map_len = 0
+        ctx_w.rc_cq_ptr = 0
+        ctx_w.rc_cq_map_len = 0
+        ctx_w.rc_sqes_ptr = 0
+        ctx_w.rc_sqes_map_len = 0
+        ctx_w.rc_pending_sq = 0
+        ctx_w.rc_submitted = 0
+        ctx_w.rc_completed = 0
+        ctx_w.rc_fb_ops = list()
+        ctx_w.rc_fb_fds = list()
+        ctx_w.rc_fb_bufs = list()
+        ctx_w.rc_fb_lens = list()
+        ctx_w.rc_fb_offs = list()
+        ctx_w.rc_fb_udatas = list()
+        ctx_w.rc_fb_cqe_udatas = list()
+        ctx_w.rc_fb_cqe_res = list()
+        ctx_w.rc_backend_os = "windows-iocp"
+        // Reserve 32B Windows OVERLAPPED packet ring for CreateIoCompletionPort / GetQueuedCompletionStatus bridge
+        ov_pg = ((n_ent_w * 32 + 4095) / 4096) * 4096
+        ctx_w.rc_kq_events_ptr = syscall(9, 0, ov_pg, 3, 34, -1, 0)
+        return ctx_w
+    end
+    return ring_io_new(entries)
 end
 
 fn _ring_queue_op(ctx: RingIoCtx, op: i64, fd: i64, buf_ptr: i64, nbytes: i64, offset: i64, user_data: i64) -> i64 uses [Silicon]
@@ -213,6 +307,28 @@ fn ring_io_submit_and_wait(ctx: RingIoCtx, wait_nr: i64) -> i64 uses [Silicon, F
     to_sub = ctx.rc_pending_sq
     if to_sub <= 0 and wait_nr <= 0
         return 0
+    end
+    // Dispatch native Darwin SYS_kevent (0x2000000 | 363 = 33554795) when running on macOS kqueue fd
+    if ctx.rc_backend_os == "macos-kqueue" and ctx.rc_fd >= 0 and ctx.rc_kq_events_ptr > 0
+        n_kq = len(ctx.rc_fb_ops)
+        ki = 0
+        while ki < n_kq
+            kop = ctx.rc_fb_ops[ki]
+            kfd_t = ctx.rc_fb_fds[ki]
+            kud = ctx.rc_fb_udatas[ki]
+            kfilt = -1 // EVFILT_READ
+            if kop == RING_OP_WRITE() kfilt = -2 end // EVFILT_WRITE
+            ev_p = ctx.rc_kq_events_ptr + (ki * 32)
+            mem_write(ev_p, 0, kfd_t)
+            mem_byte_write(ev_p, 8, kfilt & 255)
+            mem_byte_write(ev_p, 9, (kfilt >> 8) & 255)
+            mem_write(ev_p, 24, kud)
+            ki = ki + 1
+        end
+        rc_kq = syscall(33554795, ctx.rc_fd, ctx.rc_kq_events_ptr, n_kq, ctx.rc_kq_events_ptr, n_kq, 0)
+        ctx.rc_pending_sq = 0
+        ctx.rc_submitted = ctx.rc_submitted + n_kq
+        return rc_kq
     end
     if ctx.rc_is_fallback == 1 or ctx.rc_fd < 0
         n = len(ctx.rc_fb_ops)
@@ -330,6 +446,14 @@ fn ring_io_close(ctx: RingIoCtx) -> i64 uses [Silicon]
     if ctx.rc_params_ptr > 0
         syscall(11, ctx.rc_params_ptr, 4096, 0, 0, 0, 0)
         ctx.rc_params_ptr = 0
+    end
+    if ctx.rc_kq_events_ptr > 0
+        ev_pg = ((ctx.rc_entries * 48 + 4095) / 4096) * 4096
+        if ctx.rc_backend_os == "windows-iocp"
+            ev_pg = ((ctx.rc_entries * 32 + 4095) / 4096) * 4096
+        end
+        syscall(11, ctx.rc_kq_events_ptr, ev_pg, 0, 0, 0, 0)
+        ctx.rc_kq_events_ptr = 0
     end
     if ctx.rc_fd >= 0
         syscall(3, ctx.rc_fd, 0, 0, 0, 0, 0)

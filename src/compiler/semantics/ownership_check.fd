@@ -44,6 +44,7 @@ import "compiler/frontend/ast/ast_node"
 @fn ERR_USE_OF_UNINITIALIZED()    return 2006 @end
 @fn ERR_BORROW_OUTLIVES_SCOPE()   return 2007 @end
 @fn ERR_ZONE_ESCAPE()             return 2008 @end
+@fn ERR_LINEAR_UNCONSUMED()       return 2009 @end
 
 //── 2. RESOURCE BINDING & TRACKER STATE ──────────────────────────────────────
 
@@ -57,6 +58,7 @@ import "compiler/frontend/ast/ast_node"
   rb_moved_span: SourceSpan
   rb_borrows_target: string
   rb_zone_depth: i64
+  rb_is_linear: i64
 @end
 
 @fn binding_new(name, is_copy, depth, span)
@@ -73,6 +75,7 @@ import "compiler/frontend/ast/ast_node"
   b.rb_moved_span = span_default()
   b.rb_borrows_target = ""
   b.rb_zone_depth = 0
+  b.rb_is_linear = 0
   return b
 @end
 
@@ -96,6 +99,7 @@ import "compiler/frontend/ast/ast_node"
   oc_defer_depths: array
   oc_fn_scope_depth: i64
   oc_zone_stack: array
+  oc_linear_structs: i64
 @end
 
 @fn ownership_checker_new()
@@ -112,7 +116,27 @@ import "compiler/frontend/ast/ast_node"
   oc.oc_defer_depths = []
   oc.oc_fn_scope_depth = 0
   oc.oc_zone_stack = []
+  oc.oc_linear_structs = dict()
   return oc
+@end
+
+@fn oc_expr_is_linear(oc, expr)
+  @if oc == 0 || expr == 0 || oc.oc_linear_structs == 0 return 0 @end
+  k = expr.kind
+  @if str_eq(k, "Call") == 1 || str_eq(k, "CallExpr") == 1
+    cn = ""
+    @if expr.func != 0 && (str_eq(expr.func.kind, "Variable") == 1 || str_eq(expr.func.kind, "IDENT") == 1 || str_eq(expr.func.kind, "Identifier") == 1)
+      cn = expr.func.name
+    @end
+    @if cn == "" && expr.callee != 0 cn = expr.callee.name @end
+    @if cn == "" cn = expr.name @end
+    @if cn != "" && has_key(oc.oc_linear_structs, cn) == 1
+      return 1
+    @end
+  @elif str_eq(k, "StructLit") == 1 && expr.name != "" && has_key(oc.oc_linear_structs, expr.name) == 1
+    return 1
+  @end
+  return 0
 @end
 
 @fn oc_expr_zone_depth(oc, expr)
@@ -154,6 +178,23 @@ import "compiler/frontend/ast/ast_node"
     @if cname != "" && oc.oc_struct_map != 0 && has_key(oc.oc_struct_map, cname) == 1
       @if oc.oc_zone_stack != 0 && oc.oc_zone_stack.len() > 0
         return oc.oc_zone_stack[oc.oc_zone_stack.len() - 1]
+      @end
+    @end
+    @if cname != "" && oc.oc_fn_consumes != 0 && has_key(oc.oc_fn_consumes, cname) == 1
+      cf_z = oc.oc_fn_consumes[cname]
+      cargs_rz = expr.args
+      @if cargs_rz == 0 cargs_rz = expr.params @end
+      @if cargs_rz != 0
+        max_zd = 0
+        rzi = 0
+        @while rzi < cargs_rz.len() && rzi < cf_z.len()
+          @if (cf_z[rzi] & 2) != 0
+            azd_r = oc_expr_zone_depth(oc, cargs_rz[rzi])
+            @if azd_r > max_zd max_zd = azd_r @end
+          @end
+          rzi = rzi + 1
+        @end
+        @if max_zd > 0 return max_zd @end
       @end
     @end
     return 0
@@ -361,6 +402,9 @@ import "compiler/frontend/ast/ast_node"
     @if b.rb_shared_borrow_count > 0 || b.rb_state == OWN_STATE_BORROWED_MUT()
       oc_record_error(oc, ERR_BORROW_OUTLIVES_SCOPE(), "Resource '" + b.rb_name + "' dropped while active borrows exist", b.rb_declared_span)
     @end
+    @if b.rb_is_linear == 1 && b.rb_state == OWN_STATE_OWNED()
+      oc_record_error(oc, ERR_LINEAR_UNCONSUMED(), "Linear binding '" + b.rb_name + "' dropped without being consumed", b.rb_declared_span)
+    @end
     b.rb_state = OWN_STATE_DROPPED()
     pop(oc.oc_bindings)
   @end
@@ -449,6 +493,8 @@ import "compiler/frontend/ast/ast_node"
 
   @if b.rb_state == OWN_STATE_MOVED()
     b.rb_state = OWN_STATE_OWNED()
+  @elif b.rb_is_linear == 1 && b.rb_state == OWN_STATE_OWNED()
+    oc_record_error(oc, ERR_LINEAR_UNCONSUMED(), "Linear binding '" + var_name + "' overwritten without being consumed", span)
   @end
 
   return 1
@@ -668,9 +714,67 @@ import "compiler/frontend/ast/ast_node"
   return cn
 @end
 
+@fn oc_mark_param_flags(oc, expr, param_origin, flags, add_mask)
+  @if expr == 0 return 0 @end
+  changed = 0
+  k = expr.kind
+  @if str_eq(k, "Variable") == 1 || str_eq(k, "IDENT") == 1 || str_eq(k, "Identifier") == 1
+    an = expr.name
+    @if an == "" an = expr.target @end
+    @if an != "" && has_key(param_origin, an) == 1
+      orig_p = param_origin[an]
+      @if orig_p > 0
+        pidx = orig_p - 1
+        @if pidx < flags.len()
+          nv = flags[pidx] | add_mask
+          @if nv != flags[pidx]
+            list_set(flags, pidx, nv)
+            changed = 1
+          @end
+        @end
+      @end
+    @end
+    return changed
+  @end
+  @if str_eq(k, "Unary") == 1 || str_eq(k, "UnaryOp") == 1
+    return oc_mark_param_flags(oc, expr.expr, param_origin, flags, add_mask)
+  @end
+  @if str_eq(k, "Binary") == 1 || str_eq(k, "BinaryExpr") == 1 || str_eq(k, "BinaryOp") == 1
+    @if str_eq(expr.op, "+") == 1
+      @if oc_mark_param_flags(oc, expr.left, param_origin, flags, add_mask) == 1 changed = 1 @end
+    @end
+    return changed
+  @end
+  @if str_eq(k, "ArrayLit") == 1 || str_eq(k, "MapLit") == 1 || str_eq(k, "StructLit") == 1 || str_eq(k, "Array") == 1
+    @if expr.elements != 0
+      ei = 0
+      @while ei < expr.elements.len()
+        @if oc_mark_param_flags(oc, expr.elements[ei], param_origin, flags, add_mask) == 1 changed = 1 @end
+        ei = ei + 1
+      @end
+    @end
+    return changed
+  @end
+  @if str_eq(k, "Call") == 1 || str_eq(k, "CallExpr") == 1
+    cn = oc_extract_callee_name(expr)
+    cargs = expr.args
+    @if cargs == 0 cargs = expr.params @end
+    @if cn != "" && oc.oc_fn_consumes != 0 && has_key(oc.oc_fn_consumes, cn) == 1 && cargs != 0
+      cf = oc.oc_fn_consumes[cn]
+      ci = 0
+      @while ci < cargs.len() && ci < cf.len()
+        @if (cf[ci] & 2) != 0
+          @if oc_mark_param_flags(oc, cargs[ci], param_origin, flags, add_mask) == 1 changed = 1 @end
+        @end
+        ci = ci + 1
+      @end
+    @end
+  @end
+  return changed
+@end
+
 @fn oc_scan_expr_consumes(oc, expr, param_origin, flags)
-  // WHY: Scans an expression inside a function body to detect whether any parameter
-  // (or local alias of a parameter) flows into a consuming builtin or consuming user helper.
+  // WHY: Fixed-point 3-bit summary scanner (bit 0: CONSUMES, bit 1: ESCAPES_RET, bit 2: ESCAPES_HEAP).
   @if expr == 0 return 0 @end
   changed = 0
   k = expr.kind
@@ -682,41 +786,28 @@ import "compiler/frontend/ast/ast_node"
     call_args = expr.args
     @if call_args == 0 call_args = expr.params @end
     @if oc_is_direct_consumer(cname) == 1 && call_args != 0 && call_args.len() >= 1
-      a0 = call_args[0]
-      @if a0 != 0 && (str_eq(a0.kind, "Variable") == 1 || str_eq(a0.kind, "IDENT") == 1 || str_eq(a0.kind, "Identifier") == 1)
-        an = a0.name
-        @if an == "" an = a0.target @end
-        @if an != "" && has_key(param_origin, an) == 1
-          orig_p = param_origin[an]
-          @if orig_p > 0
-            pidx = orig_p - 1
-            @if pidx < flags.len() && flags[pidx] == 0
-              list_set(flags, pidx, 1)
-              changed = 1
-            @end
-          @end
-        @end
+      @if oc_mark_param_flags(oc, call_args[0], param_origin, flags, 1) == 1 changed = 1 @end
+    @elif (str_eq(cname, "push") == 1 || str_eq(cname, "list_push") == 1 || str_eq(cname, "ঠেলো") == 1 || str_eq(cname, "dict_set") == 1 || str_eq(cname, "map_set") == 1) && call_args != 0 && call_args.len() >= 2
+      // Escapes into container parameter or outer/global container unless strictly local non-param variable
+      dst_pk = oc_extract_place_key(call_args[0])
+      dst_root = oc_extract_root_var(dst_pk)
+      is_local_container = 0
+      @if dst_root != "" && has_key(param_origin, dst_root) == 1 && param_origin[dst_root] == 0
+        is_local_container = 1
+      @end
+      @if is_local_container == 0
+        @if oc_mark_param_flags(oc, call_args[call_args.len() - 1], param_origin, flags, 4) == 1 changed = 1 @end
       @end
     @elif cname != "" && oc.oc_fn_consumes != 0 && has_key(oc.oc_fn_consumes, cname) == 1 && call_args != 0
       callee_flags = oc.oc_fn_consumes[cname]
       ai = 0
       @while ai < call_args.len() && ai < callee_flags.len()
-        @if callee_flags[ai] == 1
-          arg_n = call_args[ai]
-          @if arg_n != 0 && (str_eq(arg_n.kind, "Variable") == 1 || str_eq(arg_n.kind, "IDENT") == 1 || str_eq(arg_n.kind, "Identifier") == 1)
-            an2 = arg_n.name
-            @if an2 == "" an2 = arg_n.target @end
-            @if an2 != "" && has_key(param_origin, an2) == 1
-              orig_p2 = param_origin[an2]
-              @if orig_p2 > 0
-                pidx2 = orig_p2 - 1
-                @if pidx2 < flags.len() && flags[pidx2] == 0
-                  list_set(flags, pidx2, 1)
-                  changed = 1
-                @end
-              @end
-            @end
-          @end
+        cf_ai = callee_flags[ai]
+        @if (cf_ai & 1) != 0
+          @if oc_mark_param_flags(oc, call_args[ai], param_origin, flags, 1) == 1 changed = 1 @end
+        @end
+        @if (cf_ai & 4) != 0
+          @if oc_mark_param_flags(oc, call_args[ai], param_origin, flags, 4) == 1 changed = 1 @end
         @end
         ai = ai + 1
       @end
@@ -792,12 +883,25 @@ import "compiler/frontend/ast/ast_node"
           @else
             param_origin[tgt] = 0
           @end
+        @elif st.index != 0 || str_contains(tgt, ".") == 1 || str_contains(tgt, "[") == 1
+          tgt_r = oc_extract_root_var(tgt)
+          is_loc_w = 0
+          @if tgt_r != "" && has_key(param_origin, tgt_r) == 1 && param_origin[tgt_r] == 0
+            is_loc_w = 1
+          @end
+          @if is_loc_w == 0 && val_n != 0
+            @if oc_mark_param_flags(oc, val_n, param_origin, flags, 4) == 1 changed = 1 @end
+          @end
         @end
       @elif str_eq(k, "ExprStmt") == 1 || str_eq(k, "ExpressionStmt") == 1 || str_eq(k, "Call") == 1 || str_eq(k, "CallExpr") == 1
         @if oc_scan_expr_consumes(oc, st, param_origin, flags) == 1 changed = 1 @end
       @elif str_eq(k, "Print") == 1 || str_eq(k, "Say") == 1 || str_eq(k, "Return") == 1 || str_eq(k, "ফেরত") == 1
         @if st.expr != 0 && oc_scan_expr_consumes(oc, st.expr, param_origin, flags) == 1 changed = 1 @end
         @if st.value != 0 && oc_scan_expr_consumes(oc, st.value, param_origin, flags) == 1 changed = 1 @end
+        @if str_eq(k, "Return") == 1 || str_eq(k, "ফেরত") == 1
+          @if st.expr != 0 && oc_mark_param_flags(oc, st.expr, param_origin, flags, 2) == 1 changed = 1 @end
+          @if st.value != 0 && oc_mark_param_flags(oc, st.value, param_origin, flags, 2) == 1 changed = 1 @end
+        @end
         @if st.args != 0
           pai = 0
           @while pai < st.args.len()
@@ -1090,8 +1194,11 @@ import "compiler/frontend/ast/ast_node"
       pi_c = 0
       @while pi_c < call_args.len()
         arg_c = call_args[pi_c]
+        @if pi_c < c_flags.len() && (c_flags[pi_c] & 4) != 0 && oc_expr_zone_depth(oc, arg_c) > 0
+          oc_record_error(oc, ERR_ZONE_ESCAPE(), "Zone escape: zone-allocated argument cannot escape into heap parameter of '" + cname + "'", esp)
+        @end
         is_cvar = 0
-        @if pi_c < c_flags.len() && c_flags[pi_c] == 1 && arg_c != 0 && (str_eq(arg_c.kind, "Variable") == 1 || str_eq(arg_c.kind, "IDENT") == 1 || str_eq(arg_c.kind, "Identifier") == 1)
+        @if pi_c < c_flags.len() && (c_flags[pi_c] & 1) != 0 && arg_c != 0 && (str_eq(arg_c.kind, "Variable") == 1 || str_eq(arg_c.kind, "IDENT") == 1 || str_eq(arg_c.kind, "Identifier") == 1)
           an_c = arg_c.name
           @if an_c == "" an_c = arg_c.target @end
           ac_sp = oc_node_span(arg_c)
@@ -1115,7 +1222,7 @@ import "compiler/frontend/ast/ast_node"
         @if oc_lookup(oc, cn_a) != 0
           pi_b = 0
           @while pi_b < call_args.len()
-            @if pi_b != cidx_a && (pi_b >= c_flags.len() || c_flags[pi_b] == 0)
+            @if pi_b != cidx_a && (pi_b >= c_flags.len() || (c_flags[pi_b] & 1) == 0)
               arg_b = call_args[pi_b]
               @if arg_b != 0 && (str_eq(arg_b.kind, "Variable") == 1 || str_eq(arg_b.kind, "IDENT") == 1 || str_eq(arg_b.kind, "Identifier") == 1)
                 bn_a = arg_b.name
@@ -1135,6 +1242,20 @@ import "compiler/frontend/ast/ast_node"
       @while ci_m < consumed_names.len()
         oc_force_move(oc, consumed_names[ci_m], consumed_spans[ci_m])
         ci_m = ci_m + 1
+      @end
+      // Enforce ownership move on channel send of @linear / non-Copy owned values even when callee is in oc_fn_consumes
+      @if (str_eq(cname, "flow_chan_send") == 1 || str_eq(cname, "chan_send") == 1 || str_eq(cname, "channel_send") == 1 || str_eq(cname, "mpsc_send") == 1 || str_eq(cname, "চ্যানেল_পাঠাও") == 1) && call_args.len() >= 2
+        msg_arg2 = call_args[1]
+        @if msg_arg2 != 0 && (str_eq(msg_arg2.kind, "Variable") == 1 || str_eq(msg_arg2.kind, "IDENT") == 1 || str_eq(msg_arg2.kind, "Identifier") == 1)
+          msg_nm2 = msg_arg2.name
+          @if msg_nm2 == "" msg_nm2 = msg_arg2.target @end
+          b_msg2 = oc_lookup(oc, msg_nm2)
+          @if b_msg2 != 0 && b_msg2.rb_state != OWN_STATE_MOVED() && (b_msg2.rb_is_linear == 1 || b_msg2.rb_is_copy == 0 || b_msg2.rb_is_owned_heap == 1)
+            msg_sp2 = oc_node_span(msg_arg2)
+            @if msg_sp2.sp_start_line == 0 msg_sp2 = esp @end
+            oc_force_move(oc, msg_nm2, msg_sp2)
+          @end
+        @end
       @end
       oc.oc_hold_borrow_depth = oc.oc_hold_borrow_depth - 1
       oc_release_temp_borrows_to(oc, tb_mark)
@@ -1158,6 +1279,20 @@ import "compiler/frontend/ast/ast_node"
       @while pi < call_args.len()
         oc_analyze_expr(oc, call_args[pi])
         pi = pi + 1
+      @end
+      // Enforce ownership move on channel send of @linear / non-Copy owned values
+      @if (str_eq(cname, "flow_chan_send") == 1 || str_eq(cname, "chan_send") == 1 || str_eq(cname, "channel_send") == 1 || str_eq(cname, "mpsc_send") == 1 || str_eq(cname, "চ্যানেল_পাঠাও") == 1) && call_args.len() >= 2
+        msg_arg = call_args[1]
+        @if msg_arg != 0 && (str_eq(msg_arg.kind, "Variable") == 1 || str_eq(msg_arg.kind, "IDENT") == 1 || str_eq(msg_arg.kind, "Identifier") == 1)
+          msg_nm = msg_arg.name
+          @if msg_nm == "" msg_nm = msg_arg.target @end
+          b_msg = oc_lookup(oc, msg_nm)
+          @if b_msg != 0 && (b_msg.rb_is_linear == 1 || b_msg.rb_is_copy == 0 || b_msg.rb_is_owned_heap == 1)
+            msg_sp = oc_node_span(msg_arg)
+            @if msg_sp.sp_start_line == 0 msg_sp = esp @end
+            oc_force_move(oc, msg_nm, msg_sp)
+          @end
+        @end
       @end
     @end
     oc.oc_hold_borrow_depth = oc.oc_hold_borrow_depth - 1
@@ -1316,6 +1451,9 @@ import "compiler/frontend/ast/ast_node"
         k0 = st0.kind
         @if (str_eq(k0, "StructDef") == 1 || str_eq(k0, "Struct") == 1 || str_eq(k0, "গঠন") == 1) && st0.name != ""
           oc.oc_struct_map[st0.name] = 1
+          @if str_eq(st0.op, "linear_struct") == 1
+            oc.oc_linear_structs[st0.name] = 1
+          @end
         @end
       @end
       pi0 = pi0 + 1
@@ -1367,6 +1505,26 @@ import "compiler/frontend/ast/ast_node"
   return 1
 @end
 
+@fn oc_snap_equals(s1, s2)
+  @if s1 == 0 || s2 == 0 return 0 @end
+  a_st = s1[0]
+  b_st = s2[0]
+  @if a_st.len() != b_st.len() return 0 @end
+  a_cnt = s1[1]
+  b_cnt = s2[1]
+  a_tgt = s1[2]
+  b_tgt = s2[2]
+  si = 0
+  sn = a_st.len()
+  @while si < sn
+    @if a_st[si] != b_st[si] || a_cnt[si] != b_cnt[si] || str_eq(a_tgt[si], b_tgt[si]) == 0
+      return 0
+    @end
+    si = si + 1
+  @end
+  return 1
+@end
+
 @fn oc_merge_branch_snap(oc, br_snap)
   // WHY: Conservatively joins another non-terminating branch snapshot into current bindings:
   // MOVED > BORROWED_MUT > BORROWED_SHARED > OWNED, preserving borrow target ownership so
@@ -1382,6 +1540,13 @@ import "compiler/frontend/ast/ast_node"
     bs = b_states[mi]
     bc = b_counts[mi]
     bt = b_targets[mi]
+    @if cur_b.rb_is_linear == 1
+      cur_un = (cur_b.rb_state == OWN_STATE_OWNED())
+      br_un = (bs == OWN_STATE_OWNED())
+      @if cur_un != br_un
+        oc_record_error(oc, ERR_LINEAR_UNCONSUMED(), "Linear binding '" + cur_b.rb_name + "' consumed inconsistently across branches", cur_b.rb_declared_span)
+      @end
+    @end
     @if bs == OWN_STATE_MOVED()
       cur_b.rb_state = OWN_STATE_MOVED()
     @elif cur_b.rb_state != OWN_STATE_MOVED()
@@ -1434,6 +1599,9 @@ import "compiler/frontend/ast/ast_node"
   @if str_eq(k, "StructDef") == 1 || str_eq(k, "Struct") == 1 || str_eq(k, "গঠন") == 1
     @if stmt.name != ""
       oc.oc_struct_map[stmt.name] = 1
+      @if str_eq(stmt.op, "linear_struct") == 1
+        oc.oc_linear_structs[stmt.name] = 1
+      @end
     @end
     return 1
   @end
@@ -1449,7 +1617,21 @@ import "compiler/frontend/ast/ast_node"
         pm = stmt.params[pi]
         pname = pm.param_name
         @if pname == "" pname = pm.name @end
-        @if pname != "" oc_declare(oc, pname, 1, ssp) @end
+        @if pname != ""
+          is_plin = 0
+          @if pm.param_type != "" && oc.oc_linear_structs != 0 && has_key(oc.oc_linear_structs, pm.param_type) == 1
+            is_plin = 1
+          @elif str_starts_with(pm.param_type, "@linear") == 1
+            is_plin = 1
+          @end
+          @if is_plin == 1
+            oc_declare(oc, pname, 0, ssp)
+            bp_lin = oc_lookup(oc, pname)
+            @if bp_lin != 0 bp_lin.rb_is_linear = 1 @end
+          @else
+            oc_declare(oc, pname, 1, ssp)
+          @end
+        @end
         pi = pi + 1
       @end
     @end
@@ -1494,6 +1676,11 @@ import "compiler/frontend/ast/ast_node"
     // Detect alias move: q = p when p holds a non-Copy owned heap handle or struct
     move_src = ""
     rhs_is_copy = 1
+    rhs_is_linear = 0
+    @if str_eq(stmt.op, "linear_stmt") == 1 || oc_expr_is_linear(oc, val_node) == 1
+      rhs_is_linear = 1
+      rhs_is_copy = 0
+    @end
     @if borrow_tgt != ""
       // Release any previous borrow held by `target` before acquiring the new borrow
       b_prev = oc_lookup(oc, target)
@@ -1530,6 +1717,9 @@ import "compiler/frontend/ast/ast_node"
       @if rb_src != 0 && rb_src.rb_is_copy == 0
         move_src = rhs_vn
         rhs_is_copy = 0
+        @if rb_src.rb_is_linear == 1
+          rhs_is_linear = 1
+        @end
       @end
     @end
 
@@ -1578,11 +1768,15 @@ import "compiler/frontend/ast/ast_node"
     b = oc_lookup(oc, target)
     @if b == 0
       oc_declare(oc, target, rhs_is_copy, ssp)
-      @if val_zone_d > 0
-        b_new_z = oc_lookup(oc, target)
-        @if b_new_z != 0
-          b_new_z.rb_zone_depth = val_zone_d
-          b_new_z.rb_is_copy = 0
+      b_decl_n = oc_lookup(oc, target)
+      @if b_decl_n != 0
+        @if rhs_is_linear == 1
+          b_decl_n.rb_is_linear = 1
+          b_decl_n.rb_is_copy = 0
+        @end
+        @if val_zone_d > 0
+          b_decl_n.rb_zone_depth = val_zone_d
+          b_decl_n.rb_is_copy = 0
         @end
       @end
     @else
@@ -1595,6 +1789,7 @@ import "compiler/frontend/ast/ast_node"
       @end
       oc_check_write(oc, target, ssp)
       b.rb_is_copy = rhs_is_copy
+      b.rb_is_linear = rhs_is_linear
       b.rb_zone_depth = val_zone_d
       oc_reset_subplaces(oc, target)
     @end
@@ -1661,25 +1856,45 @@ import "compiler/frontend/ast/ast_node"
     return 1
   @end
 
-  // 5. While / For / Match / Try-Catch-Finally / Block / If scopes
+  // 5. While / For / Match / Try-Catch-Finally / Block / If scopes (bounded fixpoint convergence <= 8 iters)
   @if str_eq(k, "While") == 1 || str_eq(k, "WhileLoop") == 1 || str_eq(k, "যতক্ষণ") == 1
     @if stmt.condition != 0 oc_analyze_expr(oc, stmt.condition) @else oc_analyze_expr(oc, stmt.expr) @end
+    pre_w_lp = oc_snapshot_states(oc)
     oc_enter_scope(oc)
-    oc_analyze_stmt_list(oc, stmt.body)
-    oc_analyze_stmt_list(oc, stmt.body)
+    w_iter = 0
+    @while w_iter < 8
+      w_start_snap = oc_snapshot_states(oc)
+      oc_analyze_stmt_list(oc, stmt.body)
+      w_end_snap = oc_snapshot_states(oc)
+      @if oc_snap_equals(w_start_snap, w_end_snap) == 1
+        break
+      @end
+      w_iter = w_iter + 1
+    @end
     oc_exit_scope(oc)
+    oc_merge_branch_snap(oc, pre_w_lp)
     return 1
   @end
 
   @if str_eq(k, "For") == 1 || str_eq(k, "ForLoop") == 1 || str_eq(k, "প্রতিটি") == 1
     @if stmt.iterable != 0 oc_analyze_expr(oc, stmt.iterable) @else oc_analyze_expr(oc, stmt.expr) @end
+    pre_f_lp = oc_snapshot_states(oc)
     oc_enter_scope(oc)
     fvar = stmt.variable
     @if fvar == "" fvar = stmt.target @end
     @if fvar != "" oc_declare(oc, fvar, 1, ssp) @end
-    oc_analyze_stmt_list(oc, stmt.body)
-    oc_analyze_stmt_list(oc, stmt.body)
+    f_iter = 0
+    @while f_iter < 8
+      f_start_snap = oc_snapshot_states(oc)
+      oc_analyze_stmt_list(oc, stmt.body)
+      f_end_snap = oc_snapshot_states(oc)
+      @if oc_snap_equals(f_start_snap, f_end_snap) == 1
+        break
+      @end
+      f_iter = f_iter + 1
+    @end
     oc_exit_scope(oc)
+    oc_merge_branch_snap(oc, pre_f_lp)
     return 1
   @end
 

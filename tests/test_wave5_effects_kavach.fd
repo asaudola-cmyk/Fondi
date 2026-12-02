@@ -1,0 +1,87 @@
+//============================================================================
+// Fondi 0.0.01 Test Suite: Wave 5 Algebraic Effects & Kavach 2.0 Discharge
+// File: tests/test_wave5_effects_kavach.fd
+//============================================================================
+
+include "utso/std/effect"
+
+effect State {
+    get()
+    put(v: i64)
+}
+
+effect Fail {
+    fail(code: i64)
+}
+
+fn helper_read_and_inc() -> i64 uses [State] {
+    cur = perform State.get()
+    perform State.put(cur + 15)
+    return cur
+}
+
+fn run_eff_workflow() -> i64 uses [State] {
+    a = helper_read_and_inc()
+    b = perform State.get()
+    return a + b
+}
+
+fn check_assert(cond: i64, msg: str) -> i64 uses [Io] {
+    if cond == 0 {
+        say "FAIL: " + msg
+        exit(1)
+    }
+    return 1
+}
+
+fn coro_gen_step(st: i64, recv: i64, out: list) -> i64 {
+    if st == 0 {
+        out[0] = 0
+        out[1] = 1
+        out[2] = 30
+        return 0
+    }
+    out[0] = 1
+    out[1] = 2
+    out[2] = recv + 20
+    return 0
+}
+
+fn coro_gen_handler(pkt: list) -> i64 {
+    args = pkt[0]
+    k = pkt[1]
+    return effect_resume(k, args[0] + 30)
+}
+
+fn main() -> i64 uses [Io] {
+    // 1. Tier-A stateful effect handler across cross-function perform + resume
+    st_box = [20]
+    eff_ans = handle {
+        run_eff_workflow()
+    } with {
+        State.get(k) => resume(k, st_box[0])
+        State.put(v, k) => {
+            st_box[0] = v
+            resume(k, 0)
+        }
+    }
+    check_assert(eff_ans == 55, "Tier-A cross-function State effect + resume == 55")
+
+    // 2. Aborting effect handler unwinds cleanly
+    ab_ans = handle {
+        a = 10
+        perform Fail.fail(-77)
+        a + 999
+    } with {
+        Fail.fail(c, k) => c
+    }
+    check_assert(ab_ans == -77, "Aborting effect handler unwinds with -77")
+
+    // 3. Tier-B cooperative coroutine multi-yield effect scheduler
+    co = effect_coro_new("Ask", fn_ptr(coro_gen_step))
+    coro_ans = effect_coro_run_with(co, fn_ptr(coro_gen_handler))
+    check_assert(coro_ans == 80, "Tier-B EffectCoro yields+resumes == 80")
+
+    say "PASS: test_wave5_effects_kavach"
+    return 0
+}

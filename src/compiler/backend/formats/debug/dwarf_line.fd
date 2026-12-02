@@ -357,7 +357,89 @@ import "utso/string"
   std_lens = [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]
   header_body = dwarf_line_append_bytes(header_body, std_lens)
 
-  // include_directories
+  @if builder.dlb_version >= 5
+    // DWARF 5 §6.2.4 formatted directory_names & file_names using DW_FORM_string (inline ASCII, 0 extra sections)
+    header_body = header_body.push(1) // directory_entry_format_count = 1
+    header_body = header_body.push(1) // DW_LNCT_path = 1
+    header_body = header_body.push(8) // DW_FORM_string = 8
+    num_dirs = builder.dlb_include_dirs.len()
+    dir_cnt_out = num_dirs
+    @if dir_cnt_out == 0 dir_cnt_out = 1 @end
+    header_body = dwarf_line_append_bytes(header_body, dwarf_encode_uleb128(dir_cnt_out))
+    @if num_dirs == 0
+      header_body = header_body.push(46) // "."
+      header_body = header_body.push(0)
+    @else
+      i = 0
+      @while i < num_dirs
+        d_str = builder.dlb_include_dirs[i]
+        j = 0
+        len_d = d_str.len()
+        @while j < len_d
+          header_body = header_body.push(str_char_at(d_str, j))
+          j = j + 1
+        @end
+        header_body = header_body.push(0)
+        i = i + 1
+      @end
+    @end
+
+    header_body = header_body.push(2)  // file_name_entry_format_count = 2
+    header_body = header_body.push(1)  // DW_LNCT_path
+    header_body = header_body.push(8)  // DW_FORM_string
+    header_body = header_body.push(2)  // DW_LNCT_directory_index
+    header_body = header_body.push(15) // DW_FORM_udata
+    num_files = builder.dlb_file_names.len()
+    file_cnt_out = num_files
+    @if file_cnt_out == 1 file_cnt_out = 2 @end
+    header_body = dwarf_line_append_bytes(header_body, dwarf_encode_uleb128(file_cnt_out))
+    i = 0
+    @while i < num_files
+      f_entry = builder.dlb_file_names[i]
+      fname = f_entry.dlf_name
+      j = 0
+      len_f = fname.len()
+      @while j < len_f
+        header_body = header_body.push(str_char_at(fname, j))
+        j = j + 1
+      @end
+      header_body = header_body.push(0)
+      d5_idx = f_entry.dlf_dir_idx - 1
+      @if d5_idx < 0 d5_idx = 0 @end
+      header_body = dwarf_line_append_bytes(header_body, dwarf_encode_uleb128(d5_idx))
+      i = i + 1
+    @end
+    @if num_files == 1
+      f_entry0 = builder.dlb_file_names[0]
+      fname0 = f_entry0.dlf_name
+      j = 0
+      len_f0 = fname0.len()
+      @while j < len_f0
+        header_body = header_body.push(str_char_at(fname0, j))
+        j = j + 1
+      @end
+      header_body = header_body.push(0)
+      d5_idx0 = f_entry0.dlf_dir_idx - 1
+      @if d5_idx0 < 0 d5_idx0 = 0 @end
+      header_body = dwarf_line_append_bytes(header_body, dwarf_encode_uleb128(d5_idx0))
+    @end
+
+    header_length = header_body.len()
+    // DWARF v5 unit_length: version(2) + address_size(1) + segment_selector_size(1) + header_length_field(4) + header_body + opcodes
+    unit_length = 2 + 1 + 1 + 4 + header_length + builder.dlb_opcodes.len()
+    out = []
+    out = dwarf_line_append_bytes(out, dwarf_pack_u32(unit_length))
+    ver_bytes = dwarf_pack_u16(builder.dlb_version)
+    out = out.push(ver_bytes[0]) out = out.push(ver_bytes[1])
+    out = out.push(8) // address_size = 8
+    out = out.push(0) // segment_selector_size = 0
+    out = dwarf_line_append_bytes(out, dwarf_pack_u32(header_length))
+    out = dwarf_line_append_bytes(out, header_body)
+    out = dwarf_line_append_bytes(out, builder.dlb_opcodes)
+    return out
+  @end
+
+  // DWARF v4 directory & file lists
   i = 0
   num_dirs = builder.dlb_include_dirs.len()
   @while i < num_dirs

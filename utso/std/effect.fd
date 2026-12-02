@@ -1,0 +1,186 @@
+//============================================================================
+//Fondi 0.0.01 Standard Library — Algebraic Effects & Delimited Continuations
+//Module: utso/std/effect.fd
+//============================================================================
+////WHY: Implements first-class algebraic effects runtime primitives in pure
+//Fondi:
+//  Tier A — Evidence-vector handler stack + tail-resumptive & unwinding abort.
+//  Tier B — Cooperative one-shot continuation capture & step/resume coroutines.
+
+struct EffectCont
+    ec_used: i64
+    ec_resumed: i64
+    ec_val: i64
+    ec_abort_tag: str
+    ec_state: i64
+    ec_step_fn: i64
+end
+
+struct EffectFrame
+    ef_tag: str
+    ef_handler: i64
+    ef_abort_tag: str
+end
+
+struct EffectCoro
+    er_tag: str
+    er_step_fn: i64
+    er_state: i64
+    er_done: i64
+    er_yield_arg: i64
+    er_result: i64
+    er_cont: EffectCont
+end
+
+_utso_eff_frames = list()
+_utso_eff_abort_tag = ""
+_utso_eff_abort_val = 0
+
+fn effect_cont_new(abort_tag: str) -> EffectCont
+    k = EffectCont()
+    k.ec_used = 0
+    k.ec_resumed = 0
+    k.ec_val = 0
+    k.ec_abort_tag = abort_tag
+    k.ec_state = 0
+    k.ec_step_fn = 0
+    return k
+end
+
+fn effect_push(tag: str, handler, abort_tag: str) -> i64
+    mark = _utso_eff_frames.len()
+    fr = EffectFrame()
+    fr.ef_tag = tag
+    fr.ef_handler = handler
+    fr.ef_abort_tag = abort_tag
+    push(_utso_eff_frames, fr)
+    return mark
+end
+
+fn effect_pop(mark: i64) -> i64
+    if mark < 0
+        return 0
+    end
+    while _utso_eff_frames.len() > mark
+        pop(_utso_eff_frames)
+    end
+    return mark
+end
+
+fn effect_stack_depth() -> i64
+    return _utso_eff_frames.len()
+end
+
+fn effect_resume(k: EffectCont, val: i64) -> i64
+    if k == 0
+        throw "EffectNullContinuationException"
+    end
+    if k.ec_used != 0
+        throw "EffectOneShotViolation: continuation already resumed"
+    end
+    k.ec_used = 1
+    k.ec_resumed = 1
+    k.ec_val = val
+    return val
+end
+
+fn effect_perform(tag: str, args: list) -> i64
+    idx = _utso_eff_frames.len() - 1
+    while idx >= 0
+        fr = _utso_eff_frames[idx]
+        if fr.ef_tag == tag
+            k = effect_cont_new(fr.ef_abort_tag)
+            h_fn = fr.ef_handler
+            h_ret = h_fn([args, k])
+            if k.ec_resumed == 1
+                return k.ec_val
+            end
+            _utso_eff_abort_tag = fr.ef_abort_tag
+            _utso_eff_abort_val = h_ret
+            throw fr.ef_abort_tag
+        end
+        idx = idx - 1
+    end
+    throw "UnhandledEffectException: " + tag
+    return 0
+end
+
+fn effect_take_abort_val(tag: str) -> i64
+    if _utso_eff_abort_tag == tag
+        return _utso_eff_abort_val
+    end
+    return 0
+end
+
+//── Tier-B: Cooperative One-Shot Coroutine Effect Handlers ───────────────────
+
+fn effect_coro_new(tag: str, step_fn) -> EffectCoro
+    c = EffectCoro()
+    c.er_tag = tag
+    c.er_step_fn = step_fn
+    c.er_state = 0
+    c.er_done = 0
+    c.er_yield_arg = 0
+    c.er_result = 0
+    c.er_cont = effect_cont_new("")
+    c.er_cont.ec_step_fn = step_fn
+    return c
+end
+
+fn effect_coro_step(c: EffectCoro, send_val: i64) -> i64
+    if c == 0 or c.er_done != 0
+        return 0
+    end
+    sfn = c.er_step_fn
+    // Protocol: step_fn(state, send_val, out_pair) -> sets out_pair = [tag_or_done, next_state, payload]
+    out = [0, 0, 0]
+    sfn(c.er_state, send_val, out)
+    c.er_state = out[1]
+    if out[0] == 1
+        c.er_done = 1
+        c.er_result = out[2]
+        return 1
+    end
+    c.er_yield_arg = out[2]
+    c.er_cont.ec_state = c.er_state
+    return 0
+end
+
+fn effect_coro_is_done(c: EffectCoro) -> i64
+    if c == 0
+        return 1
+    end
+    return c.er_done
+end
+
+fn effect_coro_result(c: EffectCoro) -> i64
+    if c == 0
+        return 0
+    end
+    return c.er_result
+end
+
+fn effect_coro_yielded(c: EffectCoro) -> i64
+    if c == 0
+        return 0
+    end
+    return c.er_yield_arg
+end
+
+fn effect_coro_run_with(c: EffectCoro, handler_fn) -> i64
+    send_v = 0
+    while effect_coro_is_done(c) == 0
+        finished = effect_coro_step(c, send_v)
+        if finished != 0
+            return effect_coro_result(c)
+        end
+        k = effect_cont_new("__coro_abort")
+        h_ret = handler_fn([[c.er_yield_arg], k])
+        if k.ec_resumed == 1
+            send_v = k.ec_val
+        else
+            return h_ret
+        end
+    end
+    return effect_coro_result(c)
+end

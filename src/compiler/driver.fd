@@ -2202,6 +2202,7 @@ fn compiler_driver_print_banner
 global g_driver_base_vaddr = 1073741824
 global g_driver_entry_sym = ""
 global g_driver_cache_dir = ""
+global g_driver_no_cache = 0
 
 fn compiler_driver_set_base_vaddr vaddr
     g_driver_base_vaddr = vaddr
@@ -2215,12 +2216,17 @@ fn compiler_driver_set_cache_dir dir_path
     g_driver_cache_dir = dir_path
     return dir_path
 
+fn compiler_driver_set_no_cache no_cache
+    g_driver_no_cache = no_cache
+    return no_cache
+
 fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emit_fmt mode_flags
     // WHY: Packed mode-flags bitmask keeps signature within <= 6 SysV ABI registers:
     // bit 0 (1): DWARF debug (-g), bit 1 (2): --no-pie, bit 2 (4): --strict-ownership,
     // bit 3 (8): --strict-proof, bit 4 (16): --kavach, bit 5 (32): --strict-types,
     // bit 6 (64): --freestanding / --no-runtime, bit 7 (128): --ssa-codegen,
-    // bit 8 (256): --prove, bit 9 (512): --loose, bit 10 (1024): .fd strict-by-default.
+    // bit 8 (256): --prove, bit 9 (512): --loose, bit 10 (1024): .fd strict-by-default,
+    // bit 11 (2048): --no-gc / --kshetra, bit 12 (4096): --fuzz-cov.
     if len(src_path) >= 3 and str_sub(src_path, len(src_path) - 3, len(src_path)) == ".fd"
         if ((mode_flags / 512) % 2) == 0 and ((mode_flags / 1024) % 2) == 0
             hdr_fd = file_read(src_path)
@@ -2228,6 +2234,20 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
                 mode_flags = mode_flags + 512
             else
                 mode_flags = mode_flags + 1024
+            end
+            hdr_n_chk = len(hdr_fd)
+            if hdr_n_chk > 512 hdr_n_chk = 512 end
+            if hdr_n_chk >= 9 and str_contains(str_sub(hdr_fd, 0, hdr_n_chk), "#![no_gc]") == 1
+                if ((mode_flags / 2048) % 2) == 0
+                    mode_flags = mode_flags + 2048
+                end
+            end
+        elif ((mode_flags / 2048) % 2) == 0
+            hdr_fd2 = file_read(src_path)
+            hdr_n2 = len(hdr_fd2)
+            if hdr_n2 > 512 hdr_n2 = 512 end
+            if hdr_n2 >= 9 and str_contains(str_sub(hdr_fd2, 0, hdr_n2), "#![no_gc]") == 1
+                mode_flags = mode_flags + 2048
             end
         end
     end
@@ -2250,6 +2270,16 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
         res.res_stage_reached = PIPELINE_STAGE_INIT()
         res.res_success = 0
         return res
+    active_cache_dir = ""
+    if g_driver_no_cache == 0
+        active_cache_dir = g_driver_cache_dir
+        if len(active_cache_dir) == 0
+            env_cd = compiler_driver_get_env("FONDI_CACHE_DIR")
+            if env_cd != 0 and len(env_cd) > 0
+                active_cache_dir = env_cd
+            end
+        end
+    end
     cfg = compiler_config_new(src_path, out_path, target_arch, opt_level, emit_fmt, 0)
     cfg.cfg_debug_mode = mode_flags % 2
     cfg.cfg_no_pie = (mode_flags / 2) % 2
@@ -2262,15 +2292,24 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
     cfg.cfg_prove_mode = (mode_flags / 256) % 2
     cfg.cfg_loose_mode = (mode_flags / 512) % 2
     cfg.cfg_is_fd_strict = (mode_flags / 1024) % 2
+    cfg.cfg_no_gc = (mode_flags / 2048) % 2
+    cfg.cfg_fuzz_cov = (mode_flags / 4096) % 2
+    if cfg.cfg_no_gc == 1
+        cfg.cfg_strict_ownership = 1
+        cfg.cfg_strict_proof = 1
+    end
+    cfg.cfg_mode_flags = mode_flags
+    cfg.cfg_cache_dir = active_cache_dir
+    cfg.cfg_no_cache = g_driver_no_cache
     cfg.cfg_base_vaddr = g_driver_base_vaddr
     cfg.cfg_entry_sym = g_driver_entry_sym
     cfg.cfg_utso_ranges = G_DRV_UTSO_RANGES
-    // Content-hashed atomic Merkle SHA-256 .fdg artifact cache across ALL output formats when --cache-dir is set
+    // Content-hashed atomic Merkle SHA-256 .fdg artifact cache across ALL output formats when active
     fdg_cache_path = ""
     fdg_key_hex = ""
-    if len(g_driver_cache_dir) > 0
-        fdg_key_hex = fdg_compute_key_hex(source_code, target_arch, opt_level, emit_fmt, mode_flags, g_driver_base_vaddr, g_driver_entry_sym)
-        fdg_cache_path = g_driver_cache_dir + "/fdg_" + str(target_arch) + "_" + str(emit_fmt) + "_" + fdg_key_hex + ".fdg"
+    if len(active_cache_dir) > 0
+        fdg_key_hex = fdg_compute_key_hex_ext(source_code, src_path, target_arch, opt_level, emit_fmt, mode_flags, g_driver_base_vaddr, g_driver_entry_sym)
+        fdg_cache_path = active_cache_dir + "/fdg_" + str(target_arch) + "_" + str(emit_fmt) + "_" + fdg_key_hex + ".fdg"
         cached_sz = fdg_read_cache(fdg_cache_path, fdg_key_hex, out_path, emit_fmt)
         if cached_sz > 0
             c_res = compiler_result_new()
@@ -2282,7 +2321,7 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
     end
     res = compiler_pipeline_execute(cfg, source_code)
     if res.res_success == 1 and len(fdg_cache_path) > 0
-        fdg_write_cache(g_driver_cache_dir, fdg_cache_path, fdg_key_hex, out_path)
+        fdg_write_cache(active_cache_dir, fdg_cache_path, fdg_key_hex, out_path)
     end
     return res
 

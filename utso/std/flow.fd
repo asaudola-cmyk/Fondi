@@ -270,3 +270,406 @@ fn flow_pool_reduce(pool: FlowPool, items: list, init: i64, acc_fn: i64) -> i64
     end
     return acc
 end
+
+//── Pravaha Lock-Free Chase-Lev Work-Stealing Deque & Parallel OS-Thread Pool ───
+
+struct WorkDeque
+    wd_hdr_ptr: i64
+    wd_buf_ptr: i64
+    wd_cap: i64
+    wd_mask: i64
+end
+
+fn work_deque_new(capacity: i64) -> WorkDeque uses [Silicon]
+    cap = 16
+    while cap < capacity and cap < 65536
+        cap = cap * 2
+    end
+    // Cache-line isolated layout: [0]=bottom (owner RW), [64]=top (shared CAS), [128]=cap, [136]=buf_ptr
+    hdr = syscall(9, 0, 4096, 3, 34, -1, 0)
+    buf_bytes = ((cap * 8 + 4095) / 4096) * 4096
+    buf = syscall(9, 0, buf_bytes, 3, 34, -1, 0)
+    if hdr > 0
+        mem_write(hdr, 0, 0)
+        mem_write(hdr, 64, 0)
+        mem_write(hdr, 128, cap)
+        mem_write(hdr, 136, buf)
+    end
+    cpu_fence()
+    dq = WorkDeque()
+    dq.wd_hdr_ptr = hdr
+    dq.wd_buf_ptr = buf
+    dq.wd_cap = cap
+    dq.wd_mask = cap - 1
+    return dq
+end
+
+fn work_deque_push(dq: WorkDeque, task_val: i64) -> i64 uses [Silicon]
+    if dq.wd_hdr_ptr <= 0 or dq.wd_buf_ptr <= 0
+        return 0
+    end
+    b = mem_read(dq.wd_hdr_ptr, 0)
+    t = mem_read(dq.wd_hdr_ptr, 64)
+    cpu_fence()
+    if (b - t) >= dq.wd_cap
+        return 0
+    end
+    mem_write(dq.wd_buf_ptr, (b & dq.wd_mask) * 8, task_val)
+    cpu_fence()
+    mem_write(dq.wd_hdr_ptr, 0, b + 1)
+    return 1
+end
+
+fn work_deque_pop(dq: WorkDeque, out_box: list) -> i64 uses [Silicon]
+    if dq.wd_hdr_ptr <= 0 or dq.wd_buf_ptr <= 0
+        return 0
+    end
+    b = mem_read(dq.wd_hdr_ptr, 0) - 1
+    mem_write(dq.wd_hdr_ptr, 0, b)
+    cpu_fence()
+    t = mem_read(dq.wd_hdr_ptr, 64)
+    if t <= b
+        val = mem_read(dq.wd_buf_ptr, (b & dq.wd_mask) * 8)
+        if t == b
+            // Contended last slot: race against thieves via atomic_cas on `top`
+            won = atomic_cas(dq.wd_hdr_ptr + 64, t, t + 1)
+            mem_write(dq.wd_hdr_ptr, 0, t + 1)
+            if won == 0
+                return 0
+            end
+        end
+        if len(out_box) > 0
+            list_set(out_box, 0, val)
+        else
+            push(out_box, val)
+        end
+        return 1
+    end
+    mem_write(dq.wd_hdr_ptr, 0, t)
+    return 0
+end
+
+fn work_deque_steal(dq: WorkDeque, out_box: list) -> i64 uses [Silicon]
+    if dq.wd_hdr_ptr <= 0 or dq.wd_buf_ptr <= 0
+        return 0
+    end
+    t = mem_read(dq.wd_hdr_ptr, 64)
+    cpu_fence()
+    b = mem_read(dq.wd_hdr_ptr, 0)
+    if t < b
+        val = mem_read(dq.wd_buf_ptr, (t & dq.wd_mask) * 8)
+        if atomic_cas(dq.wd_hdr_ptr + 64, t, t + 1) == 1
+            if len(out_box) > 0
+                list_set(out_box, 0, val)
+            else
+                push(out_box, val)
+            end
+            return 1
+        end
+        return -1
+    end
+    return 0
+end
+
+fn work_deque_len(dq: WorkDeque) -> i64 uses [Silicon]
+    if dq.wd_hdr_ptr <= 0
+        return 0
+    end
+    cpu_fence()
+    b = mem_read(dq.wd_hdr_ptr, 0)
+    t = mem_read(dq.wd_hdr_ptr, 64)
+    diff = b - t
+    if diff < 0
+        return 0
+    end
+    return diff
+end
+
+fn work_deque_free(dq: WorkDeque) -> i64 uses [Silicon]
+    if dq.wd_buf_ptr > 0
+        buf_bytes = ((dq.wd_cap * 8 + 4095) / 4096) * 4096
+        syscall(11, dq.wd_buf_ptr, buf_bytes, 0, 0, 0, 0)
+        dq.wd_buf_ptr = 0
+    end
+    if dq.wd_hdr_ptr > 0
+        syscall(11, dq.wd_hdr_ptr, 4096, 0, 0, 0, 0)
+        dq.wd_hdr_ptr = 0
+    end
+    return 0
+end
+
+// Native lock-free worker trampoline using raw 64-byte per-worker descriptor & shared task table
+// Descriptor layout per worker: [0]=worker_id, [8]=n_workers, [16]=deques_meta_ptr, [24]=tasks_ptr, [32]=res_ptr, [40]=remaining_ptr
+fn _flow_steal_exec_task(tasks_ptr: i64, res_ptr: i64, tidx: i64) -> i64 uses [Silicon]
+    fn_p = mem_read(tasks_ptr, tidx * 16)
+    arg_v = mem_read(tasks_ptr, tidx * 16 + 8)
+    r_v = 0
+    if fn_p > 0
+        r_v = fn_p(arg_v)
+    end
+    mem_write(res_ptr, tidx * 8, r_v)
+    return 1
+end
+
+fn _flow_steal_hdr_pop(hdr: i64, mask: i64, buf: i64) -> i64 uses [Silicon]
+    // Returns encoded (task_idx + 1) if popped, or 0 if empty
+    b = mem_read(hdr, 0) - 1
+    mem_write(hdr, 0, b)
+    cpu_fence()
+    t = mem_read(hdr, 64)
+    if t <= b
+        val = mem_read(buf, (b & mask) * 8)
+        if t == b
+            won = atomic_cas(hdr + 64, t, t + 1)
+            mem_write(hdr, 0, t + 1)
+            if won == 0
+                return 0
+            end
+        end
+        return val + 1
+    end
+    mem_write(hdr, 0, t)
+    return 0
+end
+
+fn _flow_steal_hdr_steal(hdr: i64, mask: i64, buf: i64) -> i64 uses [Silicon]
+    // Returns encoded (task_idx + 1) if stolen, 0 if empty, -1 on CAS contention
+    t = mem_read(hdr, 64)
+    cpu_fence()
+    b = mem_read(hdr, 0)
+    if t < b
+        val = mem_read(buf, (t & mask) * 8)
+        if atomic_cas(hdr + 64, t, t + 1) == 1
+            return val + 1
+        end
+        return -1
+    end
+    return 0
+end
+
+fn _flow_steal_worker(wctx: i64) -> i64 uses [Silicon]
+    wid = mem_read(wctx, 0)
+    nw = mem_read(wctx, 8)
+    dmeta = mem_read(wctx, 16)
+    tasks_ptr = mem_read(wctx, 24)
+    res_ptr = mem_read(wctx, 32)
+    rem_ptr = mem_read(wctx, 40)
+
+    my_hdr = mem_read(dmeta, wid * 16)
+    my_mask = mem_read(dmeta, wid * 16 + 8)
+    my_buf = mem_read(my_hdr, 136)
+
+    while mem_read(rem_ptr, 0) > 0
+        did_work = 0
+        got = _flow_steal_hdr_pop(my_hdr, my_mask, my_buf)
+        if got > 0
+            _flow_steal_exec_task(tasks_ptr, res_ptr, got - 1)
+            cur_r = mem_read(rem_ptr, 0)
+            while atomic_cas(rem_ptr, cur_r, cur_r - 1) == 0
+                cur_r = mem_read(rem_ptr, 0)
+            end
+            did_work = 1
+        else
+            si = 1
+            while si < nw
+                vic = (wid + si) % nw
+                vhdr = mem_read(dmeta, vic * 16)
+                vmask = mem_read(dmeta, vic * 16 + 8)
+                vbuf = mem_read(vhdr, 136)
+                st = _flow_steal_hdr_steal(vhdr, vmask, vbuf)
+                if st > 0
+                    _flow_steal_exec_task(tasks_ptr, res_ptr, st - 1)
+                    cur_r2 = mem_read(rem_ptr, 0)
+                    while atomic_cas(rem_ptr, cur_r2, cur_r2 - 1) == 0
+                        cur_r2 = mem_read(rem_ptr, 0)
+                    end
+                    did_work = 1
+                    break
+                elif st == -1
+                    did_work = 1
+                    break
+                end
+                si = si + 1
+            end
+        end
+        if did_work == 0
+            syscall(24, 0, 0, 0, 0, 0, 0) // SYS_sched_yield
+        end
+    end
+    return 0
+end
+
+fn flow_steal_pool_run(fn_ptrs: list, args: list, workers: i64) -> list uses [Silicon]
+    n_t = len(fn_ptrs)
+    out = list()
+    if n_t == 0
+        return out
+    end
+    nw = workers
+    if nw <= 0 nw = 1 end
+    if nw > n_t nw = n_t end
+    if nw > 16 nw = 16 end
+
+    // Single-worker fast path
+    if nw == 1
+        ti = 0
+        while ti < n_t
+            fp = fn_ptrs[ti]
+            ar = args[ti]
+            if fp > 0
+                push(out, fp(ar))
+            else
+                push(out, 0)
+            end
+            ti = ti + 1
+        end
+        return out
+    end
+
+    // Round-robin task distribution into per-worker lock-free Chase-Lev deques
+    deques = list()
+    per_w = ((n_t + nw - 1) / nw) + 4
+    wi = 0
+    while wi < nw
+        push(deques, work_deque_new(per_w))
+        wi = wi + 1
+    end
+    ti = 0
+    while ti < n_t
+        work_deque_push(deques[ti % nw], ti)
+        ti = ti + 1
+    end
+
+    ctrl_pg = syscall(9, 0, 4096, 3, 34, -1, 0)
+    t_bytes = ((n_t * 16 + 4095) / 4096) * 4096
+    r_bytes = ((n_t * 8 + 4095) / 4096) * 4096
+    tasks_ptr = syscall(9, 0, t_bytes, 3, 34, -1, 0)
+    res_ptr = syscall(9, 0, r_bytes, 3, 34, -1, 0)
+
+    ti = 0
+    while ti < n_t
+        mem_write(tasks_ptr, ti * 16, fn_ptrs[ti])
+        mem_write(tasks_ptr, ti * 16 + 8, args[ti])
+        mem_write(res_ptr, ti * 8, 0)
+        ti = ti + 1
+    end
+
+    dmeta = ctrl_pg + 64
+    rem_ptr = ctrl_pg
+    mem_write(rem_ptr, 0, n_t)
+    wi = 0
+    while wi < nw
+        dq_w = deques[wi]
+        mem_write(dmeta, wi * 16, dq_w.wd_hdr_ptr)
+        mem_write(dmeta, wi * 16 + 8, dq_w.wd_mask)
+        wi = wi + 1
+    end
+
+    // Spawn nw - 1 OS worker threads via CLONE_VM + SYS_futex joinable handles
+    ctxs_base = ctrl_pg + 512
+    handles_base = ctrl_pg + 2048
+    stacks = list()
+    wi = 0
+    while wi < nw
+        wc = ctxs_base + (wi * 48)
+        mem_write(wc, 0, wi)
+        mem_write(wc, 8, nw)
+        mem_write(wc, 16, dmeta)
+        mem_write(wc, 24, tasks_ptr)
+        mem_write(wc, 32, res_ptr)
+        mem_write(wc, 40, rem_ptr)
+        wi = wi + 1
+    end
+    cpu_fence()
+
+    wi = 1
+    while wi < nw
+        st_b = syscall(9, 0, 65536, 3, 34, -1, 0)
+        push(stacks, st_b)
+        hp = handles_base + (wi * 16)
+        mem_write(hp, 0, 1)
+        tid = 0
+        if st_b > 0
+            tid = thread_spawn_vm_joinable(fn_ptr(_flow_steal_worker), ctxs_base + (wi * 48), st_b + 65536, hp)
+        end
+        if tid <= 0
+            mem_write(hp, 0, 0)
+        end
+        wi = wi + 1
+    end
+
+    // Worker 0 executes on calling thread, stealing from siblings
+    _flow_steal_worker(ctxs_base)
+
+    // Join all spawned worker threads cleanly via SYS_futex (202)
+    wi = 1
+    while wi < nw
+        hp = handles_base + (wi * 16)
+        ctid = mem_read(hp, 0) & 4294967295
+        while ctid != 0
+            syscall(202, hp, 0, ctid, 0, 0, 0)
+            ctid = mem_read(hp, 0) & 4294967295
+        end
+        st_b2 = stacks[wi - 1]
+        if st_b2 > 0
+            syscall(11, st_b2, 65536, 0, 0, 0, 0)
+        end
+        wi = wi + 1
+    end
+
+    ti = 0
+    while ti < n_t
+        push(out, mem_read(res_ptr, ti * 8))
+        ti = ti + 1
+    end
+
+    wi = 0
+    while wi < nw
+        work_deque_free(deques[wi])
+        wi = wi + 1
+    end
+    syscall(11, tasks_ptr, t_bytes, 0, 0, 0, 0)
+    syscall(11, res_ptr, r_bytes, 0, 0, 0, 0)
+    syscall(11, ctrl_pg, 4096, 0, 0, 0, 0)
+    return out
+end
+
+fn flow_pool_join_parallel(pool: FlowPool) -> i64 uses [Silicon]
+    n_t = len(pool.fp_tasks)
+    if n_t == 0
+        return 0
+    end
+    fns = list()
+    args = list()
+    idxs = list()
+    i = 0
+    while i < n_t
+        t = pool.fp_tasks[i]
+        if t.ft_done == 0 and t.ft_fn_ptr > 0
+            push(fns, t.ft_fn_ptr)
+            push(args, t.ft_arg)
+            push(idxs, i)
+        end
+        i = i + 1
+    end
+    if len(fns) > 0
+        res_list = flow_steal_pool_run(fns, args, pool.fp_workers)
+        ri = 0
+        while ri < len(idxs)
+            tk = pool.fp_tasks[idxs[ri]]
+            tk.ft_result = res_list[ri]
+            tk.ft_done = 1
+            ri = ri + 1
+        end
+    end
+    done_cnt = 0
+    i = 0
+    while i < n_t
+        if pool.fp_tasks[i].ft_done == 1
+            done_cnt = done_cnt + 1
+        end
+        i = i + 1
+    end
+    return done_cnt
+end
+

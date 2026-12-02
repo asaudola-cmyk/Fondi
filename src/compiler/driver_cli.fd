@@ -179,12 +179,12 @@ fn cli_execute_riscv_vm bin_path
     riscv64_vm_free(vm)
     return exit_code
 
-fn cli_execute_omni in_file out_base opt_level debug_mode
+fn cli_execute_omni in_file out_base opt_level mode_flags
     say "[multi-target] building 6 targets from " + in_file + " (base=" + out_base + ")"
 
     out_elf = out_base + ".elf"
     say "  [1/6] Linux x86_64 ELF64..."
-    r1 = compiler_driver_compile_file_advanced(in_file, out_elf, TARGET_ID_X86_64(), opt_level, FORMAT_ELF(), debug_mode)
+    r1 = compiler_driver_compile_file_full(in_file, out_elf, TARGET_ID_X86_64(), opt_level, FORMAT_ELF(), mode_flags)
     if r1.res_success == 1
         say "  [ok] Linux ELF64: " + out_elf + " (" + str(r1.res_output_bytes) + " bytes)"
     else
@@ -194,7 +194,7 @@ fn cli_execute_omni in_file out_base opt_level debug_mode
 
     out_pe = out_base + ".exe"
     say "  [2/6] Windows x86_64 PE32+..."
-    r2 = compiler_driver_compile_file_advanced(in_file, out_pe, TARGET_ID_X86_64(), opt_level, FORMAT_PE(), debug_mode)
+    r2 = compiler_driver_compile_file_full(in_file, out_pe, TARGET_ID_X86_64(), opt_level, FORMAT_PE(), mode_flags)
     if r2.res_success == 1
         say "  [ok] Windows PE32+: " + out_pe + " (" + str(r2.res_output_bytes) + " bytes)"
         cli_verify_binary(out_pe)
@@ -205,7 +205,7 @@ fn cli_execute_omni in_file out_base opt_level debug_mode
 
     out_mac = out_base + ".macho"
     say "  [3/6] macOS Mach-O 64 (ARM64)..."
-    r3 = compiler_driver_compile_file_advanced(in_file, out_mac, TARGET_ID_ARM64(), opt_level, FORMAT_MACHO(), debug_mode)
+    r3 = compiler_driver_compile_file_full(in_file, out_mac, TARGET_ID_ARM64(), opt_level, FORMAT_MACHO(), mode_flags)
     if r3.res_success == 1
         say "  [ok] macOS Mach-O 64: " + out_mac + " (" + str(r3.res_output_bytes) + " bytes)"
         cli_verify_binary(out_mac)
@@ -216,7 +216,7 @@ fn cli_execute_omni in_file out_base opt_level debug_mode
 
     out_wasm = out_base + ".wasm"
     say "  [4/6] WebAssembly..."
-    r4 = compiler_driver_compile_file_advanced(in_file, out_wasm, TARGET_ID_WASM(), opt_level, FORMAT_WASM(), debug_mode)
+    r4 = compiler_driver_compile_file_full(in_file, out_wasm, TARGET_ID_WASM(), opt_level, FORMAT_WASM(), mode_flags)
     if r4.res_success == 1
         say "  [ok] WebAssembly: " + out_wasm + " (" + str(r4.res_output_bytes) + " bytes)"
     else
@@ -226,7 +226,7 @@ fn cli_execute_omni in_file out_base opt_level debug_mode
 
     out_rv = out_base + ".rv64"
     say "  [5/6] RISC-V 64 ELF64..."
-    r5 = compiler_driver_compile_file_advanced(in_file, out_rv, TARGET_ID_RISCV64(), opt_level, FORMAT_ELF(), debug_mode)
+    r5 = compiler_driver_compile_file_full(in_file, out_rv, TARGET_ID_RISCV64(), opt_level, FORMAT_ELF(), mode_flags)
     if r5.res_success == 1
         say "  [ok] RISC-V 64: " + out_rv + " (" + str(r5.res_output_bytes) + " bytes)"
         cli_verify_binary(out_rv)
@@ -237,7 +237,7 @@ fn cli_execute_omni in_file out_base opt_level debug_mode
 
     out_v = out_base + ".v"
     say "  [6/6] Verilog HDL..."
-    r6 = compiler_driver_compile_file_advanced(in_file, out_v, TARGET_ID_VERILOG(), opt_level, FORMAT_VERILOG(), debug_mode)
+    r6 = compiler_driver_compile_file_full(in_file, out_v, TARGET_ID_VERILOG(), opt_level, FORMAT_VERILOG(), mode_flags)
     if r6.res_success == 1
         say "  [ok] Verilog RTL: " + out_v + " (" + str(r6.res_output_bytes) + " bytes)"
     else
@@ -392,9 +392,12 @@ fn main
     ssa_codegen_mode = 1
     prove_mode = 0
     loose_mode = 0
+    no_gc_mode = 0
+    fuzz_cov_mode = 0
     base_vaddr_val = 1073741824
     entry_sym_val = ""
     cache_dir_val = ""
+    no_cache_mode = 0
     emit_format = FORMAT_ELF()
     ai_opt_enabled = 0
     omni_mode = 0
@@ -504,6 +507,8 @@ fn main
             end
         elif len(arg) > 12 and str_sub(arg, 0, 12) == "--cache-dir="
             cache_dir_val = str_sub(arg, 12, len(arg))
+        elif arg == "--no-cache"
+            no_cache_mode = 1
         elif arg == "--kavach" or arg == "--কবচ" or arg == "--safe"
             kavach_mode = 1
             strict_ownership_mode = 1
@@ -515,6 +520,12 @@ fn main
             strict_proof_mode = 1
         elif arg == "--loose" or arg == "--শিথিল"
             loose_mode = 1
+        elif arg == "--no-gc" or arg == "--kshetra" or arg == "--ক্ষেত্র"
+            no_gc_mode = 1
+            strict_ownership_mode = 1
+            strict_proof_mode = 1
+        elif arg == "--fuzz-cov"
+            fuzz_cov_mode = 1
         elif arg == "-O0"
             opt_level = 0
         elif arg == "-O1"
@@ -542,26 +553,73 @@ fn main
         say "Run 'fondic --help' for usage."
         exit(1)
 
+    mode_flags = 0
+    if debug_mode != 0
+        mode_flags = mode_flags + 1
+    end
+    if no_pie_mode != 0
+        mode_flags = mode_flags + 2
+    end
+    if strict_ownership_mode != 0
+        mode_flags = mode_flags + 4
+    end
+    if strict_proof_mode != 0
+        mode_flags = mode_flags + 8
+    end
+    if kavach_mode != 0
+        mode_flags = mode_flags + 16
+    end
+    if strict_types_mode != 0
+        mode_flags = mode_flags + 32
+    end
+    if freestanding_mode != 0
+        mode_flags = mode_flags + 64
+    end
+    if ssa_codegen_mode != 0
+        mode_flags = mode_flags + 128
+    end
+    if prove_mode != 0
+        mode_flags = mode_flags + 256
+    end
+    if loose_mode != 0
+        mode_flags = mode_flags + 512
+    end
+    if no_gc_mode != 0
+        mode_flags = mode_flags + 2048
+    end
+    if fuzz_cov_mode != 0
+        mode_flags = mode_flags + 4096
+    end
+    compiler_driver_set_base_vaddr(base_vaddr_val)
+    compiler_driver_set_entry_sym(entry_sym_val)
+    compiler_driver_set_cache_dir(cache_dir_val)
+    compiler_driver_set_no_cache(no_cache_mode)
+
     // Multi-target synthesis
     if omni_mode == 1
         base_name = cli_strip_extension(in_file)
         if out_file != ""
             base_name = cli_strip_extension(out_file)
-        omni_ok = cli_execute_omni(in_file, base_name, opt_level, debug_mode)
-        if omni_ok == 1 exit(0)
+        end
+        omni_ok = cli_execute_omni(in_file, base_name, opt_level, mode_flags)
+        if omni_ok == 1 exit(0) end
         exit(1)
+    end
 
     // Run directly in RISC-V 64 Virtual CPU
     if run_rv64_mode == 1
         if out_file == ""
             out_file = "/tmp/fondi_rv64_tmp.rv64"
-        r_rv = compiler_driver_compile_file_advanced(in_file, out_file, TARGET_ID_RISCV64(), opt_level, FORMAT_ELF(), debug_mode)
+        end
+        r_rv = compiler_driver_compile_file_full(in_file, out_file, TARGET_ID_RISCV64(), opt_level, FORMAT_ELF(), mode_flags)
         if r_rv.res_success == 1
             code = cli_execute_riscv_vm(out_file)
             exit(code)
         else
             say "error: compilation to RISC-V 64 failed"
             exit(1)
+        end
+    end
 
     if out_file == ""
         if emit_format == FORMAT_SHARED()
@@ -584,6 +642,8 @@ fn main
             out_file = in_file + ".v"
         else
             out_file = in_file + ".bin"
+        end
+    end
 
     // Run static optimization heuristics if requested
     if ai_opt_enabled == 1
@@ -598,32 +658,9 @@ fn main
         decision = ai_opt_evaluate_loop(opt_weights, feat)
         say "  instructions=" + str(feat.body_instruction_count) + " loop_bound=" + str(feat.trip_count_hint) + " mem_refs=" + str(feat.memory_access_count)
         say "  unroll=" + str(decision.recommended_unroll_factor) + " vectorize=" + str(decision.should_vectorize) + " est_speedup=" + str(decision.predicted_speedup_pct) + "% reg_pressure=" + str(decision.register_pressure_score) + "/100"
+    end
 
     say "[compile] " + in_file + " -> " + out_file
-    mode_flags = 0
-    if debug_mode != 0
-        mode_flags = mode_flags + 1
-    if no_pie_mode != 0
-        mode_flags = mode_flags + 2
-    if strict_ownership_mode != 0
-        mode_flags = mode_flags + 4
-    if strict_proof_mode != 0
-        mode_flags = mode_flags + 8
-    if kavach_mode != 0
-        mode_flags = mode_flags + 16
-    if strict_types_mode != 0
-        mode_flags = mode_flags + 32
-    if freestanding_mode != 0
-        mode_flags = mode_flags + 64
-    if ssa_codegen_mode != 0
-        mode_flags = mode_flags + 128
-    if prove_mode != 0
-        mode_flags = mode_flags + 256
-    if loose_mode != 0
-        mode_flags = mode_flags + 512
-    compiler_driver_set_base_vaddr(base_vaddr_val)
-    compiler_driver_set_entry_sym(entry_sym_val)
-    compiler_driver_set_cache_dir(cache_dir_val)
     res = compiler_driver_compile_file_full(in_file, out_file, target_arch, opt_level, emit_format, mode_flags)
     
     // Report detailed diagnostics

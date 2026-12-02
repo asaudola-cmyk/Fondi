@@ -26,6 +26,10 @@ struct Loop
     loop_ind_step_val   // integer: monotonic step per iteration
     loop_trip_count     // integer: constant trip count, or -1 if dynamic/unknown
     loop_is_const_trip  // integer: 1 if trip count is a known compile-time constant
+    loop_ind_init_ssa   // SSAValue: initial SSA value entering from preheader (const or dynamic)
+    loop_ind_bound_val  // SSAValue: exit bound SSA value (const or dynamic)
+    loop_ind_pred       // integer: canonicalized comparison predicate (CMP_SLT or CMP_SLE)
+    loop_ind_step_ssa   // SSAValue: updated induction variable in latch/header (iv + step)
 
 fn loop_new header_lbl latch_lbl
     lp = Loop()
@@ -39,6 +43,10 @@ fn loop_new header_lbl latch_lbl
     lp.loop_ind_step_val = 1
     lp.loop_trip_count = 0 - 1
     lp.loop_is_const_trip = 0
+    lp.loop_ind_init_ssa = 0
+    lp.loop_ind_bound_val = 0
+    lp.loop_ind_pred = 0
+    lp.loop_ind_step_ssa = 0
 
     // Header and latch are always in the loop
     push(lp.loop_blocks, header_lbl)
@@ -71,21 +79,26 @@ fn loop_contains_block lp label
 //── 2. Natural Loop Population ────────────────────────────────────────────────
 //WHY: Tarjan's backward DFS from latch up to header collects all blocks in the loop.
 
-fn loop_populate_blocks lp fn_obj
+fn loop_populate_blocks_multi lp fn_obj latches
     work_stack = list()
-    if lp.loop_latch_lbl != lp.loop_header_lbl
+    if latches != 0
+        li = 0
+        while li < len(latches)
+            lat_lbl = get(latches, li)
+            if loop_contains_block(lp, lat_lbl) == 0
+                push(lp.loop_blocks, lat_lbl)
+            end
+            if lat_lbl != lp.loop_header_lbl
+                push(work_stack, lat_lbl)
+            end
+            li = li + 1
+        end
+    elif lp.loop_latch_lbl != lp.loop_header_lbl
         push(work_stack, lp.loop_latch_lbl)
+    end
 
     while len(work_stack) > 0
-        curr_lbl = get(work_stack, len(work_stack) - 1)
-        // pop
-        new_stack = list()
-        i = 0
-        while i < (len(work_stack) - 1)
-            push(new_stack, get(work_stack, i))
-            i = i + 1
-        work_stack = new_stack
-
+        curr_lbl = list_pop(work_stack)
         curr_bb = ir_function_find_block(fn_obj, curr_lbl)
         if curr_bb != 0
             pi = 0
@@ -94,9 +107,17 @@ fn loop_populate_blocks lp fn_obj
                 if loop_contains_block(lp, pred_lbl) == 0
                     push(lp.loop_blocks, pred_lbl)
                     push(work_stack, pred_lbl)
+                end
                 pi = pi + 1
+            end
+        end
+    end
 
     return 1
+
+fn loop_populate_blocks lp fn_obj
+    lat_one = [lp.loop_latch_lbl]
+    return loop_populate_blocks_multi(lp, fn_obj, lat_one)
 
 //── 3. Dedicated Preheader Resolution ─────────────────────────────────────────
 //WHY: Loop Invariant Code Motion requires a unique, dedicated block immediately
@@ -112,7 +133,14 @@ fn loop_resolve_preheader lp fn_obj
         p_lbl = get(header_bb.predecessors, pi)
         if loop_contains_block(lp, p_lbl) == 0
             push(outside_preds, p_lbl)
+        end
         pi = pi + 1
+    end
+
+    if len(outside_preds) == 0
+        lp.loop_preheader_lbl = ""
+        return ""
+    end
 
     // If exactly one outside predecessor exists, check if it only has 1 successor
     if len(outside_preds) == 1
@@ -121,8 +149,10 @@ fn loop_resolve_preheader lp fn_obj
         if outside_bb != 0 and len(outside_bb.successors) == 1
             lp.loop_preheader_lbl = outside_lbl
             return outside_lbl
+        end
+    end
 
-    // Otherwise, synthesize a dedicated preheader block
+    // Otherwise, synthesize a dedicated preheader block (entry-block insertion preserves SSA dominance)
     preheader = ir_function_create_block(fn_obj, "loop_preheader")
     jmp_inst = ir_build_jmp(1, lp.loop_header_lbl)
     basic_block_append_inst(preheader, jmp_inst)
@@ -137,27 +167,93 @@ fn loop_resolve_preheader lp fn_obj
             if term != 0
                 if term.op == OP_JMP and term.extra_str == lp.loop_header_lbl
                     term.extra_str = preheader.label
+                end
                 if term.op == OP_BR
                     if len(term.extra_list) >= 2
                         if get(term.extra_list, 0) == lp.loop_header_lbl
                             list_set(term.extra_list, 0, preheader.label)
+                        end
                         if get(term.extra_list, 1) == lp.loop_header_lbl
                             list_set(term.extra_list, 1, preheader.label)
+                        end
+                    end
+                end
+            end
+        end
         oi = oi + 1
+    end
 
-    // Update Phi nodes in header: change incoming labels from outside predecessors to preheader
+    // Update Phi nodes in header cleanly without duplicating preheader.label
     ii = 0
     while ii < len(header_bb.instructions)
         inst = get(header_bb.instructions, ii)
-        if inst.op == OP_PHI
+        if inst != 0 and inst.is_dead == 0 and inst.op == OP_PHI
+            in_vals = list()
+            in_lbls = list()
+            out_vals = list()
+            out_lbls = list()
+            phi_vt = "i64_int"
+            if inst.result != 0
+                phi_vt = inst.result.vtype
+            end
             pi = 0
             while pi < len(inst.extra_list)
                 lbl = get(inst.extra_list, pi)
-                // If this incoming branch was from outside the loop, reroute to preheader
+                opnd = get(inst.operands, pi)
                 if loop_contains_block(lp, lbl) == 0
-                    list_set(inst.extra_list, pi, preheader.label)
+                    push(out_vals, opnd)
+                    push(out_lbls, lbl)
+                else
+                    push(in_vals, opnd)
+                    push(in_lbls, lbl)
+                end
                 pi = pi + 1
+            end
+            if len(out_vals) == 1
+                push(in_vals, get(out_vals, 0))
+                push(in_lbls, preheader.label)
+                inst.operands = in_vals
+                inst.extra_list = in_lbls
+            elif len(out_vals) > 1
+                all_same = 1
+                ov0 = get(out_vals, 0)
+                ovi = 1
+                while ovi < len(out_vals)
+                    if get(out_vals, ovi) != ov0
+                        all_same = 0
+                        break
+                    end
+                    ovi = ovi + 1
+                end
+                if all_same == 1
+                    ovi2 = 1
+                    while ovi2 < len(out_vals)
+                        ssa_value_remove_use(get(out_vals, ovi2), inst)
+                        ovi2 = ovi2 + 1
+                    end
+                    push(in_vals, ov0)
+                    push(in_lbls, preheader.label)
+                    inst.operands = in_vals
+                    inst.extra_list = in_lbls
+                else
+                    ovi3 = 0
+                    while ovi3 < len(out_vals)
+                        ssa_value_remove_use(get(out_vals, ovi3), inst)
+                        ovi3 = ovi3 + 1
+                    end
+                    pre_res = ir_function_new_val(fn_obj, phi_vt)
+                    pre_phi = ir_build_phi(0, pre_res, out_vals, out_lbls)
+                    basic_block_insert_before(preheader, jmp_inst, pre_phi)
+                    push(in_vals, pre_res)
+                    push(in_lbls, preheader.label)
+                    ssa_value_add_use(pre_res, inst)
+                    inst.operands = in_vals
+                    inst.extra_list = in_lbls
+                end
+            end
+        end
         ii = ii + 1
+    end
 
     cfg_rebuild_edges(fn_obj)
     lp.loop_preheader_lbl = preheader.label
@@ -226,36 +322,72 @@ fn loop_analyze_induction_variables lp fn_obj
 
                         if opnd0 == inst.result and opnd1.kind == VAL_KIND_CONST
                             lp.loop_ind_var = inst.result
+                            lp.loop_ind_init_ssa = init_val
+                            lp.loop_ind_step_ssa = next_val
                             step_k = opnd1.const_val
                             if step_inst.op == OP_SUB step_k = 0 - step_k
                             lp.loop_ind_step_val = step_k
                             if init_val.kind == VAL_KIND_CONST
                                 lp.loop_ind_init_val = init_val.const_val
+                            end
 
-                                // Check exit condition in latch (or header)
-                                term = basic_block_get_terminator(header_bb)
-                                if term == 0 or term.op != OP_BR
-                                    latch_bb = ir_function_find_block(fn_obj, lp.loop_latch_lbl)
-                                    if latch_bb != 0 term = basic_block_get_terminator(latch_bb)
+                            // Check exit condition in header (canonical `while i < limit` -> body/exit) or latch
+                            term = basic_block_get_terminator(header_bb)
+                            if term == 0 or term.op != OP_BR
+                                latch_bb = ir_function_find_block(fn_obj, lp.loop_latch_lbl)
+                                if latch_bb != 0 term = basic_block_get_terminator(latch_bb)
+                            end
 
-                                if term != 0 and term.op == OP_BR
-                                    cond_val = ssa_instr_get_operand(term, 0)
-                                    cmp_inst = cond_val.def_inst
-                                    if cmp_inst != 0 and cmp_inst.op == OP_CMP
-                                        cmp_lhs = ssa_instr_get_operand(cmp_inst, 0)
-                                        cmp_rhs = ssa_instr_get_operand(cmp_inst, 1)
-                                        pred = cmp_inst.extra_int
-
-                                        if cmp_lhs == inst.result and cmp_rhs.kind == VAL_KIND_CONST
-                                            limit = cmp_rhs.const_val
-                                            if pred == CMP_SLT and lp.loop_ind_step_val == 1
-                                                if limit > lp.loop_ind_init_val
-                                                    lp.loop_trip_count = limit - lp.loop_ind_init_val
-                                                    lp.loop_is_const_trip = 1
-                                            if pred == CMP_SLE and lp.loop_ind_step_val == 1
-                                                if limit >= lp.loop_ind_init_val
-                                                    lp.loop_trip_count = (limit - lp.loop_ind_init_val) + 1
-                                                    lp.loop_is_const_trip = 1
+                            if term != 0 and term.op == OP_BR
+                                cond_val = ssa_instr_get_operand(term, 0)
+                                cmp_inst = cond_val.def_inst
+                                if cmp_inst != 0 and cmp_inst.op == OP_CMP
+                                    cmp_lhs = ssa_instr_get_operand(cmp_inst, 0)
+                                    cmp_rhs = ssa_instr_get_operand(cmp_inst, 1)
+                                    pred = cmp_inst.extra_int
+                                    norm_bound = 0
+                                    norm_pred = 0
+                                    if cmp_lhs == inst.result and (pred == CMP_SLT or pred == CMP_SLE)
+                                        norm_bound = cmp_rhs
+                                        norm_pred = pred
+                                    elif cmp_rhs == inst.result and (pred == CMP_SGT or pred == CMP_SGE)
+                                        norm_bound = cmp_lhs
+                                        if pred == CMP_SGT norm_pred = CMP_SLT else norm_pred = CMP_SLE end
+                                    end
+                                    if norm_bound != 0 and lp.loop_ind_step_val == 1
+                                        // Only accept header-controlled loop when true-branch stays in loop and false-branch exits
+                                        br_stays = 1
+                                        if len(term.extra_list) >= 2 and term == basic_block_get_terminator(header_bb)
+                                            if loop_contains_block(lp, get(term.extra_list, 1)) == 1
+                                                br_stays = 0
+                                            end
+                                        end
+                                        if br_stays == 1
+                                            lp.loop_ind_bound_val = norm_bound
+                                            lp.loop_ind_pred = norm_pred
+                                            if init_val.kind == VAL_KIND_CONST and norm_bound.kind == VAL_KIND_CONST
+                                                limit = norm_bound.const_val
+                                                if norm_pred == CMP_SLT
+                                                    if limit > lp.loop_ind_init_val
+                                                        lp.loop_trip_count = limit - lp.loop_ind_init_val
+                                                        lp.loop_is_const_trip = 1
+                                                    end
+                                                elif norm_pred == CMP_SLE
+                                                    if limit >= lp.loop_ind_init_val
+                                                        lp.loop_trip_count = (limit - lp.loop_ind_init_val) + 1
+                                                        lp.loop_is_const_trip = 1
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
         ii = ii + 1
 
     return lp.loop_is_const_trip
@@ -269,22 +401,40 @@ fn loop_info_detect_loops fn_obj dt
 
     cfg_rebuild_edges(fn_obj)
 
-    // Scan all CFG edges (u, v) for back-edges: where v dominates u
+    // Pass 1: Collect all back-edges (u -> v where v dominates u) grouped deterministically by header
+    hdr_order = list()
+    hdr_latches = dict()
     bi = 0
-    while bi < len(fn_obj.blocks)
+    n_orig_b = len(fn_obj.blocks)
+    while bi < n_orig_b
         u_bb = get(fn_obj.blocks, bi)
         si = 0
         while si < len(u_bb.successors)
             v_lbl = get(u_bb.successors, si)
-            // If v dominates u, (u -> v) is a back-edge!
             if dom_tree_dominates(dt, v_lbl, u_bb.label) == 1
-                lp = loop_new(v_lbl, u_bb.label)
-                loop_populate_blocks(lp, fn_obj)
-                loop_resolve_preheader(lp, fn_obj)
-                loop_collect_exits(lp, fn_obj)
-                loop_analyze_induction_variables(lp, fn_obj)
-                push(loops, lp)
+                if has_key(hdr_latches, v_lbl) == 0
+                    push(hdr_order, v_lbl)
+                    hdr_latches[v_lbl] = list()
+                end
+                push(hdr_latches[v_lbl], u_bb.label)
+            end
             si = si + 1
+        end
         bi = bi + 1
+    end
+
+    // Pass 2: Build one canonical natural Loop per loop header merging all continue/back-edge latches
+    hi = 0
+    while hi < len(hdr_order)
+        h_lbl = get(hdr_order, hi)
+        latches = hdr_latches[h_lbl]
+        lp = loop_new(h_lbl, get(latches, 0))
+        loop_populate_blocks_multi(lp, fn_obj, latches)
+        loop_resolve_preheader(lp, fn_obj)
+        loop_collect_exits(lp, fn_obj)
+        loop_analyze_induction_variables(lp, fn_obj)
+        push(loops, lp)
+        hi = hi + 1
+    end
 
     return loops

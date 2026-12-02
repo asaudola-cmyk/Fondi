@@ -26,7 +26,9 @@ include "src/compiler/middleend/opt/passes/pass_inlining.fd"
 include "src/compiler/middleend/opt/passes/pass_dse.fd"
 include "src/compiler/middleend/opt/passes/pass_peephole.fd"
 include "src/compiler/middleend/opt/passes/pass_egraph.fd"
+include "src/compiler/middleend/opt/passes/pass_range_bce.fd"
 include "src/compiler/middleend/opt/passes/pass_vectorize.fd"
+include "src/compiler/middleend/opt/passes/pass_mem2reg.fd"
 
 //── 1. Pass Manager Structure ─────────────────────────────────────────────────
 
@@ -98,19 +100,25 @@ fn pass_manager_run_on_function pm fn_obj
     max_iters = 4
     if pm.opt_level >= 3 max_iters = 8
 
-    // For O3: Run Loop Unrolling & SIMD Vectorization ahead of main pipeline
+    // Promote non-escaping scalar OP_ALLOCAs to canonical SSA + OP_PHI BEFORE loop analysis & optimization
+    m2r_hits = pass_mem2reg_run(fn_obj)
+    pm.stat_passes_run = pm.stat_passes_run + 1
+    if m2r_hits > 0 and pm.verify_each_pass == 1
+        if ir_verify_function(fn_obj) == 0
+            say "error: [PassManager] Verification failed after mem2reg on " + fn_obj.name
+            return 0
+        end
+    end
+
+    // For O3: Run Loop Unrolling ahead of main pipeline
     if pm.opt_level >= 3
         u_hits = pass_unroll_run(fn_obj)
         pm.stat_unroll = pm.stat_unroll + u_hits
         pm.stat_passes_run = pm.stat_passes_run + 1
         if u_hits > 0 and pm.verify_each_pass == 1
             ir_verify_function(fn_obj)
-
-        vec_hits = pass_vectorize_run(fn_obj)
-        pm.stat_vectorize = pm.stat_vectorize + vec_hits
-        pm.stat_passes_run = pm.stat_passes_run + 1
-        if vec_hits > 0 and pm.verify_each_pass == 1
-            ir_verify_function(fn_obj)
+        end
+    end
 
     iter = 0
     iter_changed = 1
@@ -173,6 +181,22 @@ fn pass_manager_run_on_function pm fn_obj
         end
 
         iter = iter + 1
+
+    // Dominance Range & Loop Bounds-Check Elimination + Auto-SIMD Loop Vectorization (-O2/-O3)
+    if pm.opt_level >= 2
+        bce_hits = pass_range_bce_run(fn_obj)
+        pm.stat_passes_run = pm.stat_passes_run + 1
+        if bce_hits > 0 and pm.verify_each_pass == 1
+            ir_verify_function(fn_obj)
+        end
+
+        vec_hits = pass_vectorize_run(fn_obj)
+        pm.stat_vectorize = pm.stat_vectorize + vec_hits
+        pm.stat_passes_run = pm.stat_passes_run + 1
+        if vec_hits > 0 and pm.verify_each_pass == 1
+            ir_verify_function(fn_obj)
+        end
+    end
 
     // Final cleanup sweep
     final_p = pass_peephole_run(fn_obj)

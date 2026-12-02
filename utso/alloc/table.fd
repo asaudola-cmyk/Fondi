@@ -13,6 +13,7 @@ struct TableI64
     row_count
     cap
     cols_ptr
+    raw_ptr
 
 fn silicon_soa_alloc_raw(sz)
     p = alloc(sz)
@@ -39,42 +40,55 @@ fn silicon_soa_zero_words(ptr, nwords)
     end
     return 0
 
+fn silicon_soa_align64(cap)
+    c = cap
+    if c < 8
+        c = 8
+    end
+    rem = c % 8
+    if rem != 0
+        c = c + (8 - rem)
+    end
+    return c
+
 fn soa_table_new(col_count, initial_cap)
     if col_count <= 0
         return 0
     end
-    cap = initial_cap
-    if cap < 8
-        cap = 8
-    end
+    cap = silicon_soa_align64(initial_cap)
     total_words = col_count * cap
-    ptr = silicon_soa_alloc_raw(total_words * 8)
-    if ptr == 0
+    raw = silicon_soa_alloc_raw((total_words * 8) + 64)
+    if raw == 0
         return 0
     end
+    ptr = (raw + 63) & (0 - 64)
     silicon_soa_zero_words(ptr, total_words)
     t = TableI64()
     t.col_count = col_count
     t.row_count = 0
     t.cap = cap
     t.cols_ptr = ptr
+    t.raw_ptr = raw
     return t
 
-//WHY: Repacks each column contiguously into a 2x capacity slab so the
-//`col * cap + row` columnar invariant stays preserved across growth.
-fn soa_grow(t: TableI64, new_cap)
-    if t == 0 or new_cap <= t.cap
+//WHY: Repacks each column contiguously into a 64B-aligned 2x capacity slab so
+//`col * cap + row` stays 64-byte cache-line aligned across growth.
+fn soa_grow(t: TableI64, min_cap)
+    if t == 0 or min_cap <= t.cap
         return 0
     end
+    new_cap = silicon_soa_align64(min_cap)
     old_cap = t.cap
     old_ptr = t.cols_ptr
+    old_raw = t.raw_ptr
     cc = t.col_count
     rc = t.row_count
 
-    new_ptr = silicon_soa_alloc_raw(cc * new_cap * 8)
-    if new_ptr == 0
+    new_raw = silicon_soa_alloc_raw((cc * new_cap * 8) + 64)
+    if new_raw == 0
         return 0
     end
+    new_ptr = (new_raw + 63) & (0 - 64)
     silicon_soa_zero_words(new_ptr, cc * new_cap)
 
     if old_ptr != 0
@@ -90,10 +104,15 @@ fn soa_grow(t: TableI64, new_cap)
             end
             c = c + 1
         end
-        silicon_soa_free_raw(old_ptr)
+        if old_raw != 0
+            silicon_soa_free_raw(old_raw)
+        else
+            silicon_soa_free_raw(old_ptr)
+        end
     end
 
     t.cols_ptr = new_ptr
+    t.raw_ptr = new_raw
     t.cap = new_cap
     return 1
 
@@ -178,15 +197,25 @@ fn soa_filter_gt_count(t: TableI64, col, threshold)
     end
     return hits
 
+fn soa_col_ptr(t: TableI64, col)
+    if t == 0 or t.cols_ptr == 0 or col < 0 or col >= t.col_count
+        return 0
+    end
+    return t.cols_ptr + (col * t.cap * 8)
+
 fn soa_free(t: TableI64)
     if t == 0
         return 0
     end
+    r = t.raw_ptr
     p = t.cols_ptr
-    if p != 0
+    if r != 0
+        silicon_soa_free_raw(r)
+    elif p != 0
         silicon_soa_free_raw(p)
-        t.cols_ptr = 0
     end
+    t.raw_ptr = 0
+    t.cols_ptr = 0
     t.col_count = 0
     t.row_count = 0
     t.cap = 0

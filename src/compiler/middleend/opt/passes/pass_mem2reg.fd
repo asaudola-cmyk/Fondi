@@ -1,0 +1,409 @@
+//==============================================================================
+// FONDI COMPILER — MEM2REG (ALLOCA-TO-SSA PROMOTION) PASS (pass_mem2reg.fd)
+// 100% Pure Fondi | Zero C | Zero Libc | Compiler Middle-End Architecture
+////WHY: Promotes non-address-taken scalar OP_ALLOCA slots into canonical SSA
+//     registers with minimal OP_PHI insertion via Cooper-Harvey-Kennedy
+//     dominator trees & iterated dominance frontiers.
+//     Enables induction-variable recognition (loop_info.fd), Briggs OP_PHI
+//     move coalescing (graph_color.fd), E-Graph cross-expression saturation,
+//     loop unrolling, and Auto-SIMD vectorization across real loops.
+//==============================================================================
+
+include "src/compiler/middleend/opt/analysis/dominator_tree.fd"
+
+fn mem2reg_sweep_unreachable fn_obj
+    if fn_obj == 0 or len(fn_obj.blocks) <= 1 return 0 end
+    unreach = cfg_get_unreachable_blocks(fn_obj)
+    if len(unreach) == 0 return 0 end
+    removed = 0
+    ui = 0
+    while ui < len(unreach)
+        ubb = get(unreach, ui)
+        if ubb != 0 and ubb != fn_obj.entry_block
+            ir_function_remove_block(fn_obj, ubb)
+            removed = removed + 1
+        end
+        ui = ui + 1
+    end
+    if removed > 0
+        cfg_rebuild_edges(fn_obj)
+    end
+    return removed
+end
+
+fn mem2reg_rename_bb bb fn_obj promo_map phi_slot_map stacks dom_children bb_map stats_box
+    if bb == 0 return 0 end
+    n_slots = stacks.len()
+    saved_depths = list()
+    si = 0
+    while si < n_slots
+        stk = get(stacks, si)
+        push(saved_depths, stk.len())
+        si = si + 1
+    end
+
+    // 1. Rename instructions in bb linearly
+    ii = 0
+    ni = bb.instructions.len()
+    while ii < ni
+        inst = get(bb.instructions, ii)
+        if inst != 0 and inst.is_dead == 0
+            iop = inst.op
+            if iop == OP_PHI and has_key(phi_slot_map, inst) == 1
+                ps = phi_slot_map[inst]
+                if ps >= 0 and ps < n_slots and inst.result != 0
+                    push(get(stacks, ps), inst.result)
+                end
+            elif iop == OP_LOAD and len(inst.operands) >= 1 and inst.result != 0
+                ptr_v = get(inst.operands, 0)
+                if ptr_v != 0 and has_key(promo_map, ptr_v) == 1
+                    s_k = promo_map[ptr_v]
+                    stk_k = get(stacks, s_k)
+                    cur_val = get(stk_k, stk_k.len() - 1)
+                    ssa_value_replace_all_uses_with(inst.result, cur_val)
+                    ssa_instr_remove_from_operands_use_lists(inst)
+                    inst.is_dead = 1
+                    list_set(stats_box, 0, get(stats_box, 0) + 1)
+                end
+            elif iop == OP_STORE and len(inst.operands) >= 2
+                ptr_v = get(inst.operands, 1)
+                if ptr_v != 0 and has_key(promo_map, ptr_v) == 1
+                    s_k = promo_map[ptr_v]
+                    val_in = get(inst.operands, 0)
+                    push(get(stacks, s_k), val_in)
+                    ssa_instr_remove_from_operands_use_lists(inst)
+                    inst.is_dead = 1
+                    list_set(stats_box, 0, get(stats_box, 0) + 1)
+                end
+            end
+        end
+        ii = ii + 1
+    end
+
+    // 2. Populate outgoing PHI arguments in CFG successors
+    sci = 0
+    scnt = len(bb.successors)
+    while sci < scnt
+        succ_lbl = get(bb.successors, sci)
+        if has_key(bb_map, succ_lbl) == 1
+            succ_bb = bb_map[succ_lbl]
+            pii = 0
+            while pii < succ_bb.instructions.len()
+                pinst = get(succ_bb.instructions, pii)
+                if pinst != 0 and pinst.is_dead == 0
+                    if pinst.op != OP_PHI
+                        break
+                    end
+                    if has_key(phi_slot_map, pinst) == 1
+                        pk = phi_slot_map[pinst]
+                        stk_p = get(stacks, pk)
+                        top_v = get(stk_p, stk_p.len() - 1)
+                        push(pinst.operands, top_v)
+                        push(pinst.extra_list, bb.label)
+                        ssa_value_add_use(top_v, pinst)
+                    end
+                end
+                pii = pii + 1
+            end
+        end
+        sci = sci + 1
+    end
+
+    // 3. Recurse over Dominator Tree children in deterministic RPO order
+    if has_key(dom_children, bb.label) == 1
+        ch_list = dom_children[bb.label]
+        ci = 0
+        while ci < ch_list.len()
+            mem2reg_rename_bb(get(ch_list, ci), fn_obj, promo_map, phi_slot_map, stacks, dom_children, bb_map, stats_box)
+            ci = ci + 1
+        end
+    end
+
+    // 4. Restore reaching-definition stacks on exit
+    si = 0
+    while si < n_slots
+        stk = get(stacks, si)
+        target_d = get(saved_depths, si)
+        while stk.len() > target_d
+            list_pop(stk)
+        end
+        si = si + 1
+    end
+    return 0
+end
+
+fn pass_mem2reg_run fn_obj
+    if fn_obj == 0 or fn_obj.entry_block == 0 or len(fn_obj.blocks) == 0
+        return 0
+    end
+
+    cfg_rebuild_edges(fn_obj)
+    mem2reg_sweep_unreachable(fn_obj)
+
+    entry_bb = fn_obj.entry_block
+    // 1. Collect candidate OP_ALLOCA instructions in entry block
+    cand_vals = list()
+    cand_insts = list()
+    cand_idx_map = dict()
+    cand_disq = list()
+    cand_has_f64 = list()
+    cand_has_nonf64 = list()
+    cand_vtype = list()
+
+    ei = 0
+    while ei < entry_bb.instructions.len()
+        einst = get(entry_bb.instructions, ei)
+        if einst != 0 and einst.is_dead == 0 and einst.op == OP_ALLOCA and einst.result != 0
+            // Skip size/array allocas (operands.len() > 0 means dynamic/array alloca)
+            if len(einst.operands) == 0
+                c_idx = cand_vals.len()
+                push(cand_vals, einst.result)
+                push(cand_insts, einst)
+                cand_idx_map[einst.result] = c_idx
+                push(cand_disq, 0)
+                push(cand_has_f64, 0)
+                push(cand_has_nonf64, 0)
+                push(cand_vtype, "i64_int")
+            end
+        end
+        ei = ei + 1
+    end
+
+    if cand_vals.len() == 0
+        return 0
+    end
+
+    // 2. Verify scalar promotability across all instructions in all blocks
+    bi = 0
+    while bi < len(fn_obj.blocks)
+        bb = get(fn_obj.blocks, bi)
+        ii = 0
+        while ii < bb.instructions.len()
+            inst = get(bb.instructions, ii)
+            if inst != 0 and inst.is_dead == 0 and inst.op != OP_ALLOCA
+                iop = inst.op
+                ocnt = len(inst.operands)
+                if iop == OP_LOAD and ocnt == 1 and inst.result != 0
+                    op0 = get(inst.operands, 0)
+                    if op0 != 0 and has_key(cand_idx_map, op0) == 1
+                        ci = cand_idx_map[op0]
+                        lt = inst.result.vtype
+                        list_set(cand_vtype, ci, lt)
+                        if lt == "f64" or lt == "float"
+                            list_set(cand_has_f64, ci, 1)
+                        else
+                            list_set(cand_has_nonf64, ci, 1)
+                        end
+                        if get(cand_has_f64, ci) == 1 and get(cand_has_nonf64, ci) == 1
+                            list_set(cand_disq, ci, 1)
+                        end
+                    end
+                elif iop == OP_STORE and ocnt >= 2
+                    op_val = get(inst.operands, 0)
+                    op_ptr = get(inst.operands, 1)
+                    if op_val != 0 and has_key(cand_idx_map, op_val) == 1
+                        // Address of alloca escapes as a stored value!
+                        list_set(cand_disq, cand_idx_map[op_val], 1)
+                    end
+                    if op_ptr != 0 and has_key(cand_idx_map, op_ptr) == 1
+                        ci2 = cand_idx_map[op_ptr]
+                        if op_val != 0
+                            svt = op_val.vtype
+                            if svt == "f64" or svt == "float"
+                                list_set(cand_has_f64, ci2, 1)
+                            else
+                                list_set(cand_has_nonf64, ci2, 1)
+                            end
+                            if get(cand_has_f64, ci2) == 1 and get(cand_has_nonf64, ci2) == 1
+                                list_set(cand_disq, ci2, 1)
+                            end
+                        end
+                    end
+                else
+                    oi = 0
+                    while oi < ocnt
+                        opnd = get(inst.operands, oi)
+                        if opnd != 0 and has_key(cand_idx_map, opnd) == 1
+                            list_set(cand_disq, cand_idx_map[opnd], 1)
+                        end
+                        oi = oi + 1
+                    end
+                end
+            end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+
+    // Collect final promotable list in deterministic order
+    promo_vals = list()
+    promo_insts = list()
+    promo_vtypes = list()
+    promo_map = dict()
+    ci = 0
+    while ci < cand_vals.len()
+        if get(cand_disq, ci) == 0
+            p_idx = promo_vals.len()
+            pv = get(cand_vals, ci)
+            push(promo_vals, pv)
+            push(promo_insts, get(cand_insts, ci))
+            push(promo_vtypes, get(cand_vtype, ci))
+            promo_map[pv] = p_idx
+        end
+        ci = ci + 1
+    end
+
+    n_promo = promo_vals.len()
+    if n_promo == 0
+        return 0
+    end
+
+    // 3. Build RPO, Dominator Tree, bb_map, and Dominator Tree children
+    rpo_list = cfg_compute_rpo(fn_obj)
+    dt = dom_tree_compute(fn_obj)
+    bb_map = dict()
+    dom_children = dict()
+    ri = 0
+    while ri < len(rpo_list)
+        rbb = get(rpo_list, ri)
+        bb_map[rbb.label] = rbb
+        if rbb != entry_bb and dt != 0
+            idm = dom_tree_get_idom(dt, rbb.label)
+            if len(idm) > 0 and idm != rbb.label
+                if has_key(dom_children, idm) == 0
+                    dom_children[idm] = list()
+                end
+                push(dom_children[idm], rbb)
+            end
+        end
+        ri = ri + 1
+    end
+
+    // 4. Gather per-slot defining blocks in deterministic RPO order
+    def_blocks = list()
+    def_seen = list()
+    pi = 0
+    while pi < n_promo
+        push(def_blocks, list())
+        push(def_seen, dict())
+        pi = pi + 1
+    end
+
+    ri = 0
+    while ri < len(rpo_list)
+        dbb = get(rpo_list, ri)
+        dii = 0
+        while dii < dbb.instructions.len()
+            dinst = get(dbb.instructions, dii)
+            if dinst != 0 and dinst.is_dead == 0 and dinst.op == OP_STORE and len(dinst.operands) >= 2
+                dptr = get(dinst.operands, 1)
+                if dptr != 0 and has_key(promo_map, dptr) == 1
+                    pk = promo_map[dptr]
+                    ds_map = get(def_seen, pk)
+                    if has_key(ds_map, dbb.label) == 0
+                        ds_map[dbb.label] = 1
+                        push(get(def_blocks, pk), dbb)
+                    end
+                end
+            end
+            dii = dii + 1
+        end
+        ri = ri + 1
+    end
+
+    // 5. Insert minimal OP_PHI nodes on Iterated Dominance Frontiers
+    phi_slot_map = dict()
+    if len(rpo_list) > 1 and dt != 0
+        pk = 0
+        while pk < n_promo
+            worklist = list()
+            in_work = dict()
+            has_phi = dict()
+            dbs = get(def_blocks, pk)
+            dbi = 0
+            while dbi < len(dbs)
+                wbb = get(dbs, dbi)
+                push(worklist, wbb)
+                in_work[wbb.label] = 1
+                dbi = dbi + 1
+            end
+            while len(worklist) > 0
+                x_bb = list_pop(worklist)
+                df_lbls = dom_tree_get_frontier(dt, x_bb.label)
+                dfi = 0
+                while dfi < len(df_lbls)
+                    y_lbl = get(df_lbls, dfi)
+                    if has_key(has_phi, y_lbl) == 0 and has_key(bb_map, y_lbl) == 1
+                        has_phi[y_lbl] = 1
+                        y_bb = bb_map[y_lbl]
+                        if len(y_bb.predecessors) >= 1
+                            phi_res = ir_function_new_val(fn_obj, get(promo_vtypes, pk))
+                            phi_inst = ir_build_phi(0, phi_res, list(), list())
+                            basic_block_prepend_inst(y_bb, phi_inst)
+                            phi_slot_map[phi_inst] = pk
+                            if has_key(in_work, y_lbl) == 0
+                                in_work[y_lbl] = 1
+                                push(worklist, y_bb)
+                            end
+                        end
+                    end
+                    dfi = dfi + 1
+                end
+            end
+            pk = pk + 1
+        end
+    end
+
+    // 6. Initialize per-slot SSA stacks and run Dominator-Tree DFS renaming
+    stacks = list()
+    pk = 0
+    while pk < n_promo
+        stk0 = list()
+        push(stk0, ssa_value_new_const(0, get(promo_vtypes, pk)))
+        push(stacks, stk0)
+        pk = pk + 1
+    end
+
+    stats_box = [0]
+    mem2reg_rename_bb(entry_bb, fn_obj, promo_map, phi_slot_map, stacks, dom_children, bb_map, stats_box)
+
+    // 7. Mark promoted allocas dead and compact dead instructions + fn_obj.allocas
+    pk = 0
+    while pk < n_promo
+        al_i = get(promo_insts, pk)
+        if al_i != 0
+            ssa_instr_remove_from_operands_use_lists(al_i)
+            al_i.is_dead = 1
+        end
+        pk = pk + 1
+    end
+
+    kept_allocas = list()
+    ai = 0
+    while ai < len(fn_obj.allocas)
+        ai_inst = get(fn_obj.allocas, ai)
+        if ai_inst != 0 and ai_inst.is_dead == 0
+            push(kept_allocas, ai_inst)
+        end
+        ai = ai + 1
+    end
+    fn_obj.allocas = kept_allocas
+
+    bi = 0
+    while bi < len(fn_obj.blocks)
+        bb = get(fn_obj.blocks, bi)
+        new_insts = list()
+        ii = 0
+        while ii < bb.instructions.len()
+            inst = get(bb.instructions, ii)
+            if inst != 0 and inst.is_dead == 0
+                push(new_insts, inst)
+            end
+            ii = ii + 1
+        end
+        bb.instructions = new_insts
+        bi = bi + 1
+    end
+
+    return get(stats_box, 0) + n_promo
+end

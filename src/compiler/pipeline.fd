@@ -139,6 +139,11 @@ struct CompilerConfig
     cfg_prove_mode          // 1 when --prove enables interval/relational refinement prover
     cfg_loose_mode          // 1 when --loose opts out of .fd strict defaults
     cfg_is_fd_strict        // 1 when compiling .fd without --loose
+    cfg_mode_flags          // Packed mode_flags bitmask
+    cfg_cache_dir           // Active Merkle L1/L2 cache directory
+    cfg_no_cache            // 1 when --no-cache disables incremental cache
+    cfg_no_gc               // 1 when --no-gc / --kshetra / #![no_gc] disables GC
+    cfg_fuzz_cov            // 1 when --fuzz-cov instruments 64KB edge bitmap
 
 struct CompilerResult
     res_success             // 1 on success, 0 on failure
@@ -491,6 +496,36 @@ fn pipeline_parse_primary toks pos_box sp
         end
         lam_expr = pipeline_parse_expr(toks, pos_box, sp)
         return ast_expr_closure(c_params, [ast_stmt_return(lam_expr, sp)], sp)
+    elif k == TOK_IDENT() and (txt == "perform" or txt == "সম্পাদন") and p + 4 < toks.len() and pipeline_is_ident_token(toks[p + 1].tok_kind) == 1 and (toks[p + 2].tok_kind == TOK_DOT() or toks[p + 2].tok_text == ".") and pipeline_is_ident_token(toks[p + 3].tok_kind) == 1 and (toks[p + 4].tok_kind == TOK_LPAREN() or toks[p + 4].tok_text == "(")
+        p_eff = toks[p + 1].tok_text
+        p_op = toks[p + 3].tok_text
+        list_set(pos_box, 0, p + 5)
+        p_args = list()
+        while get(pos_box, 0) < toks.len()
+            pipeline_skip_whitespace(toks, pos_box)
+            cp_pf = get(pos_box, 0)
+            if cp_pf >= toks.len() break end
+            if toks[cp_pf].tok_kind == TOK_RPAREN() or (toks[cp_pf].tok_kind != TOK_STR() and toks[cp_pf].tok_text == ")")
+                list_set(pos_box, 0, cp_pf + 1)
+                break
+            end
+            if toks[cp_pf].tok_kind == TOK_COMMA() or (toks[cp_pf].tok_kind != TOK_STR() and toks[cp_pf].tok_text == ",")
+                list_set(pos_box, 0, cp_pf + 1)
+                continue
+            end
+            bp_pf = get(pos_box, 0)
+            pa_e = pipeline_parse_expr(toks, pos_box, sp)
+            if pa_e != 0 push(p_args, pa_e) end
+            if get(pos_box, 0) <= bp_pf list_set(pos_box, 0, bp_pf + 1) end
+        end
+        p_node = ast_node_new(AST_TAG_NONE(), "PerformExpr", sp)
+        p_node.name = p_eff
+        p_node.op = p_op
+        p_node.args = p_args
+        return p_node
+    elif k == TOK_IDENT() and (txt == "handle" or txt == "সামলাও") and pipeline_is_handle_start(toks, p) == 1
+        list_set(pos_box, 0, p)
+        return pipeline_parse_handle_node(toks, pos_box, sp)
     elif pipeline_is_match_start(toks, p) == 1
         me_base_col = t.tok_span.span_start_col
         me_base_line = t.tok_span.span_start_line
@@ -1273,9 +1308,17 @@ fn pipeline_build_statement toks pos_box sp
         sp = t.tok_span
     end
 
-    // 0. Hardware Layout & ABI Directives (@asm, @naked, @interrupt, @packed, @align, @ring0, @layout, @bss, @strict, @kavach, @attr_*)
+    // 0. Hardware Layout & ABI Directives (@asm, @naked, @interrupt, @packed, @align, @ring0, @layout, @bss, @strict, @kavach, @linear, @attr_*)
     if k == TOK_IDENT() and len(txt) >= 2 and mem_byte_read(txt, 0) == 64
-        if txt == "@naked" or txt == "@interrupt" or txt == "@packed" or txt == "@ring0" or txt == "@silicon" or txt == "@strict" or txt == "@fn_strict" or txt == "@strict_types" or txt == "@strict_ownership" or txt == "@strict_proof" or txt == "@kavach" or txt == "@freestanding" or str_starts_with(txt, "@attr_") == 1
+        if txt == "@linear"
+            list_set(pos_box, 0, cp + 1)
+            pipeline_skip_whitespace(toks, pos_box)
+            lin_st = pipeline_build_statement(toks, pos_box, sp)
+            if lin_st != 0
+                lin_st.op = "linear_stmt"
+            end
+            return lin_st
+        elif txt == "@naked" or txt == "@interrupt" or txt == "@packed" or txt == "@ring0" or txt == "@silicon" or txt == "@strict" or txt == "@fn_strict" or txt == "@strict_types" or txt == "@strict_ownership" or txt == "@strict_proof" or txt == "@kavach" or txt == "@freestanding" or str_starts_with(txt, "@attr_") == 1
             list_set(pos_box, 0, cp + 1)
             return 0
         elif txt == "@align" or txt == "@layout"
@@ -1616,6 +1659,12 @@ fn pipeline_build_statement toks pos_box sp
         fl_node = ast_node_new(AST_TAG_NONE(), "FlowStmt", sp)
         fl_node.body = fl_body
         return fl_node
+    end
+
+    // 1e. Algebraic Effect Handler Block: `handle { ... } with { Eff.op(...) => ... }`
+    if k == TOK_IDENT() and (txt == "handle" or txt == "সামলাও") and (cp == 0 or (toks[cp - 1].tok_kind != TOK_DOT() and toks[cp - 1].tok_text != ".")) and pipeline_is_handle_start(toks, cp) == 1
+        list_set(pos_box, 0, cp)
+        return pipeline_parse_handle_node(toks, pos_box, sp)
     end
 
     // 2. While loop: while / যতক্ষণ / @while
@@ -2590,11 +2639,211 @@ fn pipeline_build_statement toks pos_box sp
         return call_node
     end
 
+    // 6b. Contextual structured task spawn: spawn fn_name(arg)
+    if (k == TOK_DIR_SPAWN() or (k == TOK_IDENT() and (txt == "spawn" or txt == "উৎপাদন"))) and cp + 1 < toks.len() and pipeline_is_ident_token(toks[cp + 1].tok_kind) == 1
+        if toks[cp + 1].tok_kind != TOK_ASSIGN() and toks[cp + 1].tok_text != "=" and toks[cp + 1].tok_kind != TOK_DOT() and toks[cp + 1].tok_text != "."
+            list_set(pos_box, 0, cp + 1)
+            sp_e = pipeline_parse_expr(toks, pos_box, sp)
+            sp_node = ast_stmt_expr(sp_e, sp)
+            sp_node.kind = "ExprStmt"
+            sp_node.op = "spawn"
+            return sp_node
+        end
+    end
+
     // 7. General expression statement fallback
     e_node = pipeline_parse_expr(toks, pos_box, sp)
     stmt_node = ast_stmt_expr(e_node, sp)
     stmt_node.kind = "ExprStmt"
     return stmt_node
+
+fn pipeline_build_table_source tbl_nm cnames ctypes typed_sig
+    // WHY: Shared Stambha 64-byte cache-line-aligned SoA table synthesizer used by both
+    // Phase 3 AST builder and Phase 8 codegen lowering so signatures stay identical.
+    ncols_t = cnames.len()
+    if ncols_t < 1 ncols_t = 1 end
+    tsrc = "struct " + tbl_nm + " {\n  len: i64\n  cap: i64\n  __slab_raw: i64\n  __slab_ptr: i64\n  __slab_stride: i64\n"
+    ci_t = 0
+    while ci_t < cnames.len()
+        f_ty = "list"
+        if typed_sig == 1 f_ty = "list<" + ctypes[ci_t] + ">" end
+        tsrc = tsrc + "  " + cnames[ci_t] + ": " + f_ty + "\n"
+        ci_t = ci_t + 1
+    end
+    tsrc = tsrc + "}\nfn silicon_tbl_" + tbl_nm + "_alloc(sz: i64) -> i64 {\n  return alloc(sz)\n}\n"
+    tsrc = tsrc + "fn silicon_tbl_" + tbl_nm + "_read(ptr: i64, off: i64) -> i64 {\n  return mem_read(ptr, off)\n}\n"
+    tsrc = tsrc + "fn silicon_tbl_" + tbl_nm + "_write(ptr: i64, off: i64, val: i64) -> i64 {\n  mem_write(ptr, off, val)\n  return 0\n}\n"
+    tsrc = tsrc + "fn silicon_tbl_" + tbl_nm + "_free(p: i64) -> i64 {\n  if p != 0 {\n    free(p)\n  }\n  return 0\n}\n"
+    tsrc = tsrc + "fn " + tbl_nm + "_new(cap: i64) -> " + tbl_nm + " {\n  __t = " + tbl_nm + "()\n  __st = cap\n  if __st < 8 {\n    __st = 8\n  }\n  __rem = __st % 8\n  if __rem != 0 {\n    __st = __st + (8 - __rem)\n  }\n  __raw = silicon_tbl_" + tbl_nm + "_alloc((" + str(ncols_t) + " * __st * 8) + 64)\n  __ptr = (__raw + 63) & (0 - 64)\n  __zi = 0\n  __zn = " + str(ncols_t) + " * __st\n  while __zi < __zn {\n    silicon_tbl_" + tbl_nm + "_write(__ptr, __zi * 8, 0)\n    __zi = __zi + 1\n  }\n  __t.len = 0\n  __t.cap = __st\n  __t.__slab_raw = __raw\n  __t.__slab_ptr = __ptr\n  __t.__slab_stride = __st\n"
+    ci_t = 0
+    while ci_t < cnames.len()
+        tsrc = tsrc + "  __t." + cnames[ci_t] + " = []\n"
+        ci_t = ci_t + 1
+    end
+    tsrc = tsrc + "  return __t\n}\nfn " + tbl_nm + "_push(__t: " + tbl_nm
+    ci_t = 0
+    while ci_t < cnames.len()
+        if typed_sig == 1
+            tsrc = tsrc + ", " + cnames[ci_t] + ": " + ctypes[ci_t]
+        else
+            tsrc = tsrc + ", " + cnames[ci_t]
+        end
+        ci_t = ci_t + 1
+    end
+    tsrc = tsrc + ") -> i64 {\n  __r = __t.len\n  if __r >= __t.__slab_stride {\n    __new_st = __t.__slab_stride * 2\n    if __new_st < 8 {\n      __new_st = 8\n    }\n    __nraw = silicon_tbl_" + tbl_nm + "_alloc((" + str(ncols_t) + " * __new_st * 8) + 64)\n    __nptr = (__nraw + 63) & (0 - 64)\n    __ci = 0\n    while __ci < " + str(ncols_t) + " {\n      __sb = __t.__slab_ptr + (__ci * __t.__slab_stride * 8)\n      __db = __nptr + (__ci * __new_st * 8)\n      __ri = 0\n      while __ri < __r {\n        silicon_tbl_" + tbl_nm + "_write(__db, __ri * 8, silicon_tbl_" + tbl_nm + "_read(__sb, __ri * 8))\n        __ri = __ri + 1\n      }\n      __ci = __ci + 1\n    }\n    silicon_tbl_" + tbl_nm + "_free(__t.__slab_raw)\n    __t.__slab_raw = __nraw\n    __t.__slab_ptr = __nptr\n    __t.__slab_stride = __new_st\n    __t.cap = __new_st\n  }\n"
+    ci_t = 0
+    while ci_t < cnames.len()
+        tsrc = tsrc + "  silicon_tbl_" + tbl_nm + "_write(__t.__slab_ptr, ((" + str(ci_t) + " * __t.__slab_stride) + __r) * 8, " + cnames[ci_t] + ")\n"
+        tsrc = tsrc + "  push(__t." + cnames[ci_t] + ", " + cnames[ci_t] + ")\n"
+        ci_t = ci_t + 1
+    end
+    tsrc = tsrc + "  __t.len = __r + 1\n  return __t.len\n}\n"
+    ci_t = 0
+    while ci_t < cnames.len()
+        cn_h = cnames[ci_t]
+        tsrc = tsrc + "fn " + tbl_nm + "_col_ptr_" + cn_h + "(__t: " + tbl_nm + ") -> i64 {\n  return __t.__slab_ptr + (" + str(ci_t) + " * __t.__slab_stride * 8)\n}\n"
+        tsrc = tsrc + "fn " + tbl_nm + "_get_" + cn_h + "(__t: " + tbl_nm + ", __idx: i64) -> i64 {\n  return silicon_tbl_" + tbl_nm + "_read(__t.__slab_ptr, ((" + str(ci_t) + " * __t.__slab_stride) + __idx) * 8)\n}\n"
+        tsrc = tsrc + "fn " + tbl_nm + "_set_" + cn_h + "(__t: " + tbl_nm + ", __idx: i64, __v: i64) -> i64 {\n  silicon_tbl_" + tbl_nm + "_write(__t.__slab_ptr, ((" + str(ci_t) + " * __t.__slab_stride) + __idx) * 8, __v)\n  list_set(__t." + cn_h + ", __idx, __v)\n  return 1\n}\n"
+        tsrc = tsrc + "fn " + tbl_nm + "_sum_" + cn_h + "(__t: " + tbl_nm + ") -> i64 {\n  __bp = __t.__slab_ptr + (" + str(ci_t) + " * __t.__slab_stride * 8)\n  __n = __t.len\n  __acc = 0\n  __i = 0\n  while __i < __n {\n    __acc = __acc + silicon_tbl_" + tbl_nm + "_read(__bp, __i * 8)\n    __i = __i + 1\n  }\n  return __acc\n}\n"
+        ci_t = ci_t + 1
+    end
+    tsrc = tsrc + "fn " + tbl_nm + "_len(__t: " + tbl_nm + ") -> i64 {\n  return __t.len\n}\nfn " + tbl_nm + "_free(__t: " + tbl_nm + ") -> i64 {\n  silicon_tbl_" + tbl_nm + "_free(__t.__slab_raw)\n  __t.__slab_raw = 0\n  __t.__slab_ptr = 0\n  return 1\n}\n"
+    return tsrc
+end
+
+fn pipeline_is_handle_start toks pos
+    if pos < 0 or pos >= toks.len() return 0 end
+    t0 = toks[pos]
+    if not (t0.tok_kind == TOK_IDENT() and (t0.tok_text == "handle" or t0.tok_text == "সামলাও"))
+        return 0
+    end
+    if pos > 0
+        pk = toks[pos - 1].tok_kind
+        pt = toks[pos - 1].tok_text
+        if pk == TOK_DOT() or pt == "." or pk == TOK_KW_FN() or pk == TOK_DIR_FN() or pt == "fn" or pt == "কাজ" or pt == "@fn"
+            return 0
+        end
+    end
+    j = pos + 1
+    while j < toks.len() and (toks[j].tok_kind == TOK_NEWLINE() or toks[j].tok_kind == TOK_COMMENT_LINE())
+        j = j + 1
+    end
+    if j < toks.len() and (toks[j].tok_kind == TOK_LBRACE() or (toks[j].tok_kind != TOK_STR() and toks[j].tok_text == "{"))
+        return 1
+    end
+    return 0
+end
+
+fn pipeline_parse_handle_node toks pos_box sp
+    // WHY: Parses `handle { body } with { Eff.op(params...) => arm_body }` for Phase 3/4
+    // so Kavach 2.0 verifies handled effect discharge inside `body` cleanly.
+    list_set(pos_box, 0, get(pos_box, 0) + 1) // consume `handle`
+    pipeline_skip_whitespace(toks, pos_box)
+    h_body = list()
+    if get(pos_box, 0) < toks.len() and (toks[get(pos_box, 0)].tok_kind == TOK_LBRACE() or toks[get(pos_box, 0)].tok_text == "{")
+        list_set(pos_box, 0, get(pos_box, 0) + 1)
+        while get(pos_box, 0) < toks.len()
+            pipeline_skip_whitespace(toks, pos_box)
+            cp_hb = get(pos_box, 0)
+            if cp_hb >= toks.len() break end
+            if toks[cp_hb].tok_kind == TOK_RBRACE() or (toks[cp_hb].tok_kind != TOK_STR() and toks[cp_hb].tok_text == "}")
+                list_set(pos_box, 0, cp_hb + 1)
+                break
+            end
+            bf_hb = cp_hb
+            shb = pipeline_build_statement(toks, pos_box, sp)
+            if shb != 0 push(h_body, shb) end
+            if get(pos_box, 0) <= bf_hb list_set(pos_box, 0, bf_hb + 1) end
+        end
+    end
+    pipeline_skip_whitespace(toks, pos_box)
+    if get(pos_box, 0) < toks.len() and (toks[get(pos_box, 0)].tok_text == "with" or toks[get(pos_box, 0)].tok_text == "সহ")
+        list_set(pos_box, 0, get(pos_box, 0) + 1)
+    end
+    pipeline_skip_whitespace(toks, pos_box)
+    h_effs = list()
+    h_eff_seen = dict()
+    h_arms = list()
+    if get(pos_box, 0) < toks.len() and (toks[get(pos_box, 0)].tok_kind == TOK_LBRACE() or toks[get(pos_box, 0)].tok_text == "{")
+        list_set(pos_box, 0, get(pos_box, 0) + 1)
+        while get(pos_box, 0) < toks.len()
+            pipeline_skip_whitespace(toks, pos_box)
+            cp_ha = get(pos_box, 0)
+            if cp_ha >= toks.len() break end
+            if toks[cp_ha].tok_kind == TOK_RBRACE() or (toks[cp_ha].tok_kind != TOK_STR() and toks[cp_ha].tok_text == "}")
+                list_set(pos_box, 0, cp_ha + 1)
+                break
+            end
+            if toks[cp_ha].tok_kind == TOK_COMMA() or toks[cp_ha].tok_text == ","
+                list_set(pos_box, 0, cp_ha + 1)
+                continue
+            end
+            // Expect `Eff.op(params...) => body`
+            if pipeline_is_ident_token(toks[cp_ha].tok_kind) == 1 and cp_ha + 2 < toks.len() and (toks[cp_ha + 1].tok_kind == TOK_DOT() or toks[cp_ha + 1].tok_text == ".")
+                he_nm = toks[cp_ha].tok_text
+                if has_key(h_eff_seen, he_nm) == 0
+                    h_eff_seen[he_nm] = 1
+                    push(h_effs, he_nm)
+                end
+                list_set(pos_box, 0, cp_ha + 3)
+                pipeline_skip_whitespace(toks, pos_box)
+                if get(pos_box, 0) < toks.len() and (toks[get(pos_box, 0)].tok_kind == TOK_LPAREN() or toks[get(pos_box, 0)].tok_text == "(")
+                    dp_a = 1
+                    list_set(pos_box, 0, get(pos_box, 0) + 1)
+                    while get(pos_box, 0) < toks.len() and dp_a > 0
+                        at_h = toks[get(pos_box, 0)]
+                        if at_h.tok_kind == TOK_LPAREN() or at_h.tok_text == "(" dp_a = dp_a + 1
+                        elif at_h.tok_kind == TOK_RPAREN() or at_h.tok_text == ")" dp_a = dp_a - 1 end
+                        list_set(pos_box, 0, get(pos_box, 0) + 1)
+                    end
+                end
+                pipeline_skip_whitespace(toks, pos_box)
+                if get(pos_box, 0) < toks.len() and (toks[get(pos_box, 0)].tok_kind == TOK_FAT_ARROW() or toks[get(pos_box, 0)].tok_text == "=>" or toks[get(pos_box, 0)].tok_kind == TOK_ARROW() or toks[get(pos_box, 0)].tok_text == "->")
+                    list_set(pos_box, 0, get(pos_box, 0) + 1)
+                end
+                pipeline_skip_whitespace(toks, pos_box)
+                if get(pos_box, 0) < toks.len() and (toks[get(pos_box, 0)].tok_kind == TOK_LBRACE() or toks[get(pos_box, 0)].tok_text == "{")
+                    list_set(pos_box, 0, get(pos_box, 0) + 1)
+                    while get(pos_box, 0) < toks.len()
+                        pipeline_skip_whitespace(toks, pos_box)
+                        cp_ab = get(pos_box, 0)
+                        if cp_ab >= toks.len() break end
+                        if toks[cp_ab].tok_kind == TOK_RBRACE() or (toks[cp_ab].tok_kind != TOK_STR() and toks[cp_ab].tok_text == "}")
+                            list_set(pos_box, 0, cp_ab + 1)
+                            break
+                        end
+                        bf_ab = cp_ab
+                        sab = pipeline_build_statement(toks, pos_box, sp)
+                        if sab != 0 push(h_arms, sab) end
+                        if get(pos_box, 0) <= bf_ab list_set(pos_box, 0, bf_ab + 1) end
+                    end
+                else
+                    bf_ab2 = get(pos_box, 0)
+                    sab2 = pipeline_build_statement(toks, pos_box, sp)
+                    if sab2 != 0 push(h_arms, sab2) end
+                    if get(pos_box, 0) <= bf_ab2 list_set(pos_box, 0, bf_ab2 + 1) end
+                end
+            else
+                list_set(pos_box, 0, cp_ha + 1)
+            end
+        end
+    end
+    hn = ast_node_new(AST_TAG_NONE(), "HandleStmt", sp)
+    hn.body = h_body
+    hn.elements = h_effs
+    hn.else_body = h_arms
+    return hn
+end
+
+fn pipeline_build_effect_runtime_source
+    rt = "global g_fondi_eff_frames = 0\nglobal g_fondi_eff_ab_tag = \"\"\nglobal g_fondi_eff_ab_val = 0\n"
+    rt = rt + "fn __fondi_eff_push(tag: str, handler_fn, ab_tag: str) -> i64 {\n  if g_fondi_eff_frames == 0 {\n    g_fondi_eff_frames = []\n  }\n  mark = g_fondi_eff_frames.len()\n  push(g_fondi_eff_frames, [tag, handler_fn, ab_tag])\n  return mark\n}\n"
+    rt = rt + "fn __fondi_eff_pop(mark: i64) -> i64 {\n  if g_fondi_eff_frames == 0 {\n    return mark\n  }\n  while g_fondi_eff_frames.len() > mark {\n    pop(g_fondi_eff_frames)\n  }\n  return mark\n}\n"
+    rt = rt + "fn __fondi_eff_resume(k, val) -> i64 {\n  if k[0] != 0 {\n    throw \"EffectOneShotViolation\"\n  }\n  k[0] = 1\n  k[1] = val\n  return val\n}\n"
+    rt = rt + "fn __fondi_eff_perform(tag: str, args: list) -> i64 {\n  if g_fondi_eff_frames == 0 {\n    throw \"UnhandledEffectException\"\n  }\n  idx = g_fondi_eff_frames.len() - 1\n  while idx >= 0 {\n    fr = g_fondi_eff_frames[idx]\n    if fr[0] == tag {\n      k = [0, 0]\n      h_fn = fr[1]\n      h_ret = h_fn([args, k])\n      if k[0] == 1 {\n        return k[1]\n      }\n      g_fondi_eff_ab_tag = fr[2]\n      g_fondi_eff_ab_val = h_ret\n      throw fr[2]\n    }\n    idx = idx - 1\n  }\n  throw \"UnhandledEffectException\"\n  return 0\n}\n"
+    rt = rt + "fn __fondi_eff_abort_val() -> i64 {\n  return g_fondi_eff_ab_val\n}\n"
+    return rt
+end
 
 fn pipeline_build_ast_declarations toks src_path
     // WHY: Transforms token stream into typed AST declarations, supporting bilingual syntax,
@@ -2607,6 +2856,7 @@ fn pipeline_build_ast_declarations toks src_path
     cur_impl_braced = 0
     cur_impl_col = 0
     cur_impl_line = 0
+    pending_linear_struct = 0
 
     while get(pos_box, 0) < toks.len()
         while get(pos_box, 0) < toks.len()
@@ -2649,7 +2899,11 @@ fn pipeline_build_ast_declarations toks src_path
         end
 
         // Skip top-level hardware/silicon & strictness attribute directives before declarations
-        if k == TOK_IDENT() and (txt == "@naked" or txt == "@interrupt" or txt == "@packed" or txt == "@ring0" or txt == "@silicon" or txt == "@strict" or txt == "@fn_strict" or txt == "@strict_types" or txt == "@strict_ownership" or txt == "@strict_proof" or txt == "@kavach" or txt == "@freestanding" or str_starts_with(txt, "@attr_") == 1)
+        if k == TOK_IDENT() and txt == "@linear"
+            pending_linear_struct = 1
+            list_set(pos_box, 0, cp + 1)
+            continue
+        elif k == TOK_IDENT() and (txt == "@naked" or txt == "@interrupt" or txt == "@packed" or txt == "@ring0" or txt == "@silicon" or txt == "@strict" or txt == "@fn_strict" or txt == "@strict_types" or txt == "@strict_ownership" or txt == "@strict_proof" or txt == "@kavach" or txt == "@freestanding" or str_starts_with(txt, "@attr_") == 1)
             list_set(pos_box, 0, cp + 1)
             continue
         elif k == TOK_IDENT() and (txt == "@align" or txt == "@layout" or txt == "@section")
@@ -2676,13 +2930,20 @@ fn pipeline_build_ast_declarations toks src_path
             ext_abi = "c"
             if get(pos_box, 0) < toks.len() and (toks[get(pos_box, 0)].tok_kind == TOK_LPAREN() or toks[get(pos_box, 0)].tok_text == "(")
                 list_set(pos_box, 0, get(pos_box, 0) + 1)
-                pipeline_skip_whitespace(toks, pos_box)
-                if get(pos_box, 0) < toks.len() and toks[get(pos_box, 0)].tok_kind == TOK_STR()
-                    ext_abi = toks[get(pos_box, 0)].tok_text
-                    list_set(pos_box, 0, get(pos_box, 0) + 1)
-                end
-                pipeline_skip_whitespace(toks, pos_box)
-                if get(pos_box, 0) < toks.len() and (toks[get(pos_box, 0)].tok_kind == TOK_RPAREN() or toks[get(pos_box, 0)].tok_text == ")")
+                dp_ext = 1
+                saw_abi = 0
+                while get(pos_box, 0) < toks.len() and dp_ext > 0
+                    et_p = toks[get(pos_box, 0)]
+                    if et_p.tok_kind == TOK_LPAREN() or et_p.tok_text == "("
+                        dp_ext = dp_ext + 1
+                    elif et_p.tok_kind == TOK_RPAREN() or et_p.tok_text == ")"
+                        dp_ext = dp_ext - 1
+                        list_set(pos_box, 0, get(pos_box, 0) + 1)
+                        break
+                    elif et_p.tok_kind == TOK_STR() and saw_abi == 0
+                        ext_abi = et_p.tok_text
+                        saw_abi = 1
+                    end
                     list_set(pos_box, 0, get(pos_box, 0) + 1)
                 end
                 pipeline_skip_whitespace(toks, pos_box)
@@ -3229,8 +3490,50 @@ fn pipeline_build_ast_declarations toks src_path
             end
             if len(struct_name) > 0
                 s_decl = ast_decl_struct(struct_name, fields, sp)
+                if pending_linear_struct == 1
+                    s_decl.op = "linear_struct"
+                    pending_linear_struct = 0
+                end
                 push(decls, s_decl)
+            else
+                pending_linear_struct = 0
             end
+        elif (k == TOK_DIR_EFFECT() or (k == TOK_IDENT() and (txt == "effect" or txt == "প্রভাব"))) and cp + 2 < toks.len() and pipeline_is_ident_token(toks[cp + 1].tok_kind) == 1 and (toks[cp + 2].tok_kind == TOK_LBRACE() or toks[cp + 2].tok_text == "{" or toks[cp + 2].tok_kind == TOK_NEWLINE())
+            list_set(pos_box, 0, cp + 1)
+            eff_decl_nm = toks[get(pos_box, 0)].tok_text
+            list_set(pos_box, 0, get(pos_box, 0) + 1)
+            pipeline_skip_whitespace(toks, pos_box)
+            eff_br = 0
+            if get(pos_box, 0) < toks.len() and (toks[get(pos_box, 0)].tok_kind == TOK_LBRACE() or toks[get(pos_box, 0)].tok_text == "{")
+                eff_br = 1
+                list_set(pos_box, 0, get(pos_box, 0) + 1)
+                bd_ed = 1
+                while get(pos_box, 0) < toks.len() and bd_ed > 0
+                    ek_d = toks[get(pos_box, 0)].tok_kind
+                    et_d = toks[get(pos_box, 0)].tok_text
+                    if ek_d == TOK_LBRACE() or (ek_d != TOK_STR() and et_d == "{") bd_ed = bd_ed + 1
+                    elif ek_d == TOK_RBRACE() or (ek_d != TOK_STR() and et_d == "}") bd_ed = bd_ed - 1 end
+                    list_set(pos_box, 0, get(pos_box, 0) + 1)
+                end
+            else
+                eff_bl = t.tok_span.span_start_line
+                eff_bc = t.tok_span.span_start_col
+                while get(pos_box, 0) < toks.len()
+                    ek_d = toks[get(pos_box, 0)].tok_kind
+                    et_d = toks[get(pos_box, 0)].tok_text
+                    if pipeline_is_block_end(toks, get(pos_box, 0)) == 1
+                        list_set(pos_box, 0, get(pos_box, 0) + 1)
+                        break
+                    end
+                    if toks[get(pos_box, 0)].tok_span.span_start_line > eff_bl and toks[get(pos_box, 0)].tok_span.span_start_col <= eff_bc and ek_d != TOK_NEWLINE()
+                        break
+                    end
+                    list_set(pos_box, 0, get(pos_box, 0) + 1)
+                end
+            end
+            ed_node = ast_node_new(AST_TAG_NONE(), "EffectDef", sp)
+            ed_node.name = eff_decl_nm
+            push(decls, ed_node)
         elif (k == TOK_KW_TABLE() or (k == TOK_IDENT() and (txt == "table" or txt == "সারণি"))) and cp + 2 < toks.len() and pipeline_is_ident_token(toks[cp + 1].tok_kind) == 1 and (toks[cp + 2].tok_kind == TOK_LBRACE() or toks[cp + 2].tok_text == "{" or toks[cp + 2].tok_kind == TOK_NEWLINE())
             // Fondi 0.0.01 SoA Columnar Table Declaration: `table Name { col1: T1, col2: T2 }`
             base_lt = t.tok_span.span_start_line
@@ -3289,31 +3592,7 @@ fn pipeline_build_ast_declarations toks src_path
                 end
             end
             if len(tbl_name) > 0
-                tsrc_ast = "struct " + tbl_name + " {\n  len: i64\n  cap: i64\n"
-                ci_a = 0
-                while ci_a < tbl_cols.len()
-                    tsrc_ast = tsrc_ast + "  " + tbl_cols[ci_a] + ": list<" + tbl_types[ci_a] + ">\n"
-                    ci_a = ci_a + 1
-                end
-                tsrc_ast = tsrc_ast + "}\nfn " + tbl_name + "_new(cap: i64) -> " + tbl_name + " {\n  __t = " + tbl_name + "()\n  __t.len = 0\n  __t.cap = cap\n"
-                ci_a = 0
-                while ci_a < tbl_cols.len()
-                    tsrc_ast = tsrc_ast + "  __t." + tbl_cols[ci_a] + " = []\n"
-                    ci_a = ci_a + 1
-                end
-                tsrc_ast = tsrc_ast + "  return __t\n}\nfn " + tbl_name + "_push(__t: " + tbl_name
-                ci_a = 0
-                while ci_a < tbl_cols.len()
-                    tsrc_ast = tsrc_ast + ", " + tbl_cols[ci_a] + ": " + tbl_types[ci_a]
-                    ci_a = ci_a + 1
-                end
-                tsrc_ast = tsrc_ast + ") -> i64 {\n"
-                ci_a = 0
-                while ci_a < tbl_cols.len()
-                    tsrc_ast = tsrc_ast + "  push(__t." + tbl_cols[ci_a] + ", " + tbl_cols[ci_a] + ")\n"
-                    ci_a = ci_a + 1
-                end
-                tsrc_ast = tsrc_ast + "  __t.len = __t.len + 1\n  return __t.len\n}\nfn " + tbl_name + "_len(__t: " + tbl_name + ") -> i64 {\n  return __t.len\n}\n"
+                tsrc_ast = pipeline_build_table_source(tbl_name, tbl_cols, tbl_types, 1)
                 src_ft = "table.fd"
                 if sp != 0 and sp.span_file != "" src_ft = sp.span_file end
                 sub_decls = pipeline_build_ast_declarations(lexer_tokenize(tsrc_ast, src_ft), src_ft)
@@ -3629,6 +3908,11 @@ fn compiler_config_new src out_bin arch opt fmt dry_run
     cfg.cfg_prove_mode = 0
     cfg.cfg_loose_mode = 0
     cfg.cfg_is_fd_strict = 0
+    cfg.cfg_mode_flags = 0
+    cfg.cfg_cache_dir = ""
+    cfg.cfg_no_cache = 0
+    cfg.cfg_no_gc = 0
+    cfg.cfg_fuzz_cov = 0
     return cfg
 
 fn compiler_result_new
@@ -3702,10 +3986,8 @@ fn pipeline_append_syn_snippet out_toks code_str base_sp
         if stk.tok_kind != TOK_EOF()
             if base_sp != 0 and stk.tok_span != 0
                 sln = base_ln + stk.tok_span.span_start_line - 1
-                scol = stk.tok_span.span_start_col
-                if stk.tok_span.span_start_line == 1
-                    scol = base_col
-                end
+                scol = (base_col - 1) + stk.tok_span.span_start_col
+                if scol < 1 scol = 1 end
                 stk.tok_span = source_span_point(src_f, sln, scol, stk.tok_span.span_start_offset)
             end
             push(out_toks, stk)
@@ -3756,7 +4038,7 @@ fn pipeline_needs_fondi_lowering toks
         end
         if is_dot_prev == 0
             if kk == TOK_IDENT()
-                if tx == "@extern" or tx == "@বাহ্যিক" return 1 end
+                if tx == "@extern" or tx == "@বাহ্যিক" or tx == "@linear" return 1 end
                 if (tx == "zone" or tx == "ছক") and i + 2 < n and pipeline_is_ident_token(toks[i + 1].tok_kind) == 1 and (toks[i + 2].tok_kind == TOK_LBRACE() or toks[i + 2].tok_text == "{" or toks[i + 2].tok_kind == TOK_ASSIGN() or toks[i + 2].tok_text == "=")
                     return 1
                 end
@@ -3769,9 +4051,22 @@ fn pipeline_needs_fondi_lowering toks
                 if (tx == "type" or tx == "ধরন" or tx == "@type") and i + 2 < n and pipeline_is_ident_token(toks[i + 1].tok_kind) == 1 and (toks[i + 2].tok_kind == TOK_ASSIGN() or toks[i + 2].tok_text == "=")
                     return 1
                 end
+                if (tx == "effect" or tx == "প্রভাব") and i + 2 < n and pipeline_is_ident_token(toks[i + 1].tok_kind) == 1 and (toks[i + 2].tok_text == "{" or toks[i + 2].tok_kind == TOK_NEWLINE())
+                    return 1
+                end
+                if (tx == "perform" or tx == "সম্পাদন") and i + 4 < n and pipeline_is_ident_token(toks[i + 1].tok_kind) == 1 and (toks[i + 2].tok_kind == TOK_DOT() or toks[i + 2].tok_text == ".") and pipeline_is_ident_token(toks[i + 3].tok_kind) == 1 and (toks[i + 4].tok_kind == TOK_LPAREN() or toks[i + 4].tok_text == "(")
+                    return 1
+                end
+                if (tx == "handle" or tx == "সামলাও") and pipeline_is_handle_start(toks, i) == 1
+                    return 1
+                end
                 if pipeline_normalize_type_name(tx) != tx
                     return 1
                 end
+            elif kk == TOK_KW_FLOW() and i + 1 < n and (toks[i + 1].tok_kind == TOK_LBRACE() or toks[i + 1].tok_text == "{")
+                return 1
+            elif kk == TOK_DIR_EFFECT() and i + 2 < n and pipeline_is_ident_token(toks[i + 1].tok_kind) == 1
+                return 1
             elif kk == TOK_KW_TYPE() and i + 2 < n and pipeline_is_ident_token(toks[i + 1].tok_kind) == 1 and (toks[i + 2].tok_kind == TOK_ASSIGN() or toks[i + 2].tok_text == "=")
                 return 1
             end
@@ -3781,20 +4076,369 @@ fn pipeline_needs_fondi_lowering toks
     return 0
 end
 
+fn pipeline_zone_reset_snippet zm zcap
+    if len(zcap) > 0
+        return "if " + zcap + " > 0 and (arena_mark() - " + zm + ") > " + zcap + " {\n  arena_reset(" + zm + ")\n  throw \"ZoneOverflowException\"\n}\narena_reset(" + zm + ")\n"
+    end
+    return "arena_reset(" + zm + ")\n"
+end
+
+fn pipeline_build_fuzz_cov_runtime_source
+    rt = "global g_fondi_cov_map = 0\nglobal g_fondi_cov_prev = 0\n"
+    rt = rt + "fn __fondi_cov_hit(loc: i64) -> i64 {\n  if g_fondi_cov_map == 0 {\n    g_fondi_cov_map = syscall(9, 0, 65536, 3, 34, -1, 0)\n  }\n  if g_fondi_cov_map > 0 {\n    edge = (loc ^ (g_fondi_cov_prev >> 1)) & 65535\n    cur = mem_byte_read(g_fondi_cov_map, edge) & 255\n    if cur < 255 {\n      mem_byte_write(g_fondi_cov_map, edge, cur + 1)\n    }\n    g_fondi_cov_prev = loc & 65535\n  }\n  return 0\n}\n"
+    rt = rt + "fn __fondi_cov_dump() -> i64 {\n  if g_fondi_cov_map > 0 {\n    cfd = syscall(2, \"/tmp/fondi_cov_map.bin\", 577, 420, 0, 0, 0)\n    if cfd >= 0 {\n      syscall(1, cfd, g_fondi_cov_map, 65536, 0, 0, 0)\n      syscall(3, cfd, 0, 0, 0, 0, 0)\n    }\n  }\n  return 0\n}\n"
+    return rt
+end
+
+fn pipeline_inject_fuzz_cov_tokens toks
+    // WHY: Instruments function entries and conditional/loop branch headers with a 64 KiB
+    // AFL-style edge coverage bitmap (loc ^ (prev >> 1)) & 65535 and dumps /tmp/fondi_cov_map.bin at exit.
+    out = list()
+    n = toks.len()
+    loc_seq = 17
+    in_main = 0
+    main_bd = 0
+    has_main = 0
+    brace_depth = 0
+    prev_sig_is_stmt_sep = 1
+    pending_hit_id = 0
+    pending_hdr_line = 0
+    pending_hdr_col = 0
+    pending_saw_nl = 0
+    pending_paren = 0
+    eof_saved = 0
+    i = 0
+    while i < n
+        t = toks[i]
+        k = t.tok_kind
+        txt = t.tok_text
+        sp = t.tok_span
+
+        if k == TOK_EOF()
+            eof_saved = t
+            break
+        end
+
+        // Wait through header tokens (`fn name(...) -> T` / `if cond`) until `{` or post-newline indented body
+        if pending_hit_id > 0 and pending_hdr_line > 0
+            if k == TOK_LPAREN() or (k != TOK_STR() and txt == "(")
+                pending_paren = pending_paren + 1
+            elif k == TOK_RPAREN() or (k != TOK_STR() and txt == ")")
+                if pending_paren > 0 pending_paren = pending_paren - 1 end
+            elif k == TOK_NEWLINE()
+                if pending_paren == 0
+                    pending_saw_nl = 1
+                end
+            elif k != TOK_COMMENT_LINE() and k != TOK_COMMENT_BLOCK()
+                if pending_paren == 0 and (k == TOK_LBRACE() or (k != TOK_STR() and txt == "{"))
+                    brace_depth = brace_depth + 1
+                    push(out, t)
+                    pipeline_append_syn_snippet(out, "\n__fondi_cov_hit(" + int_to_str(pending_hit_id) + ")\n", sp)
+                    pending_hit_id = 0
+                    pending_hdr_line = 0
+                    pending_hdr_col = 0
+                    pending_saw_nl = 0
+                    prev_sig_is_stmt_sep = 1
+                    i = i + 1
+                    continue
+                elif pending_saw_nl == 1
+                    if sp != 0 and sp.span_start_line > pending_hdr_line and sp.span_start_col > pending_hdr_col and pipeline_is_block_end(toks, i) == 0
+                        pipeline_append_syn_snippet(out, "__fondi_cov_hit(" + int_to_str(pending_hit_id) + ")\n", sp)
+                    end
+                    pending_hit_id = 0
+                    pending_hdr_line = 0
+                    pending_hdr_col = 0
+                    pending_saw_nl = 0
+                end
+            end
+        end
+
+        if k == TOK_LBRACE() or (k != TOK_STR() and txt == "{")
+            brace_depth = brace_depth + 1
+        elif k == TOK_RBRACE() or (k != TOK_STR() and txt == "}")
+            if in_main == 1 and brace_depth == main_bd
+                pipeline_append_syn_snippet(out, "\n__fondi_cov_dump()\n", sp)
+                in_main = 0
+                main_bd = 0
+            end
+            if brace_depth > 0
+                brace_depth = brace_depth - 1
+            end
+        end
+
+        if in_main == 1 and (k == TOK_KW_RETURN() or (k == TOK_IDENT() and txt == "return")) and prev_sig_is_stmt_sep == 1
+            pipeline_append_syn_snippet(out, "__fondi_cov_dump()\n", sp)
+        end
+
+        is_dot_prev = 0
+        if i > 0 and (toks[i - 1].tok_kind == TOK_DOT() or toks[i - 1].tok_text == ".")
+            is_dot_prev = 1
+        end
+        if is_dot_prev == 0
+            if k == TOK_KW_FN() or k == TOK_DIR_FN() or (k == TOK_IDENT() and (txt == "fn" or txt == "কাজ" or txt == "@fn"))
+                if i + 1 < n and pipeline_is_ident_token(toks[i + 1].tok_kind) == 1
+                    fnm = toks[i + 1].tok_text
+                    if fnm == "main"
+                        has_main = 1
+                        in_main = 1
+                        main_bd = brace_depth + 1
+                    else
+                        in_main = 0
+                    end
+                    loc_seq = ((loc_seq * 1103515245) + 12345) & 65535
+                    if loc_seq == 0 loc_seq = 17 end
+                    pending_hit_id = loc_seq
+                    pending_hdr_line = sp.span_start_line
+                    pending_hdr_col = sp.span_start_col
+                    pending_saw_nl = 0
+                    pending_paren = 0
+                end
+            elif k == TOK_KW_IF() or k == TOK_DIR_IF() or k == TOK_KW_ELIF() or k == TOK_KW_ELSE() or k == TOK_KW_WHILE() or k == TOK_DIR_WHILE() or k == TOK_KW_FOR() or k == TOK_DIR_FOR() or (k == TOK_IDENT() and (txt == "if" or txt == "elif" or txt == "else" or txt == "while" or txt == "for"))
+                loc_seq = ((loc_seq * 1103515245) + 12345) & 65535
+                if loc_seq == 0 loc_seq = 29 end
+                pending_hit_id = loc_seq
+                pending_hdr_line = sp.span_start_line
+                pending_hdr_col = sp.span_start_col
+                pending_saw_nl = 0
+                pending_paren = 0
+            end
+        end
+
+        push(out, t)
+        if k == TOK_NEWLINE() or k == TOK_SEMI() or k == TOK_LBRACE() or (k != TOK_STR() and (txt == "{" or txt == ";"))
+            prev_sig_is_stmt_sep = 1
+        elif k != TOK_COMMENT_LINE() and k != TOK_COMMENT_BLOCK()
+            prev_sig_is_stmt_sep = 0
+        end
+        i = i + 1
+    end
+
+    max_ln = 1
+    f_nm = "main.fd"
+    oi = 0
+    while oi < out.len()
+        osp = out[oi].tok_span
+        if osp != 0
+            if osp.span_start_line > max_ln max_ln = osp.span_start_line end
+            if osp.span_file != "" f_nm = osp.span_file end
+        end
+        oi = oi + 1
+    end
+    rt_sp = source_span_point(f_nm, max_ln + 150, 1, 0)
+    if has_main == 0
+        pipeline_append_syn_snippet(out, "\n__fondi_cov_dump()\n", rt_sp)
+        rt_sp = source_span_point(f_nm, max_ln + 160, 1, 0)
+    end
+    pipeline_append_syn_snippet(out, "\n" + pipeline_build_fuzz_cov_runtime_source(), rt_sp)
+    if eof_saved != 0
+        push(out, eof_saved)
+    end
+    return out
+end
+
 fn pipeline_lower_fondi_tokens_for_codegen toks
-    // WHY: Desugars Fondi 0.0.01 constructs (zone/table/type-where/uses/@extern/flow/Bengali primitives)
+    // WHY: Desugars Fondi 0.0.01 constructs (zone/table/type-where/uses/@extern/flow/effects/Bengali primitives)
     // after Phase 4 semantic proofs so all 4 machine backends (x86_64/arm64/riscv64/wasm) emit exact code.
     if pipeline_needs_fondi_lowering(toks) == 0
         return toks
     end
+    return pipeline_lower_fondi_tokens_inner(toks, 1, dict(), [0])
+end
+
+fn pipeline_has_effect_syntax toks
+    n = toks.len()
+    i = 0
+    while i < n
+        tk = toks[i]
+        k = tk.tok_kind
+        tx = tk.tok_text
+        if i == 0 or (toks[i - 1].tok_kind != TOK_DOT() and toks[i - 1].tok_text != ".")
+            if k == TOK_DIR_EFFECT() return 1 end
+            if k == TOK_IDENT()
+                if (tx == "effect" or tx == "প্রভাব") and i + 2 < n and pipeline_is_ident_token(toks[i + 1].tok_kind) == 1 and (toks[i + 2].tok_text == "{" or toks[i + 2].tok_kind == TOK_NEWLINE())
+                    return 1
+                end
+                if (tx == "perform" or tx == "সম্পাদন") and i + 4 < n and pipeline_is_ident_token(toks[i + 1].tok_kind) == 1 and (toks[i + 2].tok_kind == TOK_DOT() or toks[i + 2].tok_text == ".") and pipeline_is_ident_token(toks[i + 3].tok_kind) == 1 and (toks[i + 4].tok_kind == TOK_LPAREN() or toks[i + 4].tok_text == "(")
+                    return 1
+                end
+                if (tx == "handle" or tx == "সামলাও") and pipeline_is_handle_start(toks, i) == 1
+                    return 1
+                end
+            end
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+fn pipeline_rewrite_resume_tokens arm_toks
+    out_r = list()
+    n = arm_toks.len()
+    i = 0
+    while i < n
+        t = arm_toks[i]
+        if t.tok_kind == TOK_IDENT() and t.tok_text == "resume" and (i == 0 or (arm_toks[i - 1].tok_kind != TOK_DOT() and arm_toks[i - 1].tok_text != ".")) and i + 1 < n and (arm_toks[i + 1].tok_kind == TOK_LPAREN() or arm_toks[i + 1].tok_text == "(")
+            pipeline_append_syn_snippet(out_r, "__fondi_eff_resume", t.tok_span)
+        else
+            push(out_r, t)
+        end
+        i = i + 1
+    end
+    return out_r
+end
+
+fn pipeline_body_last_expr_idx btoks
+    n = btoks.len()
+    bd = 0
+    pd = 0
+    sd = 0
+    at_stmt_start = 1
+    last_start = 0 - 1
+    i = 0
+    while i < n
+        tk = btoks[i]
+        kk = tk.tok_kind
+        tx = tk.tok_text
+        if kk == TOK_NEWLINE() or kk == TOK_SEMI()
+            if bd == 0 and pd == 0 and sd == 0
+                at_stmt_start = 1
+            end
+        elif kk == TOK_COMMENT_LINE() or kk == TOK_COMMENT_BLOCK() or kk == TOK_EOF()
+            i = i + 1
+            continue
+        else
+            if at_stmt_start == 1 and bd == 0 and pd == 0 and sd == 0
+                last_start = i
+                at_stmt_start = 0
+            end
+            if kk == TOK_LBRACE() or (kk != TOK_STR() and tx == "{") bd = bd + 1
+            elif kk == TOK_RBRACE() or (kk != TOK_STR() and tx == "}") bd = bd - 1
+            elif kk == TOK_LPAREN() or (kk != TOK_STR() and tx == "(") pd = pd + 1
+            elif kk == TOK_RPAREN() or (kk != TOK_STR() and tx == ")") pd = pd - 1
+            elif kk == TOK_LBRACKET() or (kk != TOK_STR() and tx == "[") sd = sd + 1
+            elif kk == TOK_RBRACKET() or (kk != TOK_STR() and tx == "]") sd = sd - 1
+            end
+        end
+        i = i + 1
+    end
+    if last_start < 0 return 0 - 1 end
+    ft = btoks[last_start]
+    fk = ft.tok_kind
+    ftx = ft.tok_text
+    if fk == TOK_KW_RETURN() or fk == TOK_KW_IF() or fk == TOK_KW_ELIF() or fk == TOK_KW_ELSE() or fk == TOK_KW_WHILE() or fk == TOK_KW_FOR() or fk == TOK_KW_TRY() or fk == TOK_KW_CATCH() or fk == TOK_KW_DEFER() or fk == TOK_KW_MATCH() or fk == TOK_KW_BREAK() or fk == TOK_KW_CONTINUE() or fk == TOK_KW_PRINT()
+        return 0 - 1
+    end
+    if ftx == "if" or ftx == "while" or ftx == "for" or ftx == "return" or ftx == "throw" or ftx == "try" or ftx == "say" or ftx == "print" or ftx == "println" or ftx == "match" or ftx == "defer" or ftx == "break" or ftx == "continue" or ftx == "__fondi_eff_pop" or ftx == "arena_reset"
+        return 0 - 1
+    end
+    // Reject if last statement has a top-level assignment `=`
+    bd2 = 0
+    pd2 = 0
+    sd2 = 0
+    j = last_start
+    while j < n
+        tk2 = btoks[j]
+        k2 = tk2.tok_kind
+        tx2 = tk2.tok_text
+        if bd2 == 0 and pd2 == 0 and sd2 == 0
+            if k2 == TOK_ASSIGN() or (k2 != TOK_STR() and (tx2 == "=" or tx2 == "+=" or tx2 == "-=" or tx2 == "*=" or tx2 == "/="))
+                return 0 - 1
+            end
+        end
+        if k2 == TOK_LBRACE() or (k2 != TOK_STR() and tx2 == "{") bd2 = bd2 + 1
+        elif k2 == TOK_RBRACE() or (k2 != TOK_STR() and tx2 == "}") bd2 = bd2 - 1
+        elif k2 == TOK_LPAREN() or (k2 != TOK_STR() and tx2 == "(") pd2 = pd2 + 1
+        elif k2 == TOK_RPAREN() or (k2 != TOK_STR() and tx2 == ")") pd2 = pd2 - 1
+        elif k2 == TOK_LBRACKET() or (k2 != TOK_STR() and tx2 == "[") sd2 = sd2 + 1
+        elif k2 == TOK_RBRACKET() or (k2 != TOK_STR() and tx2 == "]") sd2 = sd2 - 1
+        end
+        j = j + 1
+    end
+    return last_start
+end
+
+fn pipeline_rewrite_flow_spawn_tokens btoks h_var s_var seq_box
     out = list()
+    n = btoks.len()
+    i = 0
+    while i < n
+        t = btoks[i]
+        k = t.tok_kind
+        txt = t.tok_text
+        sp = t.tok_span
+        is_dot_prev = 0
+        if i > 0 and (btoks[i - 1].tok_kind == TOK_DOT() or btoks[i - 1].tok_text == ".")
+            is_dot_prev = 1
+        end
+        if is_dot_prev == 0 and (k == TOK_DIR_SPAWN() or (k == TOK_IDENT() and (txt == "spawn" or txt == "উৎপাদন"))) and i + 2 < n and pipeline_is_ident_token(btoks[i + 1].tok_kind) == 1 and (btoks[i + 2].tok_kind == TOK_LPAREN() or btoks[i + 2].tok_text == "(")
+            fn_nm = btoks[i + 1].tok_text
+            j = i + 3
+            dp = 1
+            arg_toks = list()
+            while j < n and dp > 0
+                at = btoks[j]
+                ak = at.tok_kind
+                atx = at.tok_text
+                if ak == TOK_LPAREN() or (ak != TOK_STR() and atx == "(")
+                    dp = dp + 1
+                elif ak == TOK_RPAREN() or (ak != TOK_STR() and atx == ")")
+                    dp = dp - 1
+                    if dp == 0
+                        j = j + 1
+                        break
+                    end
+                end
+                if ak != TOK_NEWLINE() and ak != TOK_COMMENT_LINE() and ak != TOK_COMMENT_BLOCK()
+                    push(arg_toks, at)
+                end
+                j = j + 1
+            end
+            cid = seq_box[0]
+            seq_box[0] = cid + 1
+            c_s = int_to_str(cid)
+            fs_v = "__fl_sp_s_" + c_s
+            fh_v = "__fl_sp_h_" + c_s
+            tid_v = "__fl_sp_t_" + c_s
+            pre_s = fs_v + " = syscall(9, 0, 65536, 3, 34, -1, 0)\n" + fh_v + " = syscall(9, 0, 4096, 3, 34, -1, 0)\n" + tid_v + " = 0\nif " + fs_v + " > 0 and " + fh_v + " > 0 {\n  mem_write(" + fh_v + ", 0, 1)\n  " + tid_v + " = thread_spawn_vm_joinable(fn_ptr(" + fn_nm + "), "
+            pipeline_append_syn_snippet(out, pre_s, sp)
+            if arg_toks.len() == 0
+                pipeline_append_syn_snippet(out, "0", sp)
+            else
+                pipeline_append_syn_snippet(out, "(", sp)
+                ai_t = 0
+                while ai_t < arg_toks.len()
+                    push(out, arg_toks[ai_t])
+                    ai_t = ai_t + 1
+                end
+                pipeline_append_syn_snippet(out, ")", sp)
+            end
+            post_s = ", " + fs_v + " + 65536, " + fh_v + ")\n  if " + tid_v + " <= 0 {\n    mem_write(" + fh_v + ", 0, 0)\n  }\n  push(" + h_var + ", " + fh_v + ")\n  push(" + s_var + ", " + fs_v + ")\n} else {\n  if " + fs_v + " > 0 {\n    syscall(11, " + fs_v + ", 65536, 0, 0, 0, 0)\n  }\n  if " + fh_v + " > 0 {\n    syscall(11, " + fh_v + ", 4096, 0, 0, 0, 0)\n  }\n}\n"
+            pipeline_append_syn_snippet(out, post_s, sp)
+            i = j
+            continue
+        end
+        push(out, t)
+        i = i + 1
+    end
+    return out
+end
+
+fn pipeline_lower_fondi_tokens_inner toks is_top_mod effect_op_arities eff_seq_box
+    out = list()
+    needs_eff_rt = 0
+    if is_top_mod == 1 and pipeline_has_effect_syntax(toks) == 1
+        needs_eff_rt = 1
+    end
     alias_map = dict()
     table_defs = dict()
     table_vars = dict()
     zone_marks = list()
+    zone_caps = list()
     zone_bdepths = list()
     zone_end_cols = list()
     zone_end_lines = list()
+    perf_paren_depths = list()
+    paren_depth = 0
     brace_depth = 0
     in_fn_hdr = 0
     zone_seq = 0
@@ -3806,6 +4450,23 @@ fn pipeline_lower_fondi_tokens_for_codegen toks
         k = t.tok_kind
         txt = t.tok_text
         sp = t.tok_span
+        if k == TOK_LPAREN() or (k != TOK_STR() and txt == "(")
+            paren_depth = paren_depth + 1
+        elif k == TOK_RPAREN() or (k != TOK_STR() and txt == ")")
+            if paren_depth > 0
+                paren_depth = paren_depth - 1
+            end
+            if perf_paren_depths.len() > 0 and paren_depth == perf_paren_depths[perf_paren_depths.len() - 1]
+                pop(perf_paren_depths)
+                pipeline_append_syn_snippet(out, "])", sp)
+                i = i + 1
+                continue
+            end
+        end
+        if k == TOK_IDENT() and txt == "@linear"
+            i = i + 1
+            continue
+        end
         if k == TOK_KW_FN() or k == TOK_DIR_FN() or (k == TOK_IDENT() and (txt == "fn" or txt == "কাজ" or txt == "@fn"))
             in_fn_hdr = 1
         elif k == TOK_LBRACE() or (k != TOK_STR() and txt == "{")
@@ -3821,11 +4482,13 @@ fn pipeline_lower_fondi_tokens_for_codegen toks
             brace_depth = brace_depth - 1
             if zone_marks.len() > 0 and zone_bdepths[zone_bdepths.len() - 1] == brace_depth + 1
                 zm = zone_marks[zone_marks.len() - 1]
+                zc = zone_caps[zone_caps.len() - 1]
                 pop(zone_marks)
+                pop(zone_caps)
                 pop(zone_bdepths)
                 pop(zone_end_cols)
                 pop(zone_end_lines)
-                pipeline_append_syn_snippet(out, "; arena_reset(" + zm + "); ", sp)
+                pipeline_append_syn_snippet(out, pipeline_zone_reset_snippet(zm, zc), sp)
                 i = i + 1
                 continue
             end
@@ -3850,11 +4513,13 @@ fn pipeline_lower_fondi_tokens_for_codegen toks
             end
             if is_ze_end == 0 break end
             zm = zone_marks[zone_marks.len() - 1]
+            zc = zone_caps[zone_caps.len() - 1]
             pop(zone_marks)
+            pop(zone_caps)
             pop(zone_bdepths)
             pop(zone_end_cols)
             pop(zone_end_lines)
-            pipeline_append_syn_snippet(out, "arena_reset(" + zm + ")\n", sp)
+            pipeline_append_syn_snippet(out, pipeline_zone_reset_snippet(zm, zc), sp)
             if is_ze_end == 1
                 i = i + 1
                 if i >= n break end
@@ -3974,31 +4639,7 @@ fn pipeline_lower_fondi_tokens_for_codegen toks
                     end
                 end
                 table_defs[tbl_nm] = 1
-                tsrc = "struct " + tbl_nm + " {\n  len: i64\n  cap: i64\n"
-                ci_t = 0
-                while ci_t < cnames.len()
-                    tsrc = tsrc + "  " + cnames[ci_t] + ": list\n"
-                    ci_t = ci_t + 1
-                end
-                tsrc = tsrc + "}\nfn " + tbl_nm + "_new(cap: i64) -> " + tbl_nm + " {\n  __t = " + tbl_nm + "()\n  __t.len = 0\n  __t.cap = cap\n"
-                ci_t = 0
-                while ci_t < cnames.len()
-                    tsrc = tsrc + "  __t." + cnames[ci_t] + " = []\n"
-                    ci_t = ci_t + 1
-                end
-                tsrc = tsrc + "  return __t\n}\nfn " + tbl_nm + "_push(__t: " + tbl_nm
-                ci_t = 0
-                while ci_t < cnames.len()
-                    tsrc = tsrc + ", " + cnames[ci_t]
-                    ci_t = ci_t + 1
-                end
-                tsrc = tsrc + ") -> i64 {\n"
-                ci_t = 0
-                while ci_t < cnames.len()
-                    tsrc = tsrc + "  push(__t." + cnames[ci_t] + ", " + cnames[ci_t] + ")\n"
-                    ci_t = ci_t + 1
-                end
-                tsrc = tsrc + "  __t.len = __t.len + 1\n  return __t.len\n}\nfn " + tbl_nm + "_len(__t: " + tbl_nm + ") -> i64 {\n  return __t.len\n}\n"
+                tsrc = pipeline_build_table_source(tbl_nm, cnames, ctypes, 0)
                 pipeline_append_syn_snippet(out, tsrc, sp)
                 continue
             end
@@ -4040,9 +4681,11 @@ fn pipeline_lower_fondi_tokens_for_codegen toks
                 while i < n and (toks[i].tok_kind == TOK_NEWLINE() or toks[i].tok_kind == TOK_COMMENT_LINE())
                     i = i + 1
                 end
+                zcap_nm = ""
                 if i < n and (toks[i].tok_kind == TOK_ASSIGN() or toks[i].tok_text == "=")
                     i = i + 1
-                    pipeline_append_syn_snippet(out, "__fnd_zcap_" + str(zone_seq) + " = ", sp)
+                    zcap_nm = "__fnd_zcap_" + str(zone_seq)
+                    pipeline_append_syn_snippet(out, zcap_nm + " = ", sp)
                     while i < n and not (toks[i].tok_kind == TOK_LBRACE() or toks[i].tok_text == "{" or toks[i].tok_kind == TOK_NEWLINE())
                         push(out, toks[i])
                         i = i + 1
@@ -4051,6 +4694,7 @@ fn pipeline_lower_fondi_tokens_for_codegen toks
                 end
                 pipeline_append_syn_snippet(out, zm_nm + " = arena_mark(); " + zv_nm + " = " + zm_nm + "; ", sp)
                 push(zone_marks, zm_nm)
+                push(zone_caps, zcap_nm)
                 push(zone_end_cols, zcol_s)
                 push(zone_end_lines, zln_s)
                 while i < n and (toks[i].tok_kind == TOK_NEWLINE() or toks[i].tok_kind == TOK_COMMENT_LINE())
@@ -4092,14 +4736,14 @@ fn pipeline_lower_fondi_tokens_for_codegen toks
                 pipeline_append_syn_snippet(out, "; ", sp)
                 zi_r = zone_marks.len() - 1
                 while zi_r >= 0
-                    pipeline_append_syn_snippet(out, "arena_reset(" + zone_marks[zi_r] + "); ", sp)
+                    pipeline_append_syn_snippet(out, pipeline_zone_reset_snippet(zone_marks[zi_r], zone_caps[zi_r]), sp)
                     zi_r = zi_r - 1
                 end
                 pipeline_append_syn_snippet(out, "return " + zrv, sp)
             else
                 zi_r = zone_marks.len() - 1
                 while zi_r >= 0
-                    pipeline_append_syn_snippet(out, "arena_reset(" + zone_marks[zi_r] + "); ", sp)
+                    pipeline_append_syn_snippet(out, pipeline_zone_reset_snippet(zone_marks[zi_r], zone_caps[zi_r]), sp)
                     zi_r = zi_r - 1
                 end
                 pipeline_append_syn_snippet(out, "return", sp)
@@ -4108,19 +4752,54 @@ fn pipeline_lower_fondi_tokens_for_codegen toks
             continue
         end
 
-        // 6. Lower `flow { ... }` -> direct lexical execution block
+        // 6. Lower `flow { ... }` / `ধারা { ... }` -> structured concurrency nursery (CLONE_VM + SYS_futex drain/join)
         if (i == 0 or (toks[i - 1].tok_kind != TOK_DOT() and toks[i - 1].tok_text != ".")) and (k == TOK_KW_FLOW() or (k == TOK_IDENT() and (txt == "flow" or txt == "ধারা")))
-            is_fl_t = 0
             if i + 1 < n and (toks[i + 1].tok_kind == TOK_LBRACE() or toks[i + 1].tok_text == "{")
-                is_fl_t = 1
-            end
-            if is_fl_t == 1
-                i = i + 1
-                if i < n and (toks[i].tok_kind == TOK_LBRACE() or toks[i].tok_text == "{")
-                    pipeline_append_syn_snippet(out, "if 1 == 1 ", sp)
-                    continue
+                fl_id = eff_seq_box[0]
+                eff_seq_box[0] = fl_id + 1
+                fl_s = int_to_str(fl_id)
+                h_var = "__fl_h_" + fl_s
+                s_var = "__fl_s_" + fl_s
+                th_var = "__fl_th_" + fl_s
+                er_var = "__fl_er_" + fl_s
+                ex_var = "__fl_ex_" + fl_s
+                fi_var = "__fl_i_" + fl_s
+                fh_var = "__fl_fh_" + fl_s
+                fs_var = "__fl_fs_" + fl_s
+                ct_var = "__fl_ct_" + fl_s
+
+                j_fl = i + 2
+                bd_fl = 1
+                fl_raw = list()
+                while j_fl < n and bd_fl > 0
+                    ft_k = toks[j_fl]
+                    if ft_k.tok_kind == TOK_LBRACE() or (ft_k.tok_kind != TOK_STR() and ft_k.tok_text == "{")
+                        bd_fl = bd_fl + 1
+                    elif ft_k.tok_kind == TOK_RBRACE() or (ft_k.tok_kind != TOK_STR() and ft_k.tok_text == "}")
+                        bd_fl = bd_fl - 1
+                        if bd_fl == 0
+                            j_fl = j_fl + 1
+                            break
+                        end
+                    end
+                    push(fl_raw, ft_k)
+                    j_fl = j_fl + 1
                 end
-                pipeline_append_syn_snippet(out, "if 1 == 1\n", sp)
+                fl_rw = pipeline_rewrite_flow_spawn_tokens(fl_raw, h_var, s_var, eff_seq_box)
+                fl_low = pipeline_lower_fondi_tokens_inner(fl_rw, 0, effect_op_arities, eff_seq_box)
+                pipeline_append_syn_snippet(out, h_var + " = list()\n" + s_var + " = list()\n" + th_var + " = 0\n" + er_var + " = \"\"\ntry {\n", sp)
+                end_sp_fl = sp
+                bi_fl = 0
+                while bi_fl < fl_low.len()
+                    if fl_low[bi_fl].tok_span != 0 and fl_low[bi_fl].tok_span.span_start_line >= end_sp_fl.span_start_line
+                        end_sp_fl = source_span_point(sp.span_file, fl_low[bi_fl].tok_span.span_start_line + 1, sp.span_start_col, 0)
+                    end
+                    push(out, fl_low[bi_fl])
+                    bi_fl = bi_fl + 1
+                end
+                drain_s = "\n} catch " + ex_var + " {\n  " + th_var + " = 1\n  " + er_var + " = " + ex_var + "\n}\n" + fi_var + " = 0\nwhile " + fi_var + " < len(" + h_var + ") {\n  " + fh_var + " = " + h_var + "[" + fi_var + "]\n  " + fs_var + " = " + s_var + "[" + fi_var + "]\n  " + ct_var + " = mem_read(" + fh_var + ", 0) & 4294967295\n  while " + ct_var + " != 0 {\n    syscall(202, " + fh_var + ", 0, " + ct_var + ", 0, 0, 0)\n    " + ct_var + " = mem_read(" + fh_var + ", 0) & 4294967295\n  }\n  syscall(11, " + fh_var + ", 4096, 0, 0, 0, 0)\n  syscall(11, " + fs_var + ", 65536, 0, 0, 0, 0)\n  " + fi_var + " = " + fi_var + " + 1\n}\nif " + th_var + " == 1 {\n  throw " + er_var + "\n}\n"
+                pipeline_append_syn_snippet(out, drain_s, end_sp_fl)
+                i = j_fl
                 continue
             end
         end
@@ -4213,8 +4892,8 @@ fn pipeline_lower_fondi_tokens_for_codegen toks
                             push(body_raw, bt)
                             k_b = k_b + 1
                         end
-                        // Recurse body_raw for any nested zones/aliases/etc.
-                        lowered_sub = pipeline_lower_fondi_tokens_for_codegen(body_raw)
+                        // Recurse body_raw for any nested zones/aliases/effects/etc.
+                        lowered_sub = pipeline_lower_fondi_tokens_inner(body_raw, 0, effect_op_arities, eff_seq_box)
                         ls_i = 0
                         while ls_i < lowered_sub.len()
                             push(out, lowered_sub[ls_i])
@@ -4232,7 +4911,351 @@ fn pipeline_lower_fondi_tokens_for_codegen toks
             end
         end
 
-        // 8. Normalize TypeAlias names & Bengali primitives
+        // 8. Lower `effect Name { op(...) }`, `perform Eff.op(args)`, and `handle { ... } with { ... }`
+        is_dot_eff = 0
+        if i > 0 and (toks[i - 1].tok_kind == TOK_DOT() or toks[i - 1].tok_text == ".")
+            is_dot_eff = 1
+        end
+        if is_dot_eff == 0 and (k == TOK_DIR_EFFECT() or (k == TOK_IDENT() and (txt == "effect" or txt == "প্রভাব"))) and i + 2 < n and pipeline_is_ident_token(toks[i + 1].tok_kind) == 1 and (toks[i + 2].tok_text == "{" or toks[i + 2].tok_kind == TOK_NEWLINE())
+            ef_nm = toks[i + 1].tok_text
+            ef_ln = sp.span_start_line
+            ef_col = sp.span_start_col
+            i = i + 2
+            while i < n and (toks[i].tok_kind == TOK_NEWLINE() or toks[i].tok_kind == TOK_COMMENT_LINE())
+                i = i + 1
+            end
+            ef_br = 0
+            if i < n and (toks[i].tok_kind == TOK_LBRACE() or toks[i].tok_text == "{")
+                ef_br = 1
+                i = i + 1
+            end
+            while i < n
+                etk = toks[i]
+                ek = etk.tok_kind
+                etx = etk.tok_text
+                if ef_br == 1 and (ek == TOK_RBRACE() or (ek != TOK_STR() and etx == "}"))
+                    i = i + 1
+                    break
+                end
+                if ef_br == 0 and (pipeline_is_block_end(toks, i) == 1 or (etk.tok_span.span_start_line > ef_ln and etk.tok_span.span_start_col <= ef_col and ek != TOK_NEWLINE()))
+                    if pipeline_is_block_end(toks, i) == 1 i = i + 1 end
+                    break
+                end
+                if pipeline_is_ident_token(ek) == 1 and i + 1 < n and (toks[i + 1].tok_kind == TOK_LPAREN() or toks[i + 1].tok_text == "(")
+                    op_nm = etx
+                    i = i + 2
+                    dp_ep = 1
+                    ar_c = 0
+                    saw_arg_t = 0
+                    while i < n and dp_ep > 0
+                        ptk = toks[i]
+                        pk2 = ptk.tok_kind
+                        ptx2 = ptk.tok_text
+                        if pk2 == TOK_LPAREN() or ptx2 == "("
+                            dp_ep = dp_ep + 1
+                        elif pk2 == TOK_RPAREN() or ptx2 == ")"
+                            dp_ep = dp_ep - 1
+                            if dp_ep == 0
+                                if saw_arg_t == 1 ar_c = ar_c + 1 end
+                                i = i + 1
+                                break
+                            end
+                        elif dp_ep == 1 and (pk2 == TOK_COMMA() or ptx2 == ",")
+                            ar_c = ar_c + 1
+                            saw_arg_t = 0
+                        elif pk2 != TOK_NEWLINE() and pk2 != TOK_COMMENT_LINE()
+                            saw_arg_t = 1
+                        end
+                        i = i + 1
+                    end
+                    effect_op_arities[ef_nm + "." + op_nm] = ar_c
+                    continue
+                end
+                i = i + 1
+            end
+            continue
+        end
+
+        if is_dot_eff == 0 and k == TOK_IDENT() and (txt == "perform" or txt == "সম্পাদন") and i + 4 < n and pipeline_is_ident_token(toks[i + 1].tok_kind) == 1 and (toks[i + 2].tok_kind == TOK_DOT() or toks[i + 2].tok_text == ".") and pipeline_is_ident_token(toks[i + 3].tok_kind) == 1 and (toks[i + 4].tok_kind == TOK_LPAREN() or toks[i + 4].tok_text == "(")
+            pf_key = toks[i + 1].tok_text + "." + toks[i + 3].tok_text
+            push(perf_paren_depths, paren_depth)
+            paren_depth = paren_depth + 1
+            pipeline_append_syn_snippet(out, "__fondi_eff_perform(\"" + pf_key + "\", [", sp)
+            i = i + 5
+            continue
+        end
+
+        if is_dot_eff == 0 and (k == TOK_IDENT() and (txt == "handle" or txt == "সামলাও")) and pipeline_is_handle_start(toks, i) == 1
+            // Check same-line LHS assignment (`lhs = handle {`) or `return handle {` in `out`
+            hl_line = sp.span_start_line
+            ls_out = out.len()
+            while ls_out > 0
+                prev_o = out[ls_out - 1]
+                if prev_o.tok_kind == TOK_NEWLINE() or prev_o.tok_kind == TOK_SEMI() or prev_o.tok_span.span_start_line != hl_line
+                    break
+                end
+                ls_out = ls_out - 1
+            end
+            assign_mode = 0
+            lhs_toks = list()
+            if out.len() > ls_out
+                last_o = out[out.len() - 1]
+                if last_o.tok_kind == TOK_ASSIGN() or (last_o.tok_kind != TOK_STR() and last_o.tok_text == "=")
+                    assign_mode = 1
+                    li_cp = ls_out
+                    while li_cp < out.len() - 1
+                        push(lhs_toks, out[li_cp])
+                        li_cp = li_cp + 1
+                    end
+                    while out.len() > ls_out
+                        pop(out)
+                    end
+                elif out.len() == ls_out + 1 and (last_o.tok_kind == TOK_KW_RETURN() or last_o.tok_text == "return" or last_o.tok_text == "ফেরত")
+                    assign_mode = 2
+                    pop(out)
+                end
+            end
+
+            // Scan `{ body }`
+            i = i + 1
+            while i < n and (toks[i].tok_kind == TOK_NEWLINE() or toks[i].tok_kind == TOK_COMMENT_LINE())
+                i = i + 1
+            end
+            body_raw_h = list()
+            if i < n and (toks[i].tok_kind == TOK_LBRACE() or toks[i].tok_text == "{")
+                i = i + 1
+                bd_h = 1
+                while i < n and bd_h > 0
+                    ht = toks[i]
+                    if ht.tok_kind == TOK_LBRACE() or (ht.tok_kind != TOK_STR() and ht.tok_text == "{")
+                        bd_h = bd_h + 1
+                    elif ht.tok_kind == TOK_RBRACE() or (ht.tok_kind != TOK_STR() and ht.tok_text == "}")
+                        bd_h = bd_h - 1
+                        if bd_h == 0
+                            i = i + 1
+                            break
+                        end
+                    end
+                    push(body_raw_h, ht)
+                    i = i + 1
+                end
+            end
+            while i < n and (toks[i].tok_kind == TOK_NEWLINE() or toks[i].tok_kind == TOK_COMMENT_LINE())
+                i = i + 1
+            end
+            if i < n and (toks[i].tok_text == "with" or toks[i].tok_text == "সহ")
+                i = i + 1
+            end
+            while i < n and (toks[i].tok_kind == TOK_NEWLINE() or toks[i].tok_kind == TOK_COMMENT_LINE())
+                i = i + 1
+            end
+            arms_raw = list()
+            if i < n and (toks[i].tok_kind == TOK_LBRACE() or toks[i].tok_text == "{")
+                i = i + 1
+                bd_a = 1
+                while i < n and bd_a > 0
+                    at2 = toks[i]
+                    if at2.tok_kind == TOK_LBRACE() or (at2.tok_kind != TOK_STR() and at2.tok_text == "{")
+                        bd_a = bd_a + 1
+                    elif at2.tok_kind == TOK_RBRACE() or (at2.tok_kind != TOK_STR() and at2.tok_text == "}")
+                        bd_a = bd_a - 1
+                        if bd_a == 0
+                            i = i + 1
+                            break
+                        end
+                    end
+                    push(arms_raw, at2)
+                    i = i + 1
+                end
+            end
+
+            h_id = eff_seq_box[0]
+            eff_seq_box[0] = h_id + 1
+            mk_var = "__ef_mk_" + int_to_str(h_id)
+            ab_tag = "__fondi_eff_ab_" + int_to_str(h_id)
+            res_var = "__eff_res_" + int_to_str(h_id)
+            ee_var = "__ee_" + int_to_str(h_id)
+
+            // Parse and emit handler closures + pushes
+            ai_h = 0
+            an_h = arms_raw.len()
+            arm_count = 0
+            while ai_h < an_h
+                ak_h = arms_raw[ai_h].tok_kind
+                atx_h = arms_raw[ai_h].tok_text
+                if ak_h == TOK_NEWLINE() or ak_h == TOK_COMMA() or ak_h == TOK_SEMI() or ak_h == TOK_COMMENT_LINE()
+                    ai_h = ai_h + 1
+                    continue
+                end
+                if pipeline_is_ident_token(ak_h) == 1 and ai_h + 2 < an_h and (arms_raw[ai_h + 1].tok_kind == TOK_DOT() or arms_raw[ai_h + 1].tok_text == ".") and pipeline_is_ident_token(arms_raw[ai_h + 2].tok_kind) == 1
+                    arm_tag = atx_h + "." + arms_raw[ai_h + 2].tok_text
+                    ai_h = ai_h + 3
+                    while ai_h < an_h and (arms_raw[ai_h].tok_kind == TOK_NEWLINE() or arms_raw[ai_h].tok_kind == TOK_COMMENT_LINE())
+                        ai_h = ai_h + 1
+                    end
+                    arm_params = list()
+                    if ai_h < an_h and (arms_raw[ai_h].tok_kind == TOK_LPAREN() or arms_raw[ai_h].tok_text == "(")
+                        ai_h = ai_h + 1
+                        while ai_h < an_h
+                            apk = arms_raw[ai_h].tok_kind
+                            apt = arms_raw[ai_h].tok_text
+                            if apk == TOK_RPAREN() or (apk != TOK_STR() and apt == ")")
+                                ai_h = ai_h + 1
+                                break
+                            elif apk == TOK_COLON() or (apk != TOK_STR() and apt == ":")
+                                ai_h = ai_h + 1
+                                if ai_h < an_h ai_h = ai_h + 1 end
+                            elif pipeline_is_ident_token(apk) == 1
+                                push(arm_params, apt)
+                                ai_h = ai_h + 1
+                            else
+                                ai_h = ai_h + 1
+                            end
+                        end
+                    end
+                    while ai_h < an_h and (arms_raw[ai_h].tok_kind == TOK_NEWLINE() or arms_raw[ai_h].tok_kind == TOK_COMMENT_LINE())
+                        ai_h = ai_h + 1
+                    end
+                    if ai_h < an_h and (arms_raw[ai_h].tok_kind == TOK_FAT_ARROW() or arms_raw[ai_h].tok_text == "=>" or arms_raw[ai_h].tok_kind == TOK_ARROW() or arms_raw[ai_h].tok_text == "->")
+                        ai_h = ai_h + 1
+                    end
+                    while ai_h < an_h and (arms_raw[ai_h].tok_kind == TOK_NEWLINE() or arms_raw[ai_h].tok_kind == TOK_COMMENT_LINE())
+                        ai_h = ai_h + 1
+                    end
+                    arm_body_toks = list()
+                    if ai_h < an_h and (arms_raw[ai_h].tok_kind == TOK_LBRACE() or arms_raw[ai_h].tok_text == "{")
+                        ai_h = ai_h + 1
+                        bd_ab = 1
+                        while ai_h < an_h and bd_ab > 0
+                            ab_t = arms_raw[ai_h]
+                            if ab_t.tok_kind == TOK_LBRACE() or (ab_t.tok_kind != TOK_STR() and ab_t.tok_text == "{")
+                                bd_ab = bd_ab + 1
+                            elif ab_t.tok_kind == TOK_RBRACE() or (ab_t.tok_kind != TOK_STR() and ab_t.tok_text == "}")
+                                bd_ab = bd_ab - 1
+                                if bd_ab == 0
+                                    ai_h = ai_h + 1
+                                    break
+                                end
+                            end
+                            push(arm_body_toks, ab_t)
+                            ai_h = ai_h + 1
+                        end
+                    else
+                        pd_ae = 0
+                        bd_ae = 0
+                        sd_ae = 0
+                        while ai_h < an_h
+                            ab_t = arms_raw[ai_h]
+                            ak_e = ab_t.tok_kind
+                            atx_e = ab_t.tok_text
+                            if pd_ae == 0 and bd_ae == 0 and sd_ae == 0
+                                if ak_e == TOK_NEWLINE() or ak_e == TOK_COMMA() or ak_e == TOK_SEMI()
+                                    ai_h = ai_h + 1
+                                    break
+                                end
+                            end
+                            if ak_e == TOK_LPAREN() or atx_e == "(" pd_ae = pd_ae + 1
+                            elif ak_e == TOK_RPAREN() or atx_e == ")" pd_ae = pd_ae - 1
+                            elif ak_e == TOK_LBRACE() or atx_e == "{" bd_ae = bd_ae + 1
+                            elif ak_e == TOK_RBRACE() or atx_e == "}" bd_ae = bd_ae - 1
+                            elif ak_e == TOK_LBRACKET() or atx_e == "[" sd_ae = sd_ae + 1
+                            elif ak_e == TOK_RBRACKET() or atx_e == "]" sd_ae = sd_ae - 1
+                            end
+                            push(arm_body_toks, ab_t)
+                            ai_h = ai_h + 1
+                        end
+                    end
+
+                    // Determine arg bindings vs continuation parameter k
+                    known_ar = 0 - 1
+                    if has_key(effect_op_arities, arm_tag) == 1
+                        known_ar = effect_op_arities[arm_tag]
+                    end
+                    k_pnm = "__ek_unused_" + int_to_str(h_id)
+                    n_ap_bind = arm_params.len()
+                    if known_ar >= 0 and arm_params.len() > known_ar
+                        k_pnm = arm_params[known_ar]
+                        n_ap_bind = known_ar
+                    elif known_ar < 0 and arm_params.len() >= 1
+                        last_ap = arm_params[arm_params.len() - 1]
+                        if last_ap == "k"
+                            k_pnm = last_ap
+                            n_ap_bind = arm_params.len() - 1
+                        end
+                    end
+                    c_id = eff_seq_box[0]
+                    eff_seq_box[0] = c_id + 1
+                    eh_var = "__eh_" + int_to_str(c_id)
+                    ep_var = "__ep_" + int_to_str(c_id)
+                    ea_var = "__ea_" + int_to_str(c_id)
+                    hdr_arm = eh_var + " = |" + ep_var + "| => {\n  " + ea_var + " = " + ep_var + "[0]\n  " + k_pnm + " = " + ep_var + "[1]\n"
+                    pi_b = 0
+                    while pi_b < n_ap_bind
+                        hdr_arm = hdr_arm + "  " + arm_params[pi_b] + " = " + ea_var + "[" + int_to_str(pi_b) + "]\n"
+                        pi_b = pi_b + 1
+                    end
+                    pipeline_append_syn_snippet(out, hdr_arm, sp)
+                    arm_rw = pipeline_rewrite_resume_tokens(arm_body_toks)
+                    arm_low = pipeline_lower_fondi_tokens_inner(arm_rw, 0, effect_op_arities, eff_seq_box)
+                    ali = 0
+                    while ali < arm_low.len()
+                        push(out, arm_low[ali])
+                        ali = ali + 1
+                    end
+                    push_call = "__fondi_eff_push(\"" + arm_tag + "\", " + eh_var + ", \"" + ab_tag + "\")\n"
+                    if arm_count == 0
+                        push_call = mk_var + " = " + push_call
+                    end
+                    close_sp = sp
+                    if arm_low.len() > 0 and arm_low[arm_low.len() - 1].tok_span != 0
+                        lsp_a = arm_low[arm_low.len() - 1].tok_span
+                        if lsp_a.span_start_line >= sp.span_start_line
+                            close_sp = source_span_point(sp.span_file, lsp_a.span_start_line + 1, sp.span_start_col, 0)
+                        end
+                    end
+                    pipeline_append_syn_snippet(out, "\n}\n" + push_call, close_sp)
+                    arm_count = arm_count + 1
+                    continue
+                end
+                ai_h = ai_h + 1
+            end
+
+            if arm_count == 0
+                pipeline_append_syn_snippet(out, mk_var + " = 0\n", sp)
+            end
+            body_low_h = pipeline_lower_fondi_tokens_inner(body_raw_h, 0, effect_op_arities, eff_seq_box)
+            pipeline_append_syn_snippet(out, res_var + " = 0\ntry {\n", sp)
+            cap_idx = 0 - 1
+            if assign_mode > 0
+                cap_idx = pipeline_body_last_expr_idx(body_low_h)
+            end
+            end_sp_h = sp
+            bi_h2 = 0
+            while bi_h2 < body_low_h.len()
+                if bi_h2 == cap_idx
+                    pipeline_append_syn_snippet(out, res_var + " = ", body_low_h[bi_h2].tok_span)
+                end
+                if body_low_h[bi_h2].tok_span != 0 and body_low_h[bi_h2].tok_span.span_start_line >= end_sp_h.span_start_line
+                    end_sp_h = source_span_point(sp.span_file, body_low_h[bi_h2].tok_span.span_start_line + 1, sp.span_start_col, 0)
+                end
+                push(out, body_low_h[bi_h2])
+                bi_h2 = bi_h2 + 1
+            end
+            pipeline_append_syn_snippet(out, "\n__fondi_eff_pop(" + mk_var + ")\n} catch " + ee_var + " {\n  __fondi_eff_pop(" + mk_var + ")\n  if " + ee_var + " == \"" + ab_tag + "\" {\n    " + res_var + " = __fondi_eff_abort_val()\n  } else {\n    throw " + ee_var + "\n  }\n}\n", end_sp_h)
+            if assign_mode == 1
+                lci = 0
+                while lci < lhs_toks.len()
+                    push(out, lhs_toks[lci])
+                    lci = lci + 1
+                end
+                pipeline_append_syn_snippet(out, " = " + res_var + "\n", sp)
+            elif assign_mode == 2
+                pipeline_append_syn_snippet(out, "return " + res_var + "\n", sp)
+            end
+            continue
+        end
+
+        // 9. Normalize TypeAlias names & Bengali primitives
         if k == TOK_IDENT()
             if has_key(alias_map, txt) == 1
                 pipeline_append_syn_snippet(out, alias_map[txt], sp)
@@ -4253,13 +5276,51 @@ fn pipeline_lower_fondi_tokens_for_codegen toks
     // Close any trailing brace-less active zones at EOF
     while zone_marks.len() > 0
         zm = zone_marks[zone_marks.len() - 1]
+        zc = zone_caps[zone_caps.len() - 1]
         pop(zone_marks)
+        pop(zone_caps)
         pop(zone_bdepths)
         pop(zone_end_cols)
         pop(zone_end_lines)
-        pipeline_append_syn_snippet(out, "\narena_reset(" + zm + ")\n", source_span_point("", 1, 1, 0))
+        pipeline_append_syn_snippet(out, pipeline_zone_reset_snippet(zm, zc), source_span_point("", 1, 1, 0))
+    end
+    if needs_eff_rt == 1
+        eof_saved = 0
+        if out.len() > 0 and out[out.len() - 1].tok_kind == TOK_EOF()
+            eof_saved = out[out.len() - 1]
+            pop(out)
+        end
+        max_eff_ln = 1
+        eff_file = "main.fd"
+        ei_m = 0
+        while ei_m < out.len()
+            osp = out[ei_m].tok_span
+            if osp != 0
+                if osp.span_start_line > max_eff_ln max_eff_ln = osp.span_start_line end
+                if osp.span_file != "" eff_file = osp.span_file end
+            end
+            ei_m = ei_m + 1
+        end
+        rt_sp_end = source_span_point(eff_file, max_eff_ln + 100, 1, 0)
+        pipeline_append_syn_snippet(out, "\n" + pipeline_build_effect_runtime_source(), rt_sp_end)
+        if eof_saved != 0
+            push(out, eof_saved)
+        end
     end
     return out
+end
+
+fn pipeline_make_zone_cap_guard zm_nm zc_nm sp_z
+    mark_call = ast_expr_call(ast_expr_ident("arena_mark", sp_z), list(), sp_z)
+    used_expr = ast_expr_binary(mark_call, "-", ast_expr_ident(zm_nm, sp_z), sp_z)
+    cap_gt = ast_expr_binary(ast_expr_ident(zc_nm, sp_z), ">", ast_expr_literal_int(0, sp_z), sp_z)
+    over_gt = ast_expr_binary(used_expr, ">", ast_expr_ident(zc_nm, sp_z), sp_z)
+    cond_e = ast_expr_binary(cap_gt, "and", over_gt, sp_z)
+    rst_s = ast_stmt_expr(ast_expr_call(ast_expr_ident("arena_reset", sp_z), [ast_expr_ident(zm_nm, sp_z)], sp_z), sp_z)
+    th_s = ast_stmt_expr(ast_expr_literal_str("ZoneOverflowException", sp_z), sp_z)
+    th_s.kind = "ExprStmt"
+    th_s.op = "throw"
+    return ast_stmt_if(cond_e, [rst_s, th_s], list(), list(), sp_z)
 end
 
 fn pipeline_desugar_fondi_ast_stmts stmts
@@ -4277,12 +5338,16 @@ fn pipeline_desugar_fondi_ast_stmts stmts
         k = st.kind
         if k == "ZoneStmt"
             sp_z = st.span
+            zm_nm = "__fnd_zm_" + st.name
+            zc_nm = "__fnd_zcap_" + st.name
+            has_cap = 0
             if st.expr != 0
-                push(out, ast_stmt_assign("__fnd_zcap_" + st.name, st.expr, sp_z))
+                has_cap = 1
+                push(out, ast_stmt_assign(zc_nm, st.expr, sp_z))
             end
-            push(out, ast_stmt_assign("__fnd_zm_" + st.name, ast_expr_call(ast_expr_ident("arena_mark", sp_z), list(), sp_z), sp_z))
+            push(out, ast_stmt_assign(zm_nm, ast_expr_call(ast_expr_ident("arena_mark", sp_z), list(), sp_z), sp_z))
             if st.name != ""
-                push(out, ast_stmt_assign(st.name, ast_expr_ident("__fnd_zm_" + st.name, sp_z), sp_z))
+                push(out, ast_stmt_assign(st.name, ast_expr_ident(zm_nm, sp_z), sp_z))
             end
             inner = pipeline_desugar_fondi_ast_stmts(st.body)
             ji = 0
@@ -4291,10 +5356,16 @@ fn pipeline_desugar_fondi_ast_stmts stmts
                 if ist.kind == "Return"
                     if ist.value != 0
                         push(out, ast_stmt_assign("__fnd_zret_" + st.name, ist.value, sp_z))
-                        push(out, ast_stmt_expr(ast_expr_call(ast_expr_ident("arena_reset", sp_z), [ast_expr_ident("__fnd_zm_" + st.name, sp_z)], sp_z), sp_z))
+                        if has_cap == 1
+                            push(out, pipeline_make_zone_cap_guard(zm_nm, zc_nm, sp_z))
+                        end
+                        push(out, ast_stmt_expr(ast_expr_call(ast_expr_ident("arena_reset", sp_z), [ast_expr_ident(zm_nm, sp_z)], sp_z), sp_z))
                         push(out, ast_stmt_return(ast_expr_ident("__fnd_zret_" + st.name, sp_z), sp_z))
                     else
-                        push(out, ast_stmt_expr(ast_expr_call(ast_expr_ident("arena_reset", sp_z), [ast_expr_ident("__fnd_zm_" + st.name, sp_z)], sp_z), sp_z))
+                        if has_cap == 1
+                            push(out, pipeline_make_zone_cap_guard(zm_nm, zc_nm, sp_z))
+                        end
+                        push(out, ast_stmt_expr(ast_expr_call(ast_expr_ident("arena_reset", sp_z), [ast_expr_ident(zm_nm, sp_z)], sp_z), sp_z))
                         push(out, ist)
                     end
                 else
@@ -4302,7 +5373,10 @@ fn pipeline_desugar_fondi_ast_stmts stmts
                 end
                 ji = ji + 1
             end
-            push(out, ast_stmt_expr(ast_expr_call(ast_expr_ident("arena_reset", sp_z), [ast_expr_ident("__fnd_zm_" + st.name, sp_z)], sp_z), sp_z))
+            if has_cap == 1
+                push(out, pipeline_make_zone_cap_guard(zm_nm, zc_nm, sp_z))
+            end
+            push(out, ast_stmt_expr(ast_expr_call(ast_expr_ident("arena_reset", sp_z), [ast_expr_ident(zm_nm, sp_z)], sp_z), sp_z))
         elif k == "FlowStmt"
             fl_in = pipeline_desugar_fondi_ast_stmts(st.body)
             fi = 0
@@ -5810,6 +6884,98 @@ fn pipe_mmap_read_str base pos_box
     return out
 end
 
+fn pipe_l2_replay_hit c_buf fn_name fn_ord_s s_frets s_fset pms spills_box insts_box want_ssa
+    cp = buf_ptr(c_buf)
+    plen = mem_read(cp, 68)
+    base = cp + 140
+    pos_box = [0]
+    if plen < 40
+        buf_free(c_buf)
+        return 0
+    end
+    f_nat = mem_word_read(base, get(pos_box, 0))
+    list_set(pos_box, 0, get(pos_box, 0) + 8)
+    f_sp = mem_word_read(base, get(pos_box, 0))
+    list_set(pos_box, 0, get(pos_box, 0) + 8)
+    f_in = mem_word_read(base, get(pos_box, 0))
+    list_set(pos_box, 0, get(pos_box, 0) + 8)
+    f_rt = pipe_mmap_read_str(base, pos_box)
+    if f_nat == 1 and fn_ord_s < s_frets.len() and len(f_rt) > 0
+        list_set(s_frets, fn_ord_s, f_rt)
+    elif f_nat == 0
+        s_fset[fn_name] = 2
+    end
+    n_c = mem_word_read(base, get(pos_box, 0))
+    list_set(pos_box, 0, get(pos_box, 0) + 8)
+    ci = 0
+    while ci < n_c
+        cv = mem_word_read(base, get(pos_box, 0))
+        list_set(pos_box, 0, get(pos_box, 0) + 8)
+        ck = pipe_mmap_read_str(base, pos_box)
+        pipe_mmap_write_const2(pms, fn_name, ck, cv)
+        ci = ci + 1
+    end
+    n_r = mem_word_read(base, get(pos_box, 0))
+    list_set(pos_box, 0, get(pos_box, 0) + 8)
+    ri = 0
+    while ri < n_r
+        rv = mem_word_read(base, get(pos_box, 0))
+        list_set(pos_box, 0, get(pos_box, 0) + 8)
+        rk = pipe_mmap_read_str(base, pos_box)
+        pipe_mmap_write_reg2(pms, fn_name, rk, rv)
+        ri = ri + 1
+    end
+    has_ssa = mem_word_read(base, get(pos_box, 0))
+    list_set(pos_box, 0, get(pos_box, 0) + 8)
+    if has_ssa == 1 and want_ssa == 1
+        blen = mem_word_read(base, get(pos_box, 0))
+        list_set(pos_box, 0, get(pos_box, 0) + 8)
+        bpos = get(pos_box, 0)
+        if blen > 0 and bpos + blen <= plen
+            pipe_mmap_write_bytes(pms, base + bpos, blen)
+        end
+    end
+    list_set(spills_box, 0, get(spills_box, 0) + f_sp)
+    list_set(insts_box, 0, get(insts_box, 0) + f_in)
+    buf_free(c_buf)
+    return 1
+end
+
+fn pipe_l2_write_fn_entry cache_dir key_hex f_nat interned_rt f_sp f_in l2_ck l2_cv l2_rk l2_rv has_ssa ssa_ptr ssa_len
+    if len(cache_dir) == 0 or len(key_hex) != 64
+        return 0
+    end
+    pms_tmp = pipe_mmap_new()
+    pipe_mmap_write_u64(pms_tmp, f_nat)
+    pipe_mmap_write_u64(pms_tmp, f_sp)
+    pipe_mmap_write_u64(pms_tmp, f_in)
+    pipe_mmap_write_str(pms_tmp, interned_rt)
+    pipe_mmap_write_u64(pms_tmp, l2_ck.len())
+    ci = 0
+    while ci < l2_ck.len()
+        pipe_mmap_write_u64(pms_tmp, get(l2_cv, ci))
+        pipe_mmap_write_str(pms_tmp, get(l2_ck, ci))
+        ci = ci + 1
+    end
+    pipe_mmap_write_u64(pms_tmp, l2_rk.len())
+    ri = 0
+    while ri < l2_rk.len()
+        pipe_mmap_write_u64(pms_tmp, get(l2_rv, ri))
+        pipe_mmap_write_str(pms_tmp, get(l2_rk, ri))
+        ri = ri + 1
+    end
+    pipe_mmap_write_u64(pms_tmp, has_ssa)
+    if has_ssa == 1
+        pipe_mmap_write_u64(pms_tmp, ssa_len)
+        if ssa_len > 0
+            pipe_mmap_write_bytes(pms_tmp, ssa_ptr, ssa_len)
+        end
+    end
+    ok = fdg_l2_write_cache(cache_dir, key_hex, pms_tmp.pms_ptr, pms_tmp.pms_pos)
+    pipe_mmap_free(pms_tmp)
+    return ok
+end
+
 fn pipe_mmap_unpack pms opt_const_names opt_const_vals reg_names reg_regs want_ssa total_ssa_insts
     // WHY: Materializes compact Phase-8 inputs cleanly AFTER arena_reset(m_p3) reclaimed 100%
     // of AST/SSA/Opt/Regalloc memory, then unmaps the side-buffer immediately.
@@ -6617,6 +7783,8 @@ fn compiler_pipeline_execute config source_code
         result.res_success = 0
         return result
     end
+    // Persist proven NO_DIV0 / NONNULL / IN_BOUNDS flags on m_p3 AST nodes BEFORE arena_reset(m_p4)
+    math_proof_annotate_ast_bounds(ast_decls)
 
     result.res_stage_reached = PIPELINE_STAGE_SEMANTICS()
 
@@ -6815,6 +7983,57 @@ fn compiler_pipeline_execute config source_code
     total_ssa_insts = 0
     pm = pass_manager_new(config.cfg_opt_level)
 
+    if config.cfg_target_arch == TARGET_ID_VERILOG() or config.cfg_emit_format == FORMAT_VERILOG()
+        say "  [pipeline] Unified SSA-to-Verilog: Lowering AST to SSA IR..."
+        ssa_v = ast_to_ssa_lower_module_with_consts(ast_decls, "verilog", mod_const_map, mod_mut_globals)
+        if config.cfg_opt_level >= 1
+            pass_manager_run_on_module(pm, ssa_v)
+        end
+        v_res = verilog_synth_compile_ssa_module(ssa_v, config.cfg_src_path)
+        if v_res.vs_success == 0
+            v_res = verilog_synth_compile_program(toks, config.cfg_src_path)
+        end
+        ast_decls = 0
+        mod_const_map = 0
+        mod_mut_globals = 0
+        ct_env = 0
+        pm = 0
+        caller_regs = 0
+        callee_regs = 0
+        target = 0
+        pipe_mmap_free(pms)
+        pms = 0
+        if v_res.vs_success == 1
+            if config.cfg_is_dry_run == 0
+                bytes_written = verilog_emit_file(v_res.vs_verilog_code, config.cfg_out_path)
+                arena_reset(m_p3)
+                if bytes_written >= 0
+                    result.res_output_bytes = bytes_written
+                else
+                    result.res_error_count = 1
+                    result.res_error_msg = "Failed to write Verilog RTL output file: " + config.cfg_out_path
+                    result.res_stage_reached = PIPELINE_STAGE_EMIT()
+                    result.res_success = 0
+                    return result
+                end
+            else
+                v_cb = v_res.vs_code_bytes
+                arena_reset(m_p3)
+                result.res_output_bytes = v_cb
+            end
+            result.res_stage_reached = PIPELINE_STAGE_EMIT()
+            result.res_success = 1
+            return result
+        end
+        v_err_msg = v_res.vs_error_msg
+        arena_reset(m_p3)
+        result.res_error_count = 1
+        result.res_error_msg = v_err_msg
+        result.res_stage_reached = PIPELINE_STAGE_EMIT()
+        result.res_success = 0
+        return result
+    end
+
     // ── Streaming Per-Function Middle-End + Regalloc + SSA Lowering (-O0/-O1/-O2) ──
     // WHY: Unlike LLVM's whole-module IR bloat, -O0/-O1/-O2 passes are 100% function-local.
     // Streaming 32 functions per batch with instant scoped arena_reset(m_fn) keeps Middle-End
@@ -6838,6 +8057,14 @@ fn compiler_pipeline_execute config source_code
         decl_cnt = ast_decls.len()
         di_s = 0
         fn_ord_s = 0
+        use_l2_cache = 0
+        if config.cfg_no_cache == 0 and len(config.cfg_cache_dir) > 0
+            use_l2_cache = 1
+        end
+        l2_hits = 0
+        l2_misses = 0
+        spills_box = [0]
+        insts_box = [0]
         while di_s < decl_cnt
             batch_mod = ir_module_new("stream_batch")
             ssa_low_b = 0
@@ -6850,80 +8077,123 @@ fn compiler_pipeline_execute config source_code
                 decl_s = ast_decls[di_s]
                 dk_s = decl_s.kind
                 if dk_s == "FnDef" or dk_s == "Function" or dk_s == "কাজ"
-                    low_f = ast_to_ssa_lower_fn_sch(batch_mod, decl_s, sch, mod_const_map, mod_mut_globals, target_name)
-                    if low_f != 0
-                        if low_f.is_ssa_native_ready == 1 and fn_ord_s < s_frets.len() and low_f.return_type != ""
-                            if s_frets[fn_ord_s] != "i64_int" or low_f.return_type != "i64"
-                                list_set(s_frets, fn_ord_s, ast_to_ssa_intern_ret_type(sch, low_f.return_type))
+                    l2_key = ""
+                    l2_hit = 0
+                    if use_l2_cache == 1
+                        l2_key = fdg_fn_merkle_key(config.cfg_target_arch, config.cfg_opt_level, config.cfg_mode_flags, decl_s, sch, mod_const_map, mod_mut_globals)
+                        c_buf_l2 = fdg_l2_read_cache(config.cfg_cache_dir, l2_key)
+                        if c_buf_l2 != 0
+                            l2_hit = pipe_l2_replay_hit(c_buf_l2, decl_s.name, fn_ord_s, s_frets, s_fset, pms, spills_box, insts_box, config.cfg_ssa_codegen)
+                            if l2_hit == 1
+                                l2_hits = l2_hits + 1
                             end
-                        elif low_f.is_ssa_native_ready == 0
-                            // WHY: Mark non-SSA functions as 2 so ARM64/RV64 pure-int SSA does not
-                            // drop dynamic X1/a1 return type tags (str/float) when forwarding calls.
-                            s_fset[low_f.name] = 2
                         end
-                        pass_manager_run_on_function(pm, low_f)
-                        // Harvest folded constants for this function directly into out-of-arena side-buffer
-                        bi_h = 0
-                        while bi_h < low_f.blocks.len()
-                            bb_h = low_f.blocks[bi_h]
-                            ii_h = 0
-                            while ii_h < bb_h.instructions.len()
-                                inst_h = bb_h.instructions[ii_h]
-                                if inst_h.op == OP_STORE and inst_h.operands.len() >= 2
-                                    val_op = inst_h.operands[0]
-                                    ptr_op = inst_h.operands[1]
-                                    if (val_op.kind == VAL_KIND_CONST or val_op.val_kind == VAL_KIND_CONST) and ptr_op != 0
-                                        pname = ptr_op.id
-                                        if len(pname) > 6 and str_sub(pname, 0, 6) == "%slot_"
-                                            var_k = str_sub(pname, 6, len(pname))
-                                            pipe_mmap_write_const2(pms, low_f.name, var_k, val_op.const_val)
+                    end
+                    if l2_hit == 0
+                        low_f = ast_to_ssa_lower_fn_sch(batch_mod, decl_s, sch, mod_const_map, mod_mut_globals, target_name)
+                        if low_f != 0
+                            l2_interned_rt = ""
+                            if low_f.is_ssa_native_ready == 1 and fn_ord_s < s_frets.len() and low_f.return_type != ""
+                                if s_frets[fn_ord_s] != "i64_int" or low_f.return_type != "i64"
+                                    l2_interned_rt = ast_to_ssa_intern_ret_type(sch, low_f.return_type)
+                                    list_set(s_frets, fn_ord_s, l2_interned_rt)
+                                else
+                                    l2_interned_rt = s_frets[fn_ord_s]
+                                end
+                            elif low_f.is_ssa_native_ready == 0
+                                // WHY: Mark non-SSA functions as 2 so ARM64/RV64 pure-int SSA does not
+                                // drop dynamic X1/a1 return type tags (str/float) when forwarding calls.
+                                s_fset[low_f.name] = 2
+                            end
+                            pass_manager_run_on_function(pm, low_f)
+                            // Harvest folded constants for this function directly into out-of-arena side-buffer
+                            l2_ck = list()
+                            l2_cv = list()
+                            bi_h = 0
+                            while bi_h < low_f.blocks.len()
+                                bb_h = low_f.blocks[bi_h]
+                                ii_h = 0
+                                while ii_h < bb_h.instructions.len()
+                                    inst_h = bb_h.instructions[ii_h]
+                                    if inst_h.op == OP_STORE and inst_h.operands.len() >= 2
+                                        val_op = inst_h.operands[0]
+                                        ptr_op = inst_h.operands[1]
+                                        if (val_op.kind == VAL_KIND_CONST or val_op.val_kind == VAL_KIND_CONST) and ptr_op != 0
+                                            pname = ptr_op.id
+                                            if len(pname) > 6 and str_sub(pname, 0, 6) == "%slot_"
+                                                var_k = str_sub(pname, 6, len(pname))
+                                                pipe_mmap_write_const2(pms, low_f.name, var_k, val_op.const_val)
+                                                if use_l2_cache == 1
+                                                    push(l2_ck, var_k)
+                                                    push(l2_cv, val_op.const_val)
+                                                end
+                                            end
+                                        end
+                                    end
+                                    ii_h = ii_h + 1
+                                end
+                                bi_h = bi_h + 1
+                            end
+                            // Deconstruct OP_PHI -> OP_COPY on predecessor edges BEFORE regalloc for exact copy coalescing
+                            ssa_deconstruct_phis(low_f)
+                            // Register allocation (-O2 uses Chaitin-Briggs coalescing graph coloring; -O0/-O1 linear scan)
+                            ra_res = 0
+                            if config.cfg_opt_level >= 2
+                                ra_res = graph_color_allocate_function(low_f, caller_regs, callee_regs, word_size)
+                            else
+                                ra_res = linear_scan_allocate_function(low_f, caller_regs, callee_regs, word_size)
+                            end
+                            total_spills = total_spills + ra_res.spill_count
+                            l2_rk = list()
+                            l2_rv = list()
+                            ivi = 0
+                            while ivi < ra_res.intervals.len()
+                                iv = ra_res.intervals[ivi]
+                                if iv.is_spilled == 0 and iv.assigned_reg >= 0
+                                    bind_ok = 1
+                                    if config.cfg_target_arch == TARGET_ID_X86_64()
+                                        if iv.assigned_reg != 12 and iv.assigned_reg != 13 and iv.assigned_reg != 14 and iv.assigned_reg != 15 and iv.assigned_reg != 3
+                                            bind_ok = 0
+                                        end
+                                    end
+                                    if bind_ok == 1
+                                        vname = iv.vreg_name
+                                        clean_v = vname
+                                        if len(vname) > 6 and str_sub(vname, 0, 6) == "%slot_"
+                                            clean_v = str_sub(vname, 6, len(vname))
+                                        elif starts_with(vname, "%") == 1
+                                            clean_v = str_sub(vname, 1, len(vname))
+                                        end
+                                        pipe_mmap_write_reg2(pms, low_f.name, clean_v, iv.assigned_reg)
+                                        if use_l2_cache == 1
+                                            push(l2_rk, clean_v)
+                                            push(l2_rv, iv.assigned_reg)
                                         end
                                     end
                                 end
-                                ii_h = ii_h + 1
+                                ivi = ivi + 1
                             end
-                            bi_h = bi_h + 1
-                        end
-                        // Register allocation (-O2 uses Chaitin-Briggs coalescing graph coloring; -O0/-O1 linear scan)
-                        ra_res = 0
-                        if config.cfg_opt_level >= 2
-                            ra_res = graph_color_allocate_function(low_f, caller_regs, callee_regs, word_size)
-                        else
-                            ra_res = linear_scan_allocate_function(low_f, caller_regs, callee_regs, word_size)
-                        end
-                        total_spills = total_spills + ra_res.spill_count
-                        ivi = 0
-                        while ivi < ra_res.intervals.len()
-                            iv = ra_res.intervals[ivi]
-                            if iv.is_spilled == 0 and iv.assigned_reg >= 0
-                                bind_ok = 1
-                                if config.cfg_target_arch == TARGET_ID_X86_64()
-                                    if iv.assigned_reg != 12 and iv.assigned_reg != 13 and iv.assigned_reg != 14 and iv.assigned_reg != 15 and iv.assigned_reg != 3
-                                        bind_ok = 0
-                                    end
-                                end
-                                if bind_ok == 1
-                                    vname = iv.vreg_name
-                                    clean_v = vname
-                                    if len(vname) > 6 and str_sub(vname, 0, 6) == "%slot_"
-                                        clean_v = str_sub(vname, 6, len(vname))
-                                    elif starts_with(vname, "%") == 1
-                                        clean_v = str_sub(vname, 1, len(vname))
-                                    end
-                                    pipe_mmap_write_reg2(pms, low_f.name, clean_v, iv.assigned_reg)
-                                end
+                            // Optional direct SSA CFG lowering for this function (physical register allocated!)
+                            ssa_rec_start = pms.pms_pos
+                            ssa_rec_len = 0
+                            prev_insts_fn = 0
+                            delta_insts_fn = 0
+                            if config.cfg_ssa_codegen == 1
+                                prev_insts_fn = ssa_low_b.low_total_insts
+                                f_code_s = buf_len(ssa_low_b.low_code)
+                                f_ro_s = buf_len(ssa_low_b.low_rodata)
+                                f_str_s = ssa_low_b.low_str_relocs.len()
+                                f_call_s = ssa_low_b.low_call_patches.len()
+                                f_idx_b = ssa_low_b.low_fn_names.len()
+                                ssa_lower_function_ra(ssa_low_b, low_f, s_fset, ra_res)
+                                pipe_mmap_write_ssa_fn(pms, ssa_low_b, f_idx_b, f_code_s, f_ro_s, f_str_s, f_call_s)
+                                ssa_rec_len = pms.pms_pos - ssa_rec_start
+                                delta_insts_fn = ssa_low_b.low_total_insts - prev_insts_fn
                             end
-                            ivi = ivi + 1
-                        end
-                        // Optional direct SSA CFG lowering for this function (physical register allocated!)
-                        if config.cfg_ssa_codegen == 1
-                            f_code_s = buf_len(ssa_low_b.low_code)
-                            f_ro_s = buf_len(ssa_low_b.low_rodata)
-                            f_str_s = ssa_low_b.low_str_relocs.len()
-                            f_call_s = ssa_low_b.low_call_patches.len()
-                            f_idx_b = ssa_low_b.low_fn_names.len()
-                            ssa_lower_function_ra(ssa_low_b, low_f, s_fset, ra_res)
-                            pipe_mmap_write_ssa_fn(pms, ssa_low_b, f_idx_b, f_code_s, f_ro_s, f_str_s, f_call_s)
+                            if use_l2_cache == 1
+                                l2_misses = l2_misses + 1
+                                pipe_l2_write_fn_entry(config.cfg_cache_dir, l2_key, low_f.is_ssa_native_ready, l2_interned_rt, ra_res.spill_count, delta_insts_fn, l2_ck, l2_cv, l2_rk, l2_rv, config.cfg_ssa_codegen, pms.pms_ptr + ssa_rec_start, ssa_rec_len)
+                            end
                         end
                     end
                     fn_ord_s = fn_ord_s + 1
@@ -6939,6 +8209,11 @@ fn compiler_pipeline_execute config source_code
             batch_mod = 0
             ssa_low_b = 0
             arena_reset(m_fn)
+        end
+        total_spills = total_spills + get(spills_box, 0)
+        total_ssa_insts = total_ssa_insts + get(insts_box, 0)
+        if use_l2_cache == 1 and l2_hits > 0
+            say "  [pipeline] L2 Merkle Cache: " + str(l2_hits) + "/" + str(l2_hits + l2_misses) + " functions reused"
         end
         say "  [pipeline] Middle-End: Running optimization passes..."
         say "  [pipeline] Middle-End: Optimizations complete"
@@ -6996,6 +8271,7 @@ fn compiler_pipeline_execute config source_code
         fi = 0
         while fi < ssa_module.functions.len()
             fn_obj = ssa_module.functions[fi]
+            ssa_deconstruct_phis(fn_obj)
             ra_res = graph_color_allocate_function(fn_obj, caller_regs, callee_regs, word_size)
             if config.cfg_ssa_codegen == 1
                 push(o3_ra_list, ra_res)
@@ -7090,6 +8366,13 @@ fn compiler_pipeline_execute config source_code
     // Lower Fondi 0.0.01 tokens AFTER arena_reset(m_p3) so synthetic tokens stay live through Phase 8!
     toks = pipeline_lower_fondi_tokens_for_codegen(toks)
 
+    if config.cfg_fuzz_cov == 1
+        pipeline_free_ssa_res(ssa_lower_res)
+        ssa_lower_res = 0
+        config.cfg_ssa_codegen = 0
+        toks = pipeline_inject_fuzz_cov_tokens(toks)
+    end
+
     // ── Phase 7: Binary Container Packaging (ELF/PE/Mach-O) ───────────────────
     hdr_x86 = elf_header_x86_64(4198400, 64, 512, 2, 6, 5)
     elf_bytes = elf_header_serialize(hdr_x86)
@@ -7101,6 +8384,7 @@ fn compiler_pipeline_execute config source_code
         say "  [pipeline] Phase 8: Live emission to " + config.cfg_out_path
         x86_synth_set_strict_types(config.cfg_strict_types)
         x86_synth_set_ssa_codegen(config.cfg_ssa_codegen)
+        x86_synth_set_no_gc(config.cfg_no_gc)
         x86_synth_set_freestanding(0)
         x86_synth_set_emit_obj(0)
         x86_synth_set_entry_sym(config.cfg_entry_sym)
@@ -7520,7 +8804,7 @@ fn compiler_pipeline_execute config source_code
                 k_di = list()
                 k_da = list()
                 if config.cfg_debug_mode == 1
-                    k_lb = dwarf_line_builder_new(4)
+                    k_lb = dwarf_line_builder_new(5)
                     dwarf_line_add_dir(k_lb, ".")
                     dwarf_line_add_file(k_lb, config.cfg_src_path, 1)
                     dwarf_line_emit_set_address(k_lb, k_code_vaddr)
@@ -7568,7 +8852,7 @@ fn compiler_pipeline_execute config source_code
                         kfi = kfi + 1
                     end
                     dwarf_unit_add_base_type(k_cu, "u64", 8, DW_ATE_unsigned())
-                    k_di = dwarf_info_serialize(k_cu)
+                    k_di = dwarf_info_serialize_v5(k_cu)
                 end
                 k_res = bare_emit_elf64_kernel(x86_synth_buf_to_list(synth.synth_code), x86_synth_buf_to_list(synth.synth_rodata), k_bss, eff_k_base, k_dl, k_di, k_da, k_eh, config.cfg_out_path)
                 buf_free(synth.synth_code)
@@ -7713,8 +8997,8 @@ fn compiler_pipeline_execute config source_code
                 dw_base = 304
             end
             if config.cfg_debug_mode == 1
-                // Emit ELF64 executable with real source-line DWARF v4 metadata (-g)
-                line_builder = dwarf_line_builder_new(4)
+                // Emit ELF64 executable with real source-line DWARF v5 metadata (-g)
+                line_builder = dwarf_line_builder_new(5)
                 dwarf_line_add_dir(line_builder, ".")
                 dwarf_line_add_file(line_builder, config.cfg_src_path, 1)
                 dwarf_line_emit_set_address(line_builder, dw_base)
@@ -7770,7 +9054,7 @@ fn compiler_pipeline_execute config source_code
                 end
                 dwarf_unit_add_base_type(cu, "i64", 8, DW_ATE_signed())
                 dwarf_unit_add_base_type(cu, "f64", 8, DW_ATE_float())
-                info_bytes = dwarf_info_serialize(cu)
+                info_bytes = dwarf_info_serialize_v5(cu)
 
                 extra_rw_bss = 0
                 needed_rw_bytes = 512 + (synth.synth_mutable_globals.len() * 8)

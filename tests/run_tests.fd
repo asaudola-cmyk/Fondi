@@ -1238,6 +1238,36 @@ fn main
     else
         failed = failed + 1
 
+    if run_single_test(compiler, "tests/test_wave5_proof_bce.fd", "test_wave5_proof_bce") == 1
+        passed = passed + 1
+    else
+        failed = failed + 1
+
+    if run_single_test(compiler, "tests/test_wave5_effects_kavach.fd", "test_wave5_effects_kavach") == 1
+        passed = passed + 1
+    else
+        failed = failed + 1
+
+    if run_single_test(compiler, "tests/test_wave6_pravaha_ring.fd", "test_wave6_pravaha_ring") == 1
+        passed = passed + 1
+    else
+        failed = failed + 1
+
+    if run_single_test(compiler, "tests/test_wave7_pe_macho_dwarf5.fd", "test_wave7_pe_macho_dwarf5") == 1
+        passed = passed + 1
+    else
+        failed = failed + 1
+
+    if run_single_test(compiler, "tests/test_wave8_fuzz_chaos.fd", "test_wave8_fuzz_chaos") == 1
+        passed = passed + 1
+    else
+        failed = failed + 1
+
+    if run_single_test(compiler, "tests/test_wave1_4_paradigms_e2e.fd", "test_wave1_4_paradigms_e2e") == 1
+        passed = passed + 1
+    else
+        failed = failed + 1
+
     say "========================================================================"
     say "Total Tests: " + str(passed + failed) + " | Passed: " + str(passed) + " | Failed: " + str(failed)
     say "========================================================================"

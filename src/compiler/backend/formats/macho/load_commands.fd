@@ -46,9 +46,11 @@ import "utso/string"
 @fn LC_DYSYMTAB()      return 11         @end // 0x0B: Dynamic symbol table info
 @fn LC_LOAD_DYLINKER() return 14         @end // 0x0E: Path to dyld (/usr/lib/dyld)
 @fn LC_LOAD_DYLIB()    return 12         @end // 0x0C: Load dynamic library dependency
-@fn LC_CODE_SIGNATURE() return 29        @end // 0x1D: Embedded SuperBlob / SHA-256 CodeDirectory
-@fn LC_MAIN()          return 2147483688 @end // 0x80000028: Modern replacement for LC_UNIXTHREAD
-@fn LC_BUILD_VERSION() return 50         @end // 0x32: Target OS platform & SDK version
+@fn LC_CODE_SIGNATURE()      return 29         @end // 0x1D: Embedded SuperBlob / SHA-256 CodeDirectory
+@fn LC_MAIN()                return 2147483688 @end // 0x80000028: Modern replacement for LC_UNIXTHREAD
+@fn LC_BUILD_VERSION()       return 50         @end // 0x32: Target OS platform & SDK version
+@fn LC_DYLD_EXPORTS_TRIE()   return 2147483699 @end // 0x80000033: Chained dyld export trie in __LINKEDIT
+@fn LC_DYLD_CHAINED_FIXUPS() return 2147483700 @end // 0x80000034: Modern dyld chained fixups in __LINKEDIT
 
 //Apple Platform Identifiers for LC_BUILD_VERSION
 @fn PLATFORM_MACOS()   return 1          @end // macOS Darwin
@@ -634,6 +636,26 @@ import "utso/string"
   // WHY: Serializes 16-byte LC_CODE_SIGNATURE (0x1D) load command pointing to SuperBlob in __LINKEDIT.
   out = []
   out = macho_append_bytes(out, macho_pack_u32_le(LC_CODE_SIGNATURE()), 4)
+  out = macho_append_bytes(out, macho_pack_u32_le(16), 4)
+  out = macho_append_bytes(out, macho_pack_u32_le(dataoff), 4)
+  out = macho_append_bytes(out, macho_pack_u32_le(datasize), 4)
+  return out
+@end
+
+@fn macho_lc_chained_fixups_serialize(dataoff, datasize)
+  // WHY: Serializes 16-byte LC_DYLD_CHAINED_FIXUPS (0x80000034) pointing to __LINKEDIT fixups header.
+  out = []
+  out = macho_append_bytes(out, macho_pack_u32_le(LC_DYLD_CHAINED_FIXUPS()), 4)
+  out = macho_append_bytes(out, macho_pack_u32_le(16), 4)
+  out = macho_append_bytes(out, macho_pack_u32_le(dataoff), 4)
+  out = macho_append_bytes(out, macho_pack_u32_le(datasize), 4)
+  return out
+@end
+
+@fn macho_lc_exports_trie_serialize(dataoff, datasize)
+  // WHY: Serializes 16-byte LC_DYLD_EXPORTS_TRIE (0x80000033) pointing to __LINKEDIT export trie.
+  out = []
+  out = macho_append_bytes(out, macho_pack_u32_le(LC_DYLD_EXPORTS_TRIE()), 4)
   out = macho_append_bytes(out, macho_pack_u32_le(16), 4)
   out = macho_append_bytes(out, macho_pack_u32_le(dataoff), 4)
   out = macho_append_bytes(out, macho_pack_u32_le(datasize), 4)
