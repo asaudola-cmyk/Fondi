@@ -4086,7 +4086,8 @@ end
 fn pipeline_build_fuzz_cov_runtime_source
     rt = "global g_fondi_cov_map = 0\nglobal g_fondi_cov_prev = 0\n"
     rt = rt + "fn __fondi_cov_hit(loc: i64) -> i64 {\n  if g_fondi_cov_map == 0 {\n    g_fondi_cov_map = syscall(9, 0, 65536, 3, 34, -1, 0)\n  }\n  if g_fondi_cov_map > 0 {\n    edge = (loc ^ (g_fondi_cov_prev >> 1)) & 65535\n    cur = mem_byte_read(g_fondi_cov_map, edge) & 255\n    if cur < 255 {\n      mem_byte_write(g_fondi_cov_map, edge, cur + 1)\n    }\n    g_fondi_cov_prev = loc & 65535\n  }\n  return 0\n}\n"
-    rt = rt + "fn __fondi_cov_dump() -> i64 {\n  if g_fondi_cov_map > 0 {\n    cfd = syscall(2, \"/tmp/fondi_cov_map.bin\", 577, 420, 0, 0, 0)\n    if cfd >= 0 {\n      syscall(1, cfd, g_fondi_cov_map, 65536, 0, 0, 0)\n      syscall(3, cfd, 0, 0, 0, 0, 0)\n    }\n  }\n  return 0\n}\n"
+    rt = rt + "fn __fondi_cov_resolve_path() -> i64 {\n  efd = syscall(2, \"/proc/self/environ\", 0, 0, 0, 0, 0)\n  if efd < 0 { return \"/tmp/fondi_cov_map.bin\" }\n  ebuf = syscall(9, 0, 32768, 3, 34, -1, 0)\n  if ebuf <= 0 { syscall(3, efd, 0, 0, 0, 0, 0)\n    return \"/tmp/fondi_cov_map.bin\" }\n  nr = syscall(0, efd, ebuf, 32768, 0, 0, 0)\n  syscall(3, efd, 0, 0, 0, 0, 0)\n  p = 0\n  st = 0\n  while p < nr {\n    if (mem_byte_read(ebuf, p) & 255) == 0 {\n      if (p - st) > 15 {\n        if (mem_byte_read(ebuf, st) & 255) == 70 && (mem_byte_read(ebuf, st + 1) & 255) == 79 && (mem_byte_read(ebuf, st + 5) & 255) == 95 && (mem_byte_read(ebuf, st + 6) & 255) == 67 && (mem_byte_read(ebuf, st + 14) & 255) == 61 {\n          plen = p - (st + 15)\n          if plen > 0 && plen < 240 {\n            pbuf = syscall(9, 0, 256, 3, 34, -1, 0)\n            if pbuf > 0 {\n              mem_byte_write(pbuf, 0, plen & 255)\n              mem_byte_write(pbuf, 1, (plen >> 8) & 255)\n              mem_byte_write(pbuf, 2, 0)\n              mem_byte_write(pbuf, 3, 0)\n              mem_byte_write(pbuf, 4, 76)\n              mem_byte_write(pbuf, 5, 80)\n              mem_byte_write(pbuf, 6, 83)\n              mem_byte_write(pbuf, 7, 84)\n              ki = 0\n              while ki < plen {\n                mem_byte_write(pbuf, 8 + ki, mem_byte_read(ebuf, st + 15 + ki) & 255)\n                ki = ki + 1\n              }\n              mem_byte_write(pbuf, 8 + plen, 0)\n              syscall(11, ebuf, 32768, 0, 0, 0, 0)\n              return pbuf + 8\n            }\n          }\n        }\n      }\n      st = p + 1\n    }\n    p = p + 1\n  }\n  syscall(11, ebuf, 32768, 0, 0, 0, 0)\n  return \"/tmp/fondi_cov_map.bin\"\n}\n"
+    rt = rt + "fn __fondi_cov_dump() -> i64 {\n  if g_fondi_cov_map > 0 {\n    cpath = __fondi_cov_resolve_path()\n    cfd = syscall(2, cpath, 577, 420, 0, 0, 0)\n    if cfd >= 0 {\n      syscall(1, cfd, g_fondi_cov_map, 65536, 0, 0, 0)\n      syscall(3, cfd, 0, 0, 0, 0, 0)\n    }\n  }\n  return 0\n}\n"
     return rt
 end
 
@@ -4226,7 +4227,7 @@ fn pipeline_inject_fuzz_cov_tokens toks
     end
     rt_sp = source_span_point(f_nm, max_ln + 150, 1, 0)
     if has_main == 0
-        pipeline_append_syn_snippet(out, "\n__fondi_cov_dump()\n", rt_sp)
+        pipeline_append_syn_snippet(out, "\n__fondi_cov_hit(17)\n__fondi_cov_dump()\n", rt_sp)
         rt_sp = source_span_point(f_nm, max_ln + 160, 1, 0)
     end
     pipeline_append_syn_snippet(out, "\n" + pipeline_build_fuzz_cov_runtime_source(), rt_sp)

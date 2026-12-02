@@ -1164,7 +1164,7 @@ fn arm64_synth_expr_primary s toks pos_box
                         arg_count = fixed_n + 1
                     elif arg_count < fsig.a64_sig_param_count and s.a64_source_toks != 0
                         def_i = arg_count
-                        while def_i < fsig.a64_sig_param_count
+                        while def_i < fsig.a64_sig_param_count and def_i < fsig.a64_sig_def_starts.len()
                             def_st = fsig.a64_sig_def_starts[def_i]
                             if def_st >= 0
                                 def_box = [def_st]

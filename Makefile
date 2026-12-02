@@ -96,7 +96,7 @@ release: build unikernel windows
 	@tar -czf dist/fondi-0.0.01-linux-x86_64.tar.gz bin/ utso/ examples/ install.sh LICENSE README.md fondi.toml fondi.lock
 	@echo "Standalone release archive created: dist/fondi-0.0.01-linux-x86_64.tar.gz"
 
-# Run full regression test suite (227 tests)
+# Run full regression test suite (228 tests)
 test: bootstrap
 	@echo "Running Fondi 0.0.01 regression test suite..."
 	@if [ -x bin/fondi ]; then \

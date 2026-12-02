@@ -892,7 +892,58 @@ fn _fuzz_mutate_str base_s partner_s rng_box
     return base_s + chr(33 + (rng % 90))
 end
 
-fn _fuzz_shrink_crash tmp_bin crash_in
+fn _fuzz_spawn_target cmd_path arg1 cov_path
+    argv = syscall(9, 0, 32, 3, 34, -1, 0)
+    mem_word_write(argv, 0, cmd_path)
+    idx = 1
+    if len(arg1) > 0
+        mem_word_write(argv, 8, arg1)
+        idx = 2
+    end
+    mem_word_write(argv, idx * 8, 0)
+
+    env = syscall(9, 0, 64, 3, 34, -1, 0)
+    e_idx = 0
+    path_env = "PATH=/usr/local/bin:/usr/bin:/bin"
+    mem_word_write(env, e_idx * 8, path_env)
+    e_idx = e_idx + 1
+    cov_env = ""
+    if len(cov_path) > 0
+        cov_env = "FONDI_COV_PATH=" + cov_path
+        mem_word_write(env, e_idx * 8, cov_env)
+        e_idx = e_idx + 1
+    end
+    mem_word_write(env, e_idx * 8, 0)
+
+    st = syscall(9, 0, 8, 3, 34, -1, 0)
+    mem_word_write(st, 0, 0)
+    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0
+        syscall(59, cmd_path, argv, env, 0, 0, 0)
+        syscall(231, 127, 0, 0, 0, 0, 0)
+    end
+    syscall(61, pid, st, 0, 0, 0, 0)
+    raw_status = mem_word_read(st, 0)
+    sig_num = raw_status % 128
+    ec = (raw_status / 256) % 256
+    if sig_num != 0 ec = 128 + sig_num end
+    syscall(11, argv, 32, 0, 0, 0, 0)
+    syscall(11, env, 64, 0, 0, 0, 0)
+    syscall(11, st, 8, 0, 0, 0, 0)
+    return ec
+end
+
+fn _fuzz_write_bytes_file path data_str
+    fd = syscall(2, path, 577, 420, 0, 0, 0)
+    if fd < 0 return 0 end
+    if len(data_str) > 0
+        syscall(1, fd, data_str, len(data_str), 0, 0, 0)
+    end
+    syscall(3, fd, 0, 0, 0, 0, 0)
+    return 1
+end
+
+fn _fuzz_shrink_crash tmp_bin crash_in cov_path
     cand = crash_in
     improved = 1
     while improved == 1 and len(cand) > 1
@@ -901,15 +952,15 @@ fn _fuzz_shrink_crash tmp_bin crash_in
         mid = cl / 2
         if mid >= 1
             h1 = str_sub(cand, 0, mid)
-            syscall(87, "/tmp/fondi_cov_map.bin", 0, 0, 0, 0, 0)
-            if spawn_exec_cmd(tmp_bin, h1, "", "", "") >= 128
+            syscall(87, cov_path, 0, 0, 0, 0, 0)
+            if _fuzz_spawn_target(tmp_bin, h1, cov_path) >= 128
                 cand = h1
                 improved = 1
                 continue
             end
             h2 = str_sub(cand, mid, cl)
-            syscall(87, "/tmp/fondi_cov_map.bin", 0, 0, 0, 0, 0)
-            if spawn_exec_cmd(tmp_bin, h2, "", "", "") >= 128
+            syscall(87, cov_path, 0, 0, 0, 0, 0)
+            if _fuzz_spawn_target(tmp_bin, h2, cov_path) >= 128
                 cand = h2
                 improved = 1
                 continue
@@ -919,8 +970,8 @@ fn _fuzz_shrink_crash tmp_bin crash_in
         while di < cl and di < 16
             d_cand = str_sub(cand, 0, di) + str_sub(cand, di + 1, cl)
             if len(d_cand) > 0
-                syscall(87, "/tmp/fondi_cov_map.bin", 0, 0, 0, 0, 0)
-                if spawn_exec_cmd(tmp_bin, d_cand, "", "", "") >= 128
+                syscall(87, cov_path, 0, 0, 0, 0, 0)
+                if _fuzz_spawn_target(tmp_bin, d_cand, cov_path) >= 128
                     cand = d_cand
                     improved = 1
                     break
@@ -932,52 +983,18 @@ fn _fuzz_shrink_crash tmp_bin crash_in
     return cand
 end
 
-fn handle_fuzz file_path iters cov_mode
-    // WHY: Runs deterministic or 64KB edge-coverage-guided mutation fuzzing with corpus & bisection shrinker.
-    if len(file_path) == 0 or file_exists(file_path) == 0
-        say "error: target file required: fondi fuzz <file.fd> [--cov] [--iters=N]"
-        return 1
-    end
-    n_iters = iters
-    if n_iters <= 0 n_iters = 32 end
-    cur_pid = syscall(39, 0, 0, 0, 0, 0, 0)
-    tmp_bin = "/tmp/fondi_fuzz_" + str(cur_pid) + ".bin"
-    cov_path = "/tmp/fondi_cov_map.bin"
-    c_bin = resolve_compiler_bin()
-    if cov_mode == 1
-        say "\033[1;34m[FONDI FUZZ-COV]\033[0m Building edge-instrumented target " + file_path + " (" + str(n_iters) + " iters)..."
-        bargs = list()
-        push(bargs, file_path)
-        push(bargs, "-O2")
-        push(bargs, "--fuzz-cov")
-        push(bargs, "-o")
-        push(bargs, tmp_bin)
-        rc = spawn_exec_list(c_bin, bargs)
-    else
-        say "\033[1;34m[FONDI FUZZ]\033[0m Building target " + file_path + " (" + str(n_iters) + " deterministic mutations)..."
-        rc = spawn_exec_cmd(c_bin, file_path, "-O2", "-o", tmp_bin)
-    end
-    if rc != 0
-        syscall(87, tmp_bin, 0, 0, 0, 0, 0)
-        return rc
-    end
-
-    seen_map = 0
-    run_map = 0
-    if cov_mode == 1
-        seen_map = syscall(9, 0, 65536, 3, 34, -1, 0)
-        run_map = syscall(9, 0, 65536, 3, 34, -1, 0)
-    end
-
+fn _fuzz_worker_run wid w_iters tmp_bin cov_path seen_map run_map cov_mode corpus_dir
     corpus = ["", "0", "-1", "42", "9223372036854775807", "fondi_fuzz_seed", "A_boundary_99"]
-    rng_box = [2463534242]
+    rng_box = [2463534242 + (wid * 1000003)]
     total_edges = 0
     crashes = 0
+    crash_msg = ""
+    saved_idx = 0
     k = 0
     n_init = len(corpus)
-    while k < n_iters
+    while k < w_iters
         inp = ""
-        if k < n_init
+        if k < n_init and wid == 0
             inp = get(corpus, k)
         elif cov_mode == 1
             rng = rng_box[0]
@@ -1001,13 +1018,17 @@ fn handle_fuzz file_path iters cov_mode
             rng_box[0] = rng
         end
         syscall(87, cov_path, 0, 0, 0, 0, 0)
-        ec = spawn_exec_cmd(tmp_bin, inp, "", "", "")
+        ec = _fuzz_spawn_target(tmp_bin, inp, cov_path)
         if cov_mode == 1 and seen_map > 0 and run_map > 0
             new_e = _fuzz_ingest_cov_map(cov_path, seen_map, run_map)
             if new_e > 0
                 total_edges = total_edges + new_e
-                if k >= n_init
+                if k >= n_init or wid > 0
                     push(corpus, inp)
+                end
+                if len(corpus_dir) > 0
+                    _fuzz_write_bytes_file(corpus_dir + "/seed_w" + str(wid) + "_" + str(saved_idx) + ".in", inp)
+                    saved_idx = saved_idx + 1
                 end
             end
         end
@@ -1015,24 +1036,147 @@ fn handle_fuzz file_path iters cov_mode
             crashes = crashes + 1
             min_inp = inp
             if cov_mode == 1
-                min_inp = _fuzz_shrink_crash(tmp_bin, inp)
+                min_inp = _fuzz_shrink_crash(tmp_bin, inp, cov_path)
             end
-            say "error: fuzz crash #" + str(crashes) + " iter=" + str(k) + " signal=" + str(ec - 128) + " edges=" + str(total_edges) + " minimal='" + min_inp + "'"
+            if len(corpus_dir) > 0
+                _fuzz_write_bytes_file(corpus_dir + "/crash_w" + str(wid) + "_" + str(crashes) + ".in", min_inp)
+            end
+            crash_msg = "error: fuzz crash #" + str(crashes) + " worker=" + str(wid) + " iter=" + str(k) + " signal=" + str(ec - 128) + " edges=" + str(total_edges) + " minimal='" + min_inp + "'"
             break
         end
         k = k + 1
     end
+    return [crashes, total_edges, len(corpus), crash_msg]
+end
+
+fn handle_fuzz file_path iters cov_mode jobs corpus_dir
+    // WHY: Runs single or multi-process parallel 64KB edge-coverage-guided mutation fuzzing with corpus persistence & crash shrinker.
+    if len(file_path) == 0 or file_exists(file_path) == 0
+        say "error: target file required: fondi fuzz <file.fd> [--cov] [--iters=N] [--jobs=N] [--corpus-dir=DIR]"
+        return 1
+    end
+    n_iters = iters
+    if n_iters <= 0 n_iters = 32 end
+    n_jobs = jobs
+    if n_jobs < 1 n_jobs = 1 end
+    if n_jobs > 8 n_jobs = 8 end
+    if len(corpus_dir) > 0
+        syscall(83, corpus_dir, 493, 0, 0, 0, 0) // sys_mkdir
+    end
+    cur_pid = syscall(39, 0, 0, 0, 0, 0, 0)
+    tmp_bin = "/tmp/fondi_fuzz_" + str(cur_pid) + ".bin"
+    c_bin = resolve_compiler_bin()
+    if cov_mode == 1
+        say "\033[1;34m[FONDI FUZZ-COV]\033[0m Building edge-instrumented target " + file_path + " (iters=" + str(n_iters) + ", jobs=" + str(n_jobs) + ")..."
+        bargs = list()
+        push(bargs, file_path)
+        push(bargs, "-O2")
+        push(bargs, "--fuzz-cov")
+        push(bargs, "-o")
+        push(bargs, tmp_bin)
+        rc = spawn_exec_list(c_bin, bargs)
+    else
+        say "\033[1;34m[FONDI FUZZ]\033[0m Building target " + file_path + " (iters=" + str(n_iters) + ", jobs=" + str(n_jobs) + ")..."
+        rc = spawn_exec_cmd(c_bin, file_path, "-O2", "-o", tmp_bin)
+    end
+    if rc != 0
+        syscall(87, tmp_bin, 0, 0, 0, 0, 0)
+        return rc
+    end
+
+    seen_map = 0
+    run_map = 0
+    if cov_mode == 1
+        seen_map = syscall(9, 0, 65536, 3, 34, -1, 0)
+        run_map = syscall(9, 0, 65536, 3, 34, -1, 0)
+    end
+
+    total_edges = 0
+    crashes = 0
+    total_corpus = 7
+    if n_jobs == 1
+        cov_path = "/tmp/fondi_cov_map_" + str(cur_pid) + ".bin"
+        wres = _fuzz_worker_run(0, n_iters, tmp_bin, cov_path, seen_map, run_map, cov_mode, corpus_dir)
+        crashes = wres[0]
+        total_edges = wres[1]
+        total_corpus = wres[2]
+        if crashes > 0 say wres[3] end
+        syscall(87, cov_path, 0, 0, 0, 0, 0)
+    else
+        wpids = list()
+        base_share = n_iters / n_jobs
+        rem_share = n_iters % n_jobs
+        wi = 0
+        while wi < n_jobs
+            w_cnt = base_share
+            if wi < rem_share w_cnt = w_cnt + 1 end
+            w_cov = "/tmp/fondi_cov_w_" + str(cur_pid) + "_" + str(wi) + ".bin"
+            w_seen_out = "/tmp/fondi_seen_w_" + str(cur_pid) + "_" + str(wi) + ".bin"
+            w_res_out = "/tmp/fondi_wres_" + str(cur_pid) + "_" + str(wi) + ".bin"
+            wpid = syscall(57, 0, 0, 0, 0, 0, 0)
+            if wpid == 0
+                w_seen_m = syscall(9, 0, 65536, 3, 34, -1, 0)
+                w_run_m = syscall(9, 0, 65536, 3, 34, -1, 0)
+                wr = _fuzz_worker_run(wi, w_cnt, tmp_bin, w_cov, w_seen_m, w_run_m, cov_mode, corpus_dir)
+                if wr[0] > 0 say wr[3] end
+                syscall(87, w_cov, 0, 0, 0, 0, 0)
+                sfd = syscall(2, w_seen_out, 577, 420, 0, 0, 0)
+                if sfd >= 0
+                    syscall(1, sfd, w_seen_m, 65536, 0, 0, 0)
+                    syscall(3, sfd, 0, 0, 0, 0, 0)
+                end
+                rbuf = syscall(9, 0, 32, 3, 34, -1, 0)
+                if rbuf > 0
+                    mem_word_write(rbuf, 0, wr[0])
+                    mem_word_write(rbuf, 8, wr[2])
+                    rfd = syscall(2, w_res_out, 577, 420, 0, 0, 0)
+                    if rfd >= 0
+                        syscall(1, rfd, rbuf, 16, 0, 0, 0)
+                        syscall(3, rfd, 0, 0, 0, 0, 0)
+                    end
+                end
+                syscall(231, wr[0], 0, 0, 0, 0, 0)
+            end
+            push(wpids, wpid)
+            wi = wi + 1
+        end
+        wi = 0
+        wst = syscall(9, 0, 8, 3, 34, -1, 0)
+        wrb = syscall(9, 0, 32, 3, 34, -1, 0)
+        total_corpus = 0
+        while wi < n_jobs
+            syscall(61, wpids[wi], wst, 0, 0, 0, 0)
+            w_seen_in = "/tmp/fondi_seen_w_" + str(cur_pid) + "_" + str(wi) + ".bin"
+            w_res_in = "/tmp/fondi_wres_" + str(cur_pid) + "_" + str(wi) + ".bin"
+            if cov_mode == 1 and seen_map > 0 and run_map > 0
+                new_m = _fuzz_ingest_cov_map(w_seen_in, seen_map, run_map)
+                total_edges = total_edges + new_m
+            end
+            rfd_in = syscall(2, w_res_in, 0, 0, 0, 0, 0)
+            if rfd_in >= 0
+                if syscall(0, rfd_in, wrb, 16, 0, 0, 0) == 16
+                    crashes = crashes + mem_word_read(wrb, 0)
+                    total_corpus = total_corpus + mem_word_read(wrb, 8)
+                end
+                syscall(3, rfd_in, 0, 0, 0, 0, 0)
+            end
+            syscall(87, w_seen_in, 0, 0, 0, 0, 0)
+            syscall(87, w_res_in, 0, 0, 0, 0, 0)
+            wi = wi + 1
+        end
+        if wst > 0 syscall(11, wst, 8, 0, 0, 0, 0) end
+        if wrb > 0 syscall(11, wrb, 32, 0, 0, 0, 0) end
+    end
     if seen_map > 0 syscall(11, seen_map, 65536, 0, 0, 0, 0) end
     if run_map > 0 syscall(11, run_map, 65536, 0, 0, 0, 0) end
-    syscall(87, cov_path, 0, 0, 0, 0, 0)
     syscall(87, tmp_bin, 0, 0, 0, 0, 0)
     if crashes > 0
         return 1
     end
     if cov_mode == 1
-        say "\033[1;32m[ok]\033[0m fuzz-cov completed " + str(n_iters) + " inputs (edges=" + str(total_edges) + ", corpus=" + str(len(corpus)) + ") with 0 crashes."
+        say "\033[1;32m[ok]\033[0m fuzz-cov completed " + str(n_iters) + " inputs (jobs=" + str(n_jobs) + ", edges=" + str(total_edges) + ", corpus=" + str(total_corpus) + ") with 0 crashes."
     else
-        say "\033[1;32m[ok]\033[0m fuzz completed " + str(n_iters) + " deterministic inputs with 0 crashes."
+        say "\033[1;32m[ok]\033[0m fuzz completed " + str(n_iters) + " deterministic inputs (jobs=" + str(n_jobs) + ") with 0 crashes."
     end
     return 0
 end
@@ -1854,11 +1998,39 @@ fn main
         fz_src = ""
         fz_iters = 32
         fz_cov = 0
+        fz_jobs = 1
+        fz_corpus_dir = ""
         fzi = 2
         while fzi < argc
             cur_fz = get(args, fzi)
             if cur_fz == "--cov"
                 fz_cov = 1
+            elif len(cur_fz) > 7 and str_sub(cur_fz, 0, 7) == "--jobs="
+                num_j = str_sub(cur_fz, 7, len(cur_fz))
+                pj = 0
+                nj = 0
+                while nj < len(num_j)
+                    dj = mem_byte_read(num_j, nj) & 255
+                    if dj >= 48 and dj <= 57 pj = (pj * 10) + (dj - 48) end
+                    nj = nj + 1
+                end
+                if pj > 0 fz_jobs = pj end
+            elif cur_fz == "--jobs" and fzi + 1 < argc
+                fzi = fzi + 1
+                num_j = get(args, fzi)
+                pj = 0
+                nj = 0
+                while nj < len(num_j)
+                    dj = mem_byte_read(num_j, nj) & 255
+                    if dj >= 48 and dj <= 57 pj = (pj * 10) + (dj - 48) end
+                    nj = nj + 1
+                end
+                if pj > 0 fz_jobs = pj end
+            elif len(cur_fz) > 13 and str_sub(cur_fz, 0, 13) == "--corpus-dir="
+                fz_corpus_dir = str_sub(cur_fz, 13, len(cur_fz))
+            elif cur_fz == "--corpus-dir" and fzi + 1 < argc
+                fzi = fzi + 1
+                fz_corpus_dir = get(args, fzi)
             elif len(cur_fz) > 8 and str_sub(cur_fz, 0, 8) == "--iters="
                 num_s = str_sub(cur_fz, 8, len(cur_fz))
                 parsed_n = 0
@@ -1889,7 +2061,7 @@ fn main
             end
             fzi = fzi + 1
         end
-        return handle_fuzz(fz_src, fz_iters, fz_cov)
+        return handle_fuzz(fz_src, fz_iters, fz_cov, fz_jobs, fz_corpus_dir)
     end
 
     if cmd == "chaos"

@@ -1105,7 +1105,7 @@ fn ast_to_ssa_lower_expr ctx expr
             res_val = fn_obj.new_val("bool")
             // WHY: Non-x86_64 targets (WASM/ARM64/RV64) do not have x86_64 STR0 polymorphic
             // _fondi_cmp_dynamic runtime tagging; non-string compares are direct integer OP_CMP.
-            if both_int == 1 or (is_str_op == 0 and ctx.ctx_target_name != "x86_64")
+            if both_int == 1 or (any_int == 1 and is_str_op == 0 and pred != CMP_EQ and pred != CMP_NE) or (is_str_op == 0 and ctx.ctx_target_name != "x86_64")
                 cmp_inst = ir_build_cmp(ctx.ctx_inst_counter, pred, res_val, lhs_val, rhs_val)
             else
                 cmp_inst = ir_build_cmp_dyn(ctx.ctx_inst_counter, pred, res_val, lhs_val, rhs_val)
@@ -2841,9 +2841,6 @@ fn ast_to_ssa_lower_fn_impl mod_obj fn_decl struct_names struct_fields struct_id
     if stmts != 0
         si = 0
         scnt = len(stmts)
-        if scnt == 0
-            ctx.ctx_has_unsupported = 1
-        end
         while si < scnt
             ast_to_ssa_lower_stmt(ctx, get(stmts, si))
             si = si + 1

@@ -1032,22 +1032,493 @@ fn dbg_run_ttd bin_path max_steps
     say "\n[ok] LIVE PTRACE TIME-TRAVEL TRACE VERIFIED!"
     return 0
 
+//── 6. PURE-FONDI DWARF v5 ELF SECTION & LINE/INFO PARSER ─────────────────────
+
+fn dbg_read_cstr buf off max_off
+    s = ""
+    p = off
+    while p < max_off
+        b = mem_byte_read(buf, p) & 255
+        if b == 0 break end
+        s = s + chr(b)
+        p = p + 1
+    end
+    return [s, p + 1]
+end
+
+fn dbg_read_uleb buf off max_off
+    res = 0
+    sh = 0
+    p = off
+    while p < max_off
+        b = mem_byte_read(buf, p) & 255
+        p = p + 1
+        res = res | ((b & 127) << sh)
+        if (b & 128) == 0 break end
+        sh = sh + 7
+    end
+    return [res, p]
+end
+
+fn dbg_read_sleb buf off max_off
+    res = 0
+    sh = 0
+    p = off
+    b = 0
+    while p < max_off
+        b = mem_byte_read(buf, p) & 255
+        p = p + 1
+        res = res | ((b & 127) << sh)
+        sh = sh + 7
+        if (b & 128) == 0 break end
+    end
+    if (b & 64) != 0 and sh < 64
+        res = res | ((0 - 1) << sh)
+    end
+    return [res, p]
+end
+
+fn dbg_basename path
+    n = len(path)
+    i = n - 1
+    while i >= 0
+        if char_at(path, i) == "/"
+            return str_sub(path, i + 1, n)
+        end
+        i = i - 1
+    end
+    return path
+end
+
+fn dbg_map_file path
+    fd = syscall(2, path, 0, 0, 0, 0, 0)
+    if fd < 0 return [0, 0] end
+    fsize = syscall(8, fd, 0, 2, 0, 0, 0)
+    if fsize <= 64
+        syscall(3, fd, 0, 0, 0, 0, 0)
+        return [0, 0]
+    end
+    syscall(8, fd, 0, 0, 0, 0, 0)
+    buf = syscall(9, 0, fsize, 3, 34, -1, 0)
+    if buf <= 0
+        syscall(3, fd, 0, 0, 0, 0, 0)
+        return [0, 0]
+    end
+    got = 0
+    while got < fsize
+        nr = syscall(0, fd, buf + got, fsize - got, 0, 0, 0)
+        if nr <= 0 break end
+        got = got + nr
+    end
+    syscall(3, fd, 0, 0, 0, 0, 0)
+    if got < 64 or mem_byte_read(buf, 0) != 127 or mem_byte_read(buf, 1) != 69 or mem_byte_read(buf, 2) != 76 or mem_byte_read(buf, 3) != 70
+        syscall(11, buf, fsize, 0, 0, 0, 0)
+        return [0, 0]
+    end
+    return [buf, fsize]
+end
+
+fn dbg_elf_find_section buf fsize sec_name
+    e_shoff = read_u64(buf, 40)
+    e_shentsize = read_u16(buf, 58)
+    e_shnum = read_u16(buf, 60)
+    e_shstrndx = read_u16(buf, 62)
+    if e_shoff <= 0 or e_shentsize < 64 or e_shnum <= 0 or e_shstrndx >= e_shnum
+        return [0, 0]
+    end
+    if (e_shoff + (e_shnum * e_shentsize)) > fsize
+        return [0, 0]
+    end
+    str_hdr = e_shoff + (e_shstrndx * e_shentsize)
+    shstr_off = read_u64(buf, str_hdr + 24)
+    shstr_sz = read_u64(buf, str_hdr + 32)
+    shstr_end = shstr_off + shstr_sz
+    if shstr_end > fsize return [0, 0] end
+    si = 0
+    while si < e_shnum
+        sh_off = e_shoff + (si * e_shentsize)
+        sh_name = read_u32(buf, sh_off)
+        if shstr_off + sh_name < shstr_end
+            nm_r = dbg_read_cstr(buf, shstr_off + sh_name, shstr_end)
+            if nm_r[0] == sec_name
+                d_off = read_u64(buf, sh_off + 24)
+                d_sz = read_u64(buf, sh_off + 32)
+                if d_off + d_sz <= fsize
+                    return [d_off, d_sz]
+                end
+            end
+        end
+        si = si + 1
+    end
+    return [0, 0]
+end
+
+fn dbg_dwarf_parse_info buf sec_off sec_sz
+    // Parses DWARF v5 (DW_UT_compile) & DWARF v4 CU header + Subprogram DIEs emitted by compiler.
+    funcs = list()
+    cu_info = ["", "", 0, 0, 0] // [source_file, comp_dir, ver, low_pc, high_pc]
+    if sec_sz < 12 return [cu_info, funcs] end
+    end_off = sec_off + sec_sz
+    p = sec_off
+    u_len = read_u32(buf, p)
+    p = p + 4
+    u_end = p + u_len
+    if u_end > end_off u_end = end_off end
+    ver = read_u16(buf, p)
+    p = p + 2
+    if ver >= 5
+        // unit_type (1B) + address_size (1B) + abbrev_offset (4B)
+        p = p + 6
+    else
+        // abbrev_offset (4B) + address_size (1B)
+        p = p + 5
+    end
+    while p < u_end
+        ab_r = dbg_read_uleb(buf, p, u_end)
+        ab = ab_r[0]
+        p = ab_r[1]
+        if ab == 0 break end
+        if ab == 1
+            pr_r = dbg_read_cstr(buf, p, u_end); p = pr_r[1]
+            p = p + 2 // DW_AT_language u16
+            nm_r = dbg_read_cstr(buf, p, u_end); p = nm_r[1]
+            cd_r = dbg_read_cstr(buf, p, u_end); p = cd_r[1]
+            if p + 20 > u_end break end
+            cu_lo = read_u64(buf, p); p = p + 8
+            cu_hi = read_u64(buf, p); p = p + 8
+            p = p + 4 // DW_AT_stmt_list u32
+            cu_info = [nm_r[0], cd_r[0], ver, cu_lo, cu_hi]
+        elif ab == 2
+            fnm_r = dbg_read_cstr(buf, p, u_end); p = fnm_r[1]
+            if p + 16 > u_end break end
+            f_lo = read_u64(buf, p); p = p + 8
+            f_hi = read_u64(buf, p); p = p + 8
+            df_r = dbg_read_uleb(buf, p, u_end); p = df_r[1]
+            dl_r = dbg_read_uleb(buf, p, u_end); p = dl_r[1]
+            push(funcs, [fnm_r[0], f_lo, f_hi, df_r[0], dl_r[0]])
+        elif ab == 3
+            tn_r = dbg_read_cstr(buf, p, u_end); p = tn_r[1] + 2
+        else
+            break
+        end
+    end
+    return [cu_info, funcs]
+end
+
+fn dbg_dwarf_parse_lines buf sec_off sec_sz
+    // Parses DWARF v5 (§6.2.4) & v4 .debug_line state machine into [[addr, file, line], ...].
+    rows = list()
+    if sec_sz < 16 return rows end
+    end_off = sec_off + sec_sz
+    p = sec_off
+    u_len = read_u32(buf, p); p = p + 4
+    u_end = p + u_len
+    if u_end > end_off u_end = end_off end
+    ver = read_u16(buf, p); p = p + 2
+    if ver >= 5
+        p = p + 2 // address_size + seg_sel_size
+    end
+    hdr_len = read_u32(buf, p); p = p + 4
+    prog_start = p + hdr_len
+    if prog_start > u_end prog_start = u_end end
+    min_inst = mem_byte_read(buf, p) & 255; p = p + 1
+    if ver >= 4 p = p + 1 end // max_ops_per_inst
+    def_stmt = mem_byte_read(buf, p) & 255; p = p + 1
+    lb_u = mem_byte_read(buf, p) & 255; p = p + 1
+    line_base = lb_u
+    if lb_u >= 128 line_base = lb_u - 256 end
+    line_range = mem_byte_read(buf, p) & 255; p = p + 1
+    opcode_base = mem_byte_read(buf, p) & 255; p = p + 1
+    if opcode_base > 1 p = p + (opcode_base - 1) end
+
+    files = list()
+    if ver >= 5 and p < prog_start
+        dfmt_cnt = mem_byte_read(buf, p) & 255; p = p + 1
+        dfmts = list()
+        di = 0
+        while di < dfmt_cnt and p < prog_start
+            ct_r = dbg_read_uleb(buf, p, prog_start); p = ct_r[1]
+            fm_r = dbg_read_uleb(buf, p, prog_start); p = fm_r[1]
+            push(dfmts, [ct_r[0], fm_r[0]])
+            di = di + 1
+        end
+        dc_r = dbg_read_uleb(buf, p, prog_start); p = dc_r[1]
+        d_i = 0
+        while d_i < dc_r[0] and p < prog_start
+            fi_k = 0
+            while fi_k < len(dfmts) and p < prog_start
+                fm = get(dfmts, fi_k)[1]
+                if fm == 8 or fm == 1
+                    sr = dbg_read_cstr(buf, p, prog_start); p = sr[1]
+                else
+                    ur = dbg_read_uleb(buf, p, prog_start); p = ur[1]
+                end
+                fi_k = fi_k + 1
+            end
+            d_i = d_i + 1
+        end
+        ffmt_cnt = mem_byte_read(buf, p) & 255; p = p + 1
+        ffmts = list()
+        fi = 0
+        while fi < ffmt_cnt and p < prog_start
+            ct_r2 = dbg_read_uleb(buf, p, prog_start); p = ct_r2[1]
+            fm_r2 = dbg_read_uleb(buf, p, prog_start); p = fm_r2[1]
+            push(ffmts, [ct_r2[0], fm_r2[0]])
+            fi = fi + 1
+        end
+        fc_r = dbg_read_uleb(buf, p, prog_start); p = fc_r[1]
+        f_i = 0
+        while f_i < fc_r[0] and p < prog_start
+            cur_fn = ""
+            fk = 0
+            while fk < len(ffmts) and p < prog_start
+                pair = get(ffmts, fk)
+                if pair[1] == 8 or pair[1] == 1
+                    sr2 = dbg_read_cstr(buf, p, prog_start); p = sr2[1]
+                    if pair[0] == 1 cur_fn = sr2[0] end
+                else
+                    ur2 = dbg_read_uleb(buf, p, prog_start); p = ur2[1]
+                end
+                fk = fk + 1
+            end
+            push(files, cur_fn)
+            f_i = f_i + 1
+        end
+    else
+        while p < prog_start
+            if (mem_byte_read(buf, p) & 255) == 0 p = p + 1; break end
+            dr = dbg_read_cstr(buf, p, prog_start); p = dr[1]
+        end
+        while p < prog_start
+            if (mem_byte_read(buf, p) & 255) == 0 p = p + 1; break end
+            fr = dbg_read_cstr(buf, p, prog_start); p = fr[1]
+            push(files, fr[0])
+            r1 = dbg_read_uleb(buf, p, prog_start); p = r1[1]
+            r2 = dbg_read_uleb(buf, p, prog_start); p = r2[1]
+            r3 = dbg_read_uleb(buf, p, prog_start); p = r3[1]
+        end
+    end
+
+    p = prog_start
+    addr = 0
+    file_id = 1
+    line_no = 1
+    while p < u_end
+        op = mem_byte_read(buf, p) & 255
+        p = p + 1
+        cur_file = "unknown"
+        if len(files) > 0
+            if file_id >= 1 and (file_id - 1) < len(files)
+                cur_file = get(files, file_id - 1)
+            else
+                cur_file = get(files, 0)
+            end
+        end
+        if op == 0
+            el_r = dbg_read_uleb(buf, p, u_end); p = el_r[1]
+            ext_end = p + el_r[0]
+            if ext_end > u_end ext_end = u_end end
+            if p < ext_end
+                sub_op = mem_byte_read(buf, p) & 255; p = p + 1
+                if sub_op == 1
+                    push(rows, [addr, cur_file, line_no])
+                    addr = 0
+                    file_id = 1
+                    line_no = 1
+                elif sub_op == 2 and (p + 8) <= ext_end
+                    addr = read_u64(buf, p)
+                end
+            end
+            p = ext_end
+        elif op == 1
+            push(rows, [addr, cur_file, line_no])
+        elif op == 2
+            ap_r = dbg_read_uleb(buf, p, u_end); p = ap_r[1]
+            addr = addr + (ap_r[0] * min_inst)
+        elif op == 3
+            al_r = dbg_read_sleb(buf, p, u_end); p = al_r[1]
+            line_no = line_no + al_r[0]
+        elif op == 4
+            sf_r = dbg_read_uleb(buf, p, u_end); p = sf_r[1]
+            file_id = sf_r[0]
+        elif op == 5
+            sc_r = dbg_read_uleb(buf, p, u_end); p = sc_r[1]
+        elif op == 6 or op == 7
+            // DW_LNS_negate_stmt / DW_LNS_set_basic_block
+        elif op == 8
+            if line_range > 0
+                addr = addr + (((255 - opcode_base) / line_range) * min_inst)
+            end
+        elif op == 9 and (p + 2) <= u_end
+            addr = addr + read_u16(buf, p); p = p + 2
+        elif op >= opcode_base and line_range > 0
+            adj = op - opcode_base
+            addr = addr + ((adj / line_range) * min_inst)
+            line_no = line_no + line_base + (adj % line_range)
+            push(rows, [addr, cur_file, line_no])
+        end
+    end
+    return rows
+end
+
+fn dbg_cmd_symbols bin_path
+    mf = dbg_map_file(bin_path)
+    buf = mf[0]; fsize = mf[1]
+    if buf == 0
+        say "error: cannot read ELF64 binary: " + bin_path
+        return 1
+    end
+    s_info = dbg_elf_find_section(buf, fsize, ".debug_info")
+    if s_info[1] <= 0
+        syscall(11, buf, fsize, 0, 0, 0, 0)
+        say "error: no .debug_info section in " + bin_path + " (compile with -g)"
+        return 1
+    end
+    parsed = dbg_dwarf_parse_info(buf, s_info[0], s_info[1])
+    cu = parsed[0]
+    funcs = parsed[1]
+    say "[fondi-dbg DWARF v" + str(cu[2]) + "] Unit: " + cu[0] + " (0x" + qword_to_hex(cu[3]) + "..0x" + qword_to_hex(cu[4]) + ")"
+    fi = 0
+    while fi < len(funcs)
+        fn_e = get(funcs, fi)
+        say "  fn " + fn_e[0] + " : 0x" + qword_to_hex(fn_e[1]) + "..0x" + qword_to_hex(fn_e[2]) + " (line " + str(fn_e[4]) + ")"
+        fi = fi + 1
+    end
+    syscall(11, buf, fsize, 0, 0, 0, 0)
+    return 0
+end
+
+fn dbg_cmd_addr2line bin_path target_addr
+    mf = dbg_map_file(bin_path)
+    buf = mf[0]; fsize = mf[1]
+    if buf == 0
+        say "error: cannot read ELF64 binary: " + bin_path
+        return 1
+    end
+    s_info = dbg_elf_find_section(buf, fsize, ".debug_info")
+    s_line = dbg_elf_find_section(buf, fsize, ".debug_line")
+    fn_match = "??"
+    best_span = 9223372036854775807
+    if s_info[1] > 0
+        parsed = dbg_dwarf_parse_info(buf, s_info[0], s_info[1])
+        funcs = parsed[1]
+        fi = 0
+        while fi < len(funcs)
+            fe = get(funcs, fi)
+            if target_addr >= fe[1] and target_addr < fe[2]
+                f_span = fe[2] - fe[1]
+                if f_span > 0 and f_span < best_span
+                    best_span = f_span
+                    fn_match = fe[0]
+                end
+            end
+            fi = fi + 1
+        end
+    end
+    best_file = ""
+    best_line = 0
+    best_addr = 0 - 1
+    if s_line[1] > 0
+        rows = dbg_dwarf_parse_lines(buf, s_line[0], s_line[1])
+        ri = 0
+        while ri < len(rows)
+            rw = get(rows, ri)
+            if rw[0] > 0 and rw[0] <= target_addr and rw[0] >= best_addr
+                best_addr = rw[0]
+                best_file = rw[1]
+                best_line = rw[2]
+            end
+            ri = ri + 1
+        end
+    end
+    syscall(11, buf, fsize, 0, 0, 0, 0)
+    if best_addr < 0 or best_line <= 0
+        say "?? at ??:0"
+        return 1
+    end
+    say fn_match + " at " + dbg_basename(best_file) + ":" + str(best_line)
+    return 0
+end
+
+fn dbg_resolve_file_line bin_path fl_spec
+    ci = 0
+    colon = 0 - 1
+    while ci < len(fl_spec)
+        if char_at(fl_spec, ci) == ":" colon = ci end
+        ci = ci + 1
+    end
+    if colon < 0 return 0 - 1 end
+    want_file = dbg_basename(str_sub(fl_spec, 0, colon))
+    want_line = parse_hex_or_dec(str_sub(fl_spec, colon + 1, len(fl_spec)))
+    if want_line <= 0 return 0 - 1 end
+    mf = dbg_map_file(bin_path)
+    buf = mf[0]; fsize = mf[1]
+    if buf == 0 return 0 - 1 end
+    s_line = dbg_elf_find_section(buf, fsize, ".debug_line")
+    found_addr = 0 - 1
+    if s_line[1] > 0
+        rows = dbg_dwarf_parse_lines(buf, s_line[0], s_line[1])
+        ri = 0
+        while ri < len(rows)
+            rw = get(rows, ri)
+            if rw[0] > 0 and rw[2] == want_line and (len(want_file) == 0 or dbg_basename(rw[1]) == want_file)
+                found_addr = rw[0]
+                break
+            end
+            ri = ri + 1
+        end
+    end
+    syscall(11, buf, fsize, 0, 0, 0, 0)
+    return found_addr
+end
+
 fn main
     args = argv()
     argc = len(args)
     if argc < 2
         say "fondi-dbg 0.0.01 — Fondi System Debugger"
-        say "Usage: fondi-dbg <binary_path> | live <bin> | disasm [bin] | inspect <addr> | stack | attach <pid> | break <pid> <addr> | ttd [bin] [steps] | version"
+        say "Usage: fondi-dbg <binary_path> | live <bin> | symbols <bin> | addr2line <bin> <addr> | line2addr <bin> <file:line> | disasm [bin] | inspect <addr> | stack | attach <pid> | break <pid> <addr|file:line> [bin] | ttd [bin] [steps] | version"
         return 0
+    end
     cmd = get(args, 1)
     if cmd == "version" or cmd == "-v" or cmd == "--version"
         say "fondi-dbg 0.0.01 (Fondi 0.0.01 System Debugger)"
         say "Target: Linux x86_64 ELF64 (0% Libc, 0% GDB)"
         return 0
+    end
     if cmd == "help" or cmd == "-h" or cmd == "--help"
         say "fondi-dbg 0.0.01 — Fondi System Debugger"
-        say "Usage: fondi-dbg <binary_path> | live <bin> | disasm [bin] | inspect <addr> | stack | attach <pid> | break <pid> <addr> | ttd [bin] [steps] | version"
+        say "Usage: fondi-dbg <binary_path> | live <bin> | symbols <bin> | addr2line <bin> <addr> | line2addr <bin> <file:line> | disasm [bin] | inspect <addr> | stack | attach <pid> | break <pid> <addr|file:line> [bin] | ttd [bin] [steps] | version"
         return 0
+    end
+
+    if cmd == "symbols"
+        if argc >= 3 return dbg_cmd_symbols(get(args, 2)) end
+        say "Usage: fondi-dbg symbols <bin>"
+        return 1
+    end
+
+    if cmd == "addr2line"
+        if argc >= 4
+            return dbg_cmd_addr2line(get(args, 2), parse_hex_or_dec(get(args, 3)))
+        end
+        say "Usage: fondi-dbg addr2line <bin> <hex_addr>"
+        return 1
+    end
+
+    if cmd == "line2addr"
+        if argc >= 4
+            r_addr = dbg_resolve_file_line(get(args, 2), get(args, 3))
+            if r_addr <= 0
+                say "not found"
+                return 1
+            end
+            say "0x" + qword_to_hex(r_addr)
+            return 0
+        end
+        say "Usage: fondi-dbg line2addr <bin> <file:line>"
+        return 1
+    end
 
     if cmd == "ttd"
         ttd_bin = ""
@@ -1096,11 +1567,29 @@ fn main
     if cmd == "break"
         if argc >= 4
             target_pid = parse_hex_or_dec(get(args, 2))
-            b_addr = parse_hex_or_dec(get(args, 3))
+            bp_spec = get(args, 3)
+            b_addr = 0
+            has_colon = 0
+            bci = 0
+            while bci < len(bp_spec)
+                if char_at(bp_spec, bci) == ":" has_colon = 1 end
+                bci = bci + 1
+            end
+            if has_colon == 1 and argc >= 5
+                b_addr = dbg_resolve_file_line(get(args, 4), bp_spec)
+                if b_addr <= 0
+                    say "error: could not resolve DWARF v5 location: " + bp_spec
+                    return 1
+                end
+            else
+                b_addr = parse_hex_or_dec(bp_spec)
+            end
             dbg_set_breakpoint(target_pid, b_addr)
             return 0
-        say "Usage: fondi-dbg break <pid> <addr>"
+        end
+        say "Usage: fondi-dbg break <pid> <addr|file:line> [bin]"
         return 1
+    end
 
     if cmd == "stack"
         dbg_stack_inspect()

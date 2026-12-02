@@ -117,7 +117,7 @@ fn main
 
     // ── Suite 1: 10,000,000 Arithmetic Loop (total += i % 7, expected 29999997) ──
     say "\n▶ [SUITE 1] 10,000,000 Arithmetic Modulo Loop (total += i % 7)"
-    if bench_spawn("bin/fondic", "benchmarks/bench_loop_canonical.fd", "-o", "/tmp/fondi_live_loop", "") != 0
+    if bench_spawn("bin/fondic", "benchmarks/bench_loop_canonical.fd", "-O2", "-o", "/tmp/fondi_live_loop") != 0
         say "  [FAIL] FAIL: Could not compile benchmarks/bench_loop_canonical.fd"
         exit(1)
     fondi_loop_ns = bench_measure_bin(ts_buf, "/tmp/fondi_live_loop", runs)
@@ -135,7 +135,7 @@ fn main
 
     // ── Suite 2: 1,000,000 Row Stambha ColumnStore Scan ────────────────────────
     say "\n▶ [SUITE 2] 1,000,000 Row ColumnStore Analytical Scan (total += i % 100)"
-    if bench_spawn("bin/fondic", "benchmarks/bench_columnstore_canonical.fd", "-o", "/tmp/fondi_live_cs", "") != 0
+    if bench_spawn("bin/fondic", "benchmarks/bench_columnstore_canonical.fd", "-O2", "-o", "/tmp/fondi_live_cs") != 0
         say "  [FAIL] FAIL: Could not compile benchmarks/bench_columnstore_canonical.fd"
         exit(1)
     fondi_cs_ns = bench_measure_bin(ts_buf, "/tmp/fondi_live_cs", runs)

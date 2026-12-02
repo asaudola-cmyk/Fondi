@@ -2421,6 +2421,23 @@ fn arm64_synth_compile_statement s toks pos_box
                             acri = acri + 1
                         end
                     end
+                    if a_slr.slr_fn_ret_types != 0 and a_mi < a_slr.slr_fn_ret_types.len()
+                        a_srt = a_slr.slr_fn_ret_types[a_mi]
+                        if a_srt != "" and a_srt != "int"
+                            a_fsig = arm64_synth_find_fn_sig(s, fn_name)
+                            if a_fsig == 0
+                                a_fsig = Arm64FnSig()
+                                a_fsig.a64_sig_name = fn_name
+                                a_fsig.a64_sig_param_count = params.len()
+                                a_fsig.a64_sig_is_variadic = 0
+                                a_fsig.a64_sig_def_starts = list()
+                                a_fsig.a64_sig_ret_type = a_srt
+                                push(s.a64_fn_sigs, a_fsig)
+                            elif a_fsig.a64_sig_ret_type == "" or a_fsig.a64_sig_ret_type == "int"
+                                a_fsig.a64_sig_ret_type = a_srt
+                            end
+                        end
+                    end
                     if fn_braced == 1
                         ask_d = 1
                         while get(pos_box, 0) < toks.len() and ask_d > 0

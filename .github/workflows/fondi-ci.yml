@@ -1,9 +1,9 @@
 name: Fondi 0.0.01 CI
 
 # Verifies 3-stage Static-PIE deterministic -O2 bootstrap, W^X (0 RWE) audit across bin/*,
-# 221 regression suites, root fondi.lock + capability verification, utso/examples compile sweeps,
-# valid OPC .vsix packaging, --kavach & --prove verification, Node V8 WASM execution,
-# RISC-V 64 live VM parity, Shared .so + DWARF v4 (-g), Windows PE32+ ASLR/.reloc, and macOS Mach-O.
+# 228 regression suites, root fondi.lock + capability verification, utso/examples compile sweeps,
+# valid OPC .vsix packaging, --kavach & --prove, fuzz --cov, chaos, Node V8 WASM execution,
+# RISC-V 64 live VM parity, Shared .so + DWARF v5 (-g + fondi-dbg), Windows PE32+, macOS Mach-O & ARM64.
 
 on:
   push:
@@ -121,27 +121,41 @@ jobs:
           '
           rm -f /tmp/ci_wasm.fd /tmp/ci_wasm.wasm
 
-      - name: Verify Shared Object (.so + ctypes) & DWARF v4 (-g)
+      - name: Verify Shared Object (.so + ctypes) & DWARF v5 (-g + fondi-dbg) + Fuzz-Cov & Chaos
         run: |
           printf 'fn fib_val(n: i64) -> i64\n    if n <= 1\n        return n\n    end\n    a = 0\n    b = 1\n    i = 2\n    while i <= n\n        c = a + b\n        a = b\n        b = c\n        i = i + 1\n    end\n    return b\nend\n' > /tmp/ci_so.fd
           ./bin/fondic --shared /tmp/ci_so.fd -o /tmp/ci_so.so
           test "$(readelf -l /tmp/ci_so.so | grep -c RWE || true)" = "0"
           ./bin/fondic -g examples/01_hello_bilingual.fd -o /tmp/ci_dw
+          readelf -wi /tmp/ci_dw | grep -q "DWARF Version:.*5"
+          readelf -wi /tmp/ci_dw | grep -q "DW_UT_compile"
           readelf --debug-dump=decodedline /tmp/ci_dw | grep -q "01_hello_bilingual.fd"
           readelf --debug-dump=info /tmp/ci_dw | grep -q "DW_TAG_subprogram"
-          rm -f /tmp/ci_so.fd /tmp/ci_so.so /tmp/ci_dw
+          ./bin/fondi-dbg symbols /tmp/ci_dw
+          CI_LINE_ADDR=$(./bin/fondi-dbg line2addr /tmp/ci_dw 01_hello_bilingual.fd:11)
+          echo "DWARF5 line2addr 01_hello_bilingual.fd:11 -> $CI_LINE_ADDR"
+          ./bin/fondi-dbg addr2line /tmp/ci_dw "$CI_LINE_ADDR" | grep -q "01_hello_bilingual.fd:11"
+          rm -rf /tmp/ci_fuzz_c
+          ./bin/fondi fuzz tests/01_hello.fd --cov --iters=8 --jobs=2 --corpus-dir=/tmp/ci_fuzz_c
+          test -d /tmp/ci_fuzz_c
+          ./bin/fondi chaos tests/01_hello.fd --seed=42 --runs=4
+          rm -rf /tmp/ci_so.fd /tmp/ci_so.so /tmp/ci_dw /tmp/ci_fuzz_c
 
-      - name: Cross-Compile PE32+ Windows & Mach-O macOS Artifacts
+      - name: Cross-Compile PE32+ Windows, Mach-O macOS & ARM64 Parity Artifacts
         run: |
           mkdir -p /tmp/cross_artifacts
           printf 'fn main() -> i64 uses [Io, Fs, Clock, Env]\n    args = argv()\n    if args.len() < 1\n        return 1\n    end\n    say "CI: Windows PE32+ OK"\n    ok = file_write("ci_win_tmp.txt", "fondi_win64_ok")\n    if ok == 0 or file_exists("ci_win_tmp.txt") == 0\n        return 1\n    end\n    if file_read("ci_win_tmp.txt") != "fondi_win64_ok"\n        return 2\n    end\n    if clock_ms() <= 0\n        return 3\n    end\n    say "CI: Windows File I/O + Clock Verified"\n    return 0\nend\n' > /tmp/win_smoke.fd
+          printf 'fn div_mod_sum(n: i64) -> i64\n    s = 0\n    i = -25\n    while i <= n\n        s = s + (i / 7) + (i %% 7)\n        i = i + 1\n    end\n    return s\nend\nfn main() -> i64 uses [Io]\n    val = div_mod_sum(25)\n    if val != 0\n        say "FAIL win parity div_mod_sum="\n        say val\n        return 1\n    end\n    say "CI: Windows Constant DivMod & Compute Parity OK"\n    return 0\nend\n' > /tmp/win_parity.fd
           ./bin/fondic /tmp/win_smoke.fd --target windows --verify -o /tmp/cross_artifacts/fondi_win_smoke.exe
+          ./bin/fondic /tmp/win_parity.fd -O2 --target windows --verify -o /tmp/cross_artifacts/fondi_win_parity.exe
           ./bin/fondic src/compiler/driver_cli.fd --target windows -o /tmp/cross_artifacts/fondic.exe
           ./bin/fondic src/tools/fondi.fd --target windows -o /tmp/cross_artifacts/fondi.exe
           ./bin/fondic src/tools/fondi_pkg.fd --target windows -o /tmp/cross_artifacts/fondi-pkg.exe
           ./bin/fondic examples/01_hello_bilingual.fd --target macos-arm64 --verify -o /tmp/cross_artifacts/fondi_mac_smoke.macho
+          ./bin/fondic tests/test_wave_h_arm64_riscv64_parity.fd --target macos-arm64 --verify -o /tmp/cross_artifacts/fondi_mac_parity.macho
           ./bin/fondic examples/01_hello_bilingual.fd --target arm64 -o /tmp/cross_artifacts/fondi_arm64_smoke
-          rm -f /tmp/win_smoke.fd
+          ./bin/fondic tests/test_wave_h_arm64_riscv64_parity.fd -O2 --target arm64 -o /tmp/cross_artifacts/fondi_arm64_parity
+          rm -f /tmp/win_smoke.fd /tmp/win_parity.fd
 
       - name: Upload Cross-Compiled Windows, macOS & ARM64 Artifacts
         uses: actions/upload-artifact@v7
@@ -164,6 +178,7 @@ jobs:
       - name: Execute Fondi PE32+ Native Binaries & Self-Compile on Windows
         run: |
           ./artifacts/fondi_win_smoke.exe
+          ./artifacts/fondi_win_parity.exe
           ./artifacts/fondi.exe --version
           ./artifacts/fondic.exe --version
           ./artifacts/fondi-pkg.exe --version
@@ -186,11 +201,14 @@ jobs:
 
       - name: Inspect Mach-O Headers, Signature & Execute Natively on Apple Silicon
         run: |
-          chmod +x artifacts/fondi_mac_smoke.macho
+          chmod +x artifacts/fondi_mac_smoke.macho artifacts/fondi_mac_parity.macho
           otool -hv artifacts/fondi_mac_smoke.macho
-          otool -l artifacts/fondi_mac_smoke.macho | grep -E "LC_SEGMENT_64|__LINKEDIT|LC_CODE_SIGNATURE|LC_MAIN"
+          otool -l artifacts/fondi_mac_smoke.macho | grep -E "LC_SEGMENT_64|__LINKEDIT|LC_CODE_SIGNATURE|LC_MAIN|LC_DYLD_CHAINED_FIXUPS|LC_DYLD_EXPORTS_TRIE"
+          otool -l artifacts/fondi_mac_smoke.macho | grep -q "LC_DYLD_CHAINED_FIXUPS"
+          otool -l artifacts/fondi_mac_smoke.macho | grep -q "LC_DYLD_EXPORTS_TRIE"
           codesign -dv artifacts/fondi_mac_smoke.macho 2>&1 || true
           ./artifacts/fondi_mac_smoke.macho
+          ./artifacts/fondi_mac_parity.macho
 
   linux-arm64-live:
     name: "Native ARM64 Linux Execution (ubuntu-24.04-arm)"
@@ -206,9 +224,10 @@ jobs:
 
       - name: Execute Native ARM64 ELF64 Binary on Hardware
         run: |
-          chmod +x artifacts/fondi_arm64_smoke
+          chmod +x artifacts/fondi_arm64_smoke artifacts/fondi_arm64_parity
           file artifacts/fondi_arm64_smoke
           ./artifacts/fondi_arm64_smoke
+          ./artifacts/fondi_arm64_parity
 
   zero-dependency-audit:
     name: "Zero-Dependency Audit"

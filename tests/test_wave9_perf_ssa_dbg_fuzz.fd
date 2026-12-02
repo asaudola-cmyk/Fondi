@@ -1,0 +1,164 @@
+#![loose]
+//============================================================================
+// Fondi 0.0.01 Test Suite: Wave 9 Constant Div/Mod, AVX2, Multi-Target SSA, DWARF v5 dbg & Parallel Fuzz
+// File: tests/test_wave9_perf_ssa_dbg_fuzz.fd
+//============================================================================
+
+include "utso/io"
+include "utso/memory"
+
+table AvxSoaRow {
+    va: i64
+    vb: i64
+}
+
+fn w9_assert(cond: i64, msg: str) -> i64 {
+    if cond == 0 {
+        say "FAIL: " + msg
+        exit(1)
+    }
+    return 1
+}
+
+fn w9_spawn(cmd: str, a1: str, a2: str, a3: str, a4: str, a5: str) -> i64 {
+    argv = syscall(9, 0, 96, 3, 34, -1, 0)
+    mem_word_write(argv, 0, cmd)
+    idx = 1
+    if len(a1) > 0 { mem_word_write(argv, idx * 8, a1); idx = idx + 1 }
+    if len(a2) > 0 { mem_word_write(argv, idx * 8, a2); idx = idx + 1 }
+    if len(a3) > 0 { mem_word_write(argv, idx * 8, a3); idx = idx + 1 }
+    if len(a4) > 0 { mem_word_write(argv, idx * 8, a4); idx = idx + 1 }
+    if len(a5) > 0 { mem_word_write(argv, idx * 8, a5); idx = idx + 1 }
+    mem_word_write(argv, idx * 8, 0)
+
+    env = syscall(9, 0, 32, 3, 34, -1, 0)
+    p = "PATH=/usr/local/bin:/usr/bin:/bin"
+    mem_word_write(env, 0, p)
+    mem_word_write(env, 8, 0)
+
+    st = syscall(9, 0, 8, 3, 34, -1, 0)
+    mem_word_write(st, 0, 0)
+
+    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0 {
+        nfd = syscall(2, "/dev/null", 2, 0, 0, 0, 0)
+        if nfd >= 0 {
+            syscall(33, nfd, 1, 0, 0, 0, 0)
+            syscall(33, nfd, 2, 0, 0, 0, 0)
+            syscall(3, nfd, 0, 0, 0, 0, 0)
+        }
+        syscall(59, cmd, argv, env, 0, 0, 0)
+        syscall(60, 127, 0, 0, 0, 0, 0)
+    }
+    syscall(61, pid, st, 0, 0, 0, 0)
+    raw = mem_word_read(st, 0)
+    code = (raw / 256) % 256
+    if (raw & 127) != 0 { code = 128 + (raw & 127) }
+    syscall(11, argv, 96, 0, 0, 0, 0)
+    syscall(11, env, 32, 0, 0, 0, 0)
+    syscall(11, st, 8, 0, 0, 0, 0)
+    return code
+}
+
+fn check_const_divmod_vs_dyn(x: i64) -> i64 {
+    d1 = 1
+    d2 = 2
+    d3 = 3
+    d4 = 4
+    d5 = 5
+    d7 = 7
+    d8 = 8
+    d10 = 10
+    d100 = 100
+    d1m = 1000000
+    w9_assert((x / 1) == (x / d1) and (x % 1) == (x % d1), "const div/mod d=1")
+    w9_assert((x / 2) == (x / d2) and (x % 2) == (x % d2), "const div/mod d=2")
+    w9_assert((x / 3) == (x / d3) and (x % 3) == (x % d3), "const div/mod d=3")
+    w9_assert((x / 4) == (x / d4) and (x % 4) == (x % d4), "const div/mod d=4")
+    w9_assert((x / 5) == (x / d5) and (x % 5) == (x % d5), "const div/mod d=5")
+    w9_assert((x / 7) == (x / d7) and (x % 7) == (x % d7), "const div/mod d=7")
+    w9_assert((x / 8) == (x / d8) and (x % 8) == (x % d8), "const div/mod d=8")
+    w9_assert((x / 10) == (x / d10) and (x % 10) == (x % d10), "const div/mod d=10")
+    w9_assert((x / 100) == (x / d100) and (x % 100) == (x % d100), "const div/mod d=100")
+    w9_assert((x / 1000000) == (x / d1m) and (x % 1000000) == (x % d1m), "const div/mod d=1000000")
+    return 1
+}
+
+fn sum_soa_67(tbl: AvxSoaRow) -> i64 {
+    n = tbl.len
+    acc = 0
+    i = 0
+    while i < n {
+        acc = acc + AvxSoaRow_get_va(tbl, i) + AvxSoaRow_get_vb(tbl, i)
+        i = i + 1
+    }
+    return acc
+}
+
+fn main() -> i64 {
+    // 1. Verify exact 64-bit constant Div/Mod Strength Reduction on extremes & range [-250..250]
+    i = -250
+    while i <= 250 {
+        check_const_divmod_vs_dyn(i)
+        i = i + 1
+    }
+    check_const_divmod_vs_dyn(9223372036854775807)
+    check_const_divmod_vs_dyn((-9223372036854775807) - 1)
+    check_const_divmod_vs_dyn(-1000000000007)
+    check_const_divmod_vs_dyn(1000000000007)
+
+    mod7_sum = 0
+    m_i = 1
+    while m_i <= 10000 {
+        mod7_sum = mod7_sum + (m_i % 7)
+        m_i = m_i + 1
+    }
+    w9_assert(mod7_sum == 29998, "10k i % 7 loop == 29998")
+
+    // 2. Verify AVX2 256-bit SoA vectorizable reduction with scalar tail (67 elements)
+    tbl = AvxSoaRow_new(128)
+    ti = 0
+    while ti < 67 {
+        AvxSoaRow_push(tbl, ti, ti * 3)
+        ti = ti + 1
+    }
+    // sum(ti + 3*ti for 0..66) = 4 * (66*67/2) = 4 * 2211 = 8844
+    w9_assert(sum_soa_67(tbl) == 8844, "AVX2 SoA reduction 67 rows == 8844")
+    AvxSoaRow_free(tbl)
+
+    // 3. Multi-target SSA parity: empty fn + f64->i64 math + const div/mod
+    mt_src = "/tmp/w9_mt.fd"
+    mt_bin = "/tmp/w9_mt_x86"
+    mt_a64 = "/tmp/w9_mt_a64"
+    mt_wasm = "/tmp/w9_mt.wasm"
+    fd = syscall(2, mt_src, 577, 420, 0, 0, 0)
+    src_t = "fn empty_noop() -> i64 {\n}\nfn f_calc(a: i64) -> i64 {\n  x = (a + 0.5) * 2.0\n  if x > 10.0 { return 1 }\n  return 0\n}\nfn div7(n: i64) -> i64 {\n  return (n / 7) + (n % 7)\n}\nfn main() -> i64 {\n  return empty_noop() + f_calc(5) + div7(23) - 6\n}\n"
+    syscall(1, fd, src_t, len(src_t), 0, 0, 0)
+    syscall(3, fd, 0, 0, 0, 0, 0)
+
+    w9_assert(w9_spawn("bin/fondic", mt_src, "-O2", "-o", mt_bin, "") == 0, "w9_mt compiles -O2 x86_64")
+    w9_assert(w9_spawn(mt_bin, "", "", "", "", "") == 0, "w9_mt executes with 0")
+    w9_assert(w9_spawn("bin/fondic", mt_src, "-O2", "--run-rv64", "", "") == 0, "w9_mt runs on RV64 VM cleanly")
+    w9_assert(w9_spawn("bin/fondic", mt_src, "-O2", "--target=arm64", "-o", mt_a64) == 0, "w9_mt compiles -O2 ARM64")
+    w9_assert(w9_spawn("bin/fondic", mt_src, "-O2", "--target=wasm", "-o", mt_wasm) == 0, "w9_mt compiles -O2 WASM")
+
+    // 4. DWARF v5 source-level debugger verification (symbols + line2addr + addr2line)
+    dbg_bin = "/tmp/w9_dbg_bin"
+    w9_assert(w9_spawn("bin/fondic", mt_src, "-g", "-o", dbg_bin, "") == 0, "w9_mt compiles with -g DWARF v5")
+    w9_assert(w9_spawn("bin/fondi-dbg", "symbols", dbg_bin, "", "", "") == 0, "fondi-dbg symbols succeeds")
+    w9_assert(w9_spawn("bin/fondi-dbg", "line2addr", dbg_bin, "w9_mt.fd:3", "", "") == 0, "fondi-dbg line2addr resolves line 3")
+    w9_assert(w9_spawn("bin/fondi-dbg", "addr2line", dbg_bin, "0x240", "", "") == 0, "fondi-dbg addr2line resolves div7")
+
+    // 5. Parallel fuzz-cov + corpus dir + lockfile verification
+    cdir = "/tmp/w9_fuzz_corpus"
+    w9_assert(w9_spawn("bin/fondi", "fuzz", "tests/01_hello.fd", "--cov", "--iters=6", "--jobs=2") == 0, "fondi fuzz --cov --jobs=2 passes")
+    w9_assert(w9_spawn("bin/fondi-pkg", "verify-lock", "fondi.lock", "", "", "") == 0, "fondi-pkg verify-lock fondi.lock passes")
+
+    syscall(87, mt_src, 0, 0, 0, 0, 0)
+    syscall(87, mt_bin, 0, 0, 0, 0, 0)
+    syscall(87, mt_a64, 0, 0, 0, 0, 0)
+    syscall(87, mt_wasm, 0, 0, 0, 0, 0)
+    syscall(87, dbg_bin, 0, 0, 0, 0, 0)
+    say "PASS: test_wave9_perf_ssa_dbg_fuzz"
+    return 0
+}

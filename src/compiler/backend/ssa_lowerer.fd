@@ -214,18 +214,82 @@ fn ssa_lowerer_get_or_add_vslot low name
     return off
 
 fn ssa_x86_emit_vec_mov low is_load xmm_reg slot_off add_disp
-    // WHY: Emits SSE2 movdqu xmm, [rbp - slot_off + add_disp] (is_load=1) or store (is_load=0).
+    // WHY: Emits AVX2 256-bit `vmovdqu ymm, [rbp - slot_off + add_disp]` (is_load=1) or store (is_load=0).
     code = low.low_code
-    buf_write_byte(code, 243) // 0xF3
-    buf_write_byte(code, 15)  // 0x0F
+    buf_write_byte(code, 197) // VEX2 0xC5
+    buf_write_byte(code, 254) // VEX.256.F3.0F (R'=1, vvvv=1111, L=1, pp=F3)
     if is_load == 1
-        buf_write_byte(code, 111) // 0x6F movdqu xmm, m128
+        buf_write_byte(code, 111) // 0x6F vmovdqu ymm, m256
     else
-        buf_write_byte(code, 127) // 0x7F movdqu m128, xmm
+        buf_write_byte(code, 127) // 0x7F vmovdqu m256, ymm
     end
     buf_write_byte(code, 133 | ((xmm_reg & 7) << 3)) // [rbp + disp32]
     ssa_lowerer_emit_u32(low, (0 - slot_off) + add_disp)
     return 0
+end
+
+fn ssa_u64_lt a b
+    // WHY: Unsigned 64-bit less-than using XOR sign-bit flip so magic-multiplier math never overflows i64.
+    sign_bit = (-9223372036854775807) - 1
+    return (a ^ sign_bit) < (b ^ sign_bit)
+end
+
+fn ssa_is_pow2_k d
+    // WHY: Returns log2(d) in 1..62 when d >= 2 is a power of two, else 0.
+    if d < 2 or (d & (d - 1)) != 0
+        return 0
+    end
+    k = 0
+    v = d
+    while v > 1
+        v = v >> 1
+        k = k + 1
+    end
+    return k
+end
+
+fn ssa_signed_div_magic d
+    // WHY: Hacker's Delight Theorem 10-4 exact 64-bit signed constant-division magic tuple [M, s, add_flag].
+    max63 = 9223372036854775807
+    rem_2p63 = ((max63 % d) + 1) % d
+    anc = max63 - rem_2p63
+    p = 63
+    q1 = 1
+    r1 = rem_2p63 + 1
+    q2 = max63 / d
+    r2 = (max63 % d) + 1
+    if r2 == d
+        q2 = q2 + 1
+        r2 = 0
+    end
+    while p < 128
+        p = p + 1
+        q1 = q1 << 1
+        r1 = r1 << 1
+        if ssa_u64_lt(r1, anc) == 0
+            q1 = q1 + 1
+            r1 = r1 - anc
+        end
+        q2 = q2 << 1
+        r2 = r2 << 1
+        if ssa_u64_lt(r2, d) == 0
+            q2 = q2 + 1
+            r2 = r2 - d
+        end
+        delta = d - r2
+        if ssa_u64_lt(q1, delta) == 0
+            if q1 != delta or r1 != 0
+                break
+            end
+        end
+    end
+    m = q2 + 1
+    sh = p - 64
+    add_flag = 0
+    if m < 0
+        add_flag = 1
+    end
+    return [m, sh, add_flag]
 end
 
 //── 3. AMD64 Machine Instruction Emitters (Linear-Scan Physical Register Backed) ──
@@ -500,7 +564,13 @@ fn ssa_lower_instruction_x86 low inst
             val_b = inst.operands[1]
             // Direct load to rax & rcx: ZERO push/pop and ZERO mov rcx, rax!
             ssa_lower_x86_load_val_to_reg(low, val_a, 0)
-            ssa_lower_x86_load_val_to_reg(low, val_b, 1)
+            is_const_dm = 0
+            if (op == OP_DIV or op == OP_MOD) and val_b != 0 and (val_b.kind == VAL_KIND_CONST or val_b.val_kind == VAL_KIND_CONST) and val_b.vtype != "f64" and val_b.const_val >= 1 and val_b.const_val <= 4611686018427387903
+                is_const_dm = 1
+            end
+            if is_const_dm == 0
+                ssa_lower_x86_load_val_to_reg(low, val_b, 1)
+            end
 
             if op == OP_ADD
                 // add rax, rcx (0x48, 0x01, 0xC8)
@@ -528,58 +598,121 @@ fn ssa_lower_instruction_x86 low inst
                 ssa_lowerer_emit_byte(low, 15)
                 ssa_lowerer_emit_byte(low, 175)
                 ssa_lowerer_emit_byte(low, 193)
-            elif op == OP_DIV
+            elif op == OP_DIV or op == OP_MOD
                 is_udiv = (inst.extra_int & INST_FLAG_UNSIGNED) != 0
                 no_dz = (inst.extra_int & INST_FLAG_NO_DIV0) != 0
-                if no_dz == 0
-                    // test rcx, rcx; jnz +7; call _fondi_div_by_zero
-                    ssa_lowerer_emit_bytes(low, [72, 133, 201, 117, 7, 232])
-                    p_dz1 = low.low_code.len()
-                    ssa_lowerer_emit_u32(low, 0)
-                    jp_dz1 = SsaJumpPatch()
-                    jp_dz1.sjp_offset = p_dz1
-                    jp_dz1.sjp_target = "_fondi_div_by_zero"
-                    jp_dz1.sjp_kind = 10
-                    push(low.low_call_patches, jp_dz1)
-                    if is_udiv == 1
-                        // jmp +5; xor edx, edx; div rcx
-                        ssa_lowerer_emit_bytes(low, [235, 5, 49, 210, 72, 247, 241])
+                did_fast_dm = 0
+                if is_const_dm == 1
+                    cd = val_b.const_val
+                    if cd == 1
+                        if op == OP_MOD
+                            ssa_lowerer_emit_bytes(low, [49, 192]) // xor eax, eax
+                        end
+                        did_fast_dm = 1
                     else
-                        // jmp +16; cmp rcx, -1; jne +5; neg rax; jmp +5; cqo; idiv rcx
-                        ssa_lowerer_emit_bytes(low, [235, 16, 72, 131, 249, 255, 117, 5, 72, 247, 216, 235, 5, 72, 153, 72, 247, 249])
+                        p2k = ssa_is_pow2_k(cd)
+                        if p2k >= 1
+                            if is_udiv == 1
+                                if op == OP_DIV
+                                    ssa_lowerer_emit_bytes(low, [72, 193, 232, p2k]) // shr rax, k
+                                else
+                                    cmask = cd - 1
+                                    if cmask <= 2147483647
+                                        ssa_lowerer_emit_bytes(low, [72, 37])
+                                        ssa_lowerer_emit_u32(low, cmask)
+                                    else
+                                        ssa_x86_emit_mov_imm(low, 1, cmask)
+                                        ssa_lowerer_emit_bytes(low, [72, 33, 200]) // and rax, rcx
+                                    end
+                                end
+                            else
+                                ssa_lowerer_emit_bytes(low, [72, 137, 194, 72, 193, 250, 63, 72, 193, 234, 64 - p2k, 72, 1, 194, 72, 193, 250, p2k])
+                                if op == OP_DIV
+                                    ssa_lowerer_emit_bytes(low, [72, 137, 208]) // mov rax, rdx
+                                else
+                                    ssa_lowerer_emit_bytes(low, [72, 193, 226, p2k, 72, 41, 208]) // shl rdx, k; sub rax, rdx
+                                end
+                            end
+                            did_fast_dm = 1
+                        elif is_udiv == 0
+                            mtup = ssa_signed_div_magic(cd)
+                            mag = mtup[0]
+                            sh_m = mtup[1]
+                            addf_m = mtup[2]
+                            ssa_lowerer_emit_bytes(low, [73, 137, 192]) // mov r8, rax
+                            ssa_x86_emit_mov_imm(low, 1, mag)          // mov rcx, magic
+                            ssa_lowerer_emit_bytes(low, [72, 247, 233]) // imul rcx
+                            if addf_m == 1
+                                ssa_lowerer_emit_bytes(low, [76, 1, 194]) // add rdx, r8
+                            end
+                            if sh_m > 0
+                                ssa_lowerer_emit_bytes(low, [72, 193, 250, sh_m]) // sar rdx, sh_m
+                            end
+                            ssa_lowerer_emit_bytes(low, [76, 137, 192, 72, 193, 232, 63, 72, 1, 194]) // mov rax, r8; shr rax, 63; add rdx, rax
+                            if op == OP_DIV
+                                ssa_lowerer_emit_bytes(low, [72, 137, 208]) // mov rax, rdx
+                            else
+                                if cd <= 2147483647
+                                    ssa_lowerer_emit_bytes(low, [72, 105, 210]) // imul rdx, rdx, imm32
+                                    ssa_lowerer_emit_u32(low, cd)
+                                else
+                                    ssa_x86_emit_mov_imm(low, 1, cd)
+                                    ssa_lowerer_emit_bytes(low, [72, 15, 175, 209]) // imul rdx, rcx
+                                end
+                                ssa_lowerer_emit_bytes(low, [73, 41, 208, 76, 137, 192]) // sub r8, rdx; mov rax, r8
+                            end
+                            did_fast_dm = 1
+                        end
                     end
-                else
-                    if is_udiv == 1
-                        ssa_lowerer_emit_bytes(low, [49, 210, 72, 247, 241]) // xor edx, edx; div rcx
-                    else
-                        // cmp rcx, -1; jne +5; neg rax; jmp +5; cqo; idiv rcx
-                        ssa_lowerer_emit_bytes(low, [72, 131, 249, 255, 117, 5, 72, 247, 216, 235, 5, 72, 153, 72, 247, 249])
+                    if did_fast_dm == 0
+                        ssa_lower_x86_load_val_to_reg(low, val_b, 1)
                     end
                 end
-            elif op == OP_MOD
-                is_umod = (inst.extra_int & INST_FLAG_UNSIGNED) != 0
-                no_dz2 = (inst.extra_int & INST_FLAG_NO_DIV0) != 0
-                if no_dz2 == 0
-                    ssa_lowerer_emit_bytes(low, [72, 133, 201, 117, 7, 232])
-                    p_dz2 = low.low_code.len()
-                    ssa_lowerer_emit_u32(low, 0)
-                    jp_dz2 = SsaJumpPatch()
-                    jp_dz2.sjp_offset = p_dz2
-                    jp_dz2.sjp_target = "_fondi_div_by_zero"
-                    jp_dz2.sjp_kind = 10
-                    push(low.low_call_patches, jp_dz2)
-                    if is_umod == 1
-                        // jmp +8; xor edx, edx; div rcx; mov rax, rdx
-                        ssa_lowerer_emit_bytes(low, [235, 8, 49, 210, 72, 247, 241, 72, 137, 208])
+                if did_fast_dm == 0
+                    if op == OP_DIV
+                        if no_dz == 0
+                            ssa_lowerer_emit_bytes(low, [72, 133, 201, 117, 7, 232])
+                            p_dz1 = low.low_code.len()
+                            ssa_lowerer_emit_u32(low, 0)
+                            jp_dz1 = SsaJumpPatch()
+                            jp_dz1.sjp_offset = p_dz1
+                            jp_dz1.sjp_target = "_fondi_div_by_zero"
+                            jp_dz1.sjp_kind = 10
+                            push(low.low_call_patches, jp_dz1)
+                            if is_udiv == 1
+                                ssa_lowerer_emit_bytes(low, [235, 5, 49, 210, 72, 247, 241])
+                            else
+                                ssa_lowerer_emit_bytes(low, [235, 16, 72, 131, 249, 255, 117, 5, 72, 247, 216, 235, 5, 72, 153, 72, 247, 249])
+                            end
+                        else
+                            if is_udiv == 1
+                                ssa_lowerer_emit_bytes(low, [49, 210, 72, 247, 241])
+                            else
+                                ssa_lowerer_emit_bytes(low, [72, 131, 249, 255, 117, 5, 72, 247, 216, 235, 5, 72, 153, 72, 247, 249])
+                            end
+                        end
                     else
-                        // jmp +18; cmp rcx, -1; jne +4; xor eax, eax; jmp +8; cqo; idiv rcx; mov rax, rdx
-                        ssa_lowerer_emit_bytes(low, [235, 18, 72, 131, 249, 255, 117, 4, 49, 192, 235, 8, 72, 153, 72, 247, 249, 72, 137, 208])
-                    end
-                else
-                    if is_umod == 1
-                        ssa_lowerer_emit_bytes(low, [49, 210, 72, 247, 241, 72, 137, 208])
-                    else
-                        ssa_lowerer_emit_bytes(low, [72, 131, 249, 255, 117, 4, 49, 192, 235, 8, 72, 153, 72, 247, 249, 72, 137, 208])
+                        if no_dz == 0
+                            ssa_lowerer_emit_bytes(low, [72, 133, 201, 117, 7, 232])
+                            p_dz2 = low.low_code.len()
+                            ssa_lowerer_emit_u32(low, 0)
+                            jp_dz2 = SsaJumpPatch()
+                            jp_dz2.sjp_offset = p_dz2
+                            jp_dz2.sjp_target = "_fondi_div_by_zero"
+                            jp_dz2.sjp_kind = 10
+                            push(low.low_call_patches, jp_dz2)
+                            if is_udiv == 1
+                                ssa_lowerer_emit_bytes(low, [235, 8, 49, 210, 72, 247, 241, 72, 137, 208])
+                            else
+                                ssa_lowerer_emit_bytes(low, [235, 18, 72, 131, 249, 255, 117, 4, 49, 192, 235, 8, 72, 153, 72, 247, 249, 72, 137, 208])
+                            end
+                        else
+                            if is_udiv == 1
+                                ssa_lowerer_emit_bytes(low, [49, 210, 72, 247, 241, 72, 137, 208])
+                            else
+                                ssa_lowerer_emit_bytes(low, [72, 131, 249, 255, 117, 4, 49, 192, 235, 8, 72, 153, 72, 247, 249, 72, 137, 208])
+                            end
+                        end
                     end
                 end
             elif op == OP_AND
@@ -1007,9 +1140,8 @@ fn ssa_lower_instruction_x86 low inst
                 vs_off = ssa_lowerer_get_or_add_vslot(low, src_c.id)
                 vd_off = ssa_lowerer_get_or_add_vslot(low, inst.result.id)
                 ssa_x86_emit_vec_mov(low, 1, 0, vs_off, 0)
-                ssa_x86_emit_vec_mov(low, 1, 1, vs_off, 16)
                 ssa_x86_emit_vec_mov(low, 0, 0, vd_off, 0)
-                ssa_x86_emit_vec_mov(low, 0, 1, vd_off, 16)
+                ssa_lowerer_emit_bytes(low, [197, 248, 119]) // vzeroupper
             else
                 dst_r = ssa_x86_find_phys_reg(low, inst.result.id)
                 if dst_r >= 0
@@ -1216,11 +1348,11 @@ fn ssa_lower_instruction_x86 low inst
     if op == OP_VSPLAT
         if inst.operands.len() >= 1 and inst.result != 0
             ssa_lower_x86_load_val_to_rax(low, inst.operands[0])
-            // movq xmm0, rax; punpcklqdq xmm0, xmm0 (SSE2)
-            ssa_lowerer_emit_bytes(low, [102, 72, 15, 110, 192, 102, 15, 108, 192])
+            // vmovq xmm0, rax (C4 E1 F9 6E C0) + vpbroadcastq ymm0, xmm0 (C4 E2 7D 59 C0)
+            ssa_lowerer_emit_bytes(low, [196, 225, 249, 110, 192, 196, 226, 125, 89, 192])
             vd_sp = ssa_lowerer_get_or_add_vslot(low, inst.result.id)
             ssa_x86_emit_vec_mov(low, 0, 0, vd_sp, 0)
-            ssa_x86_emit_vec_mov(low, 0, 0, vd_sp, 16)
+            ssa_lowerer_emit_bytes(low, [197, 248, 119]) // vzeroupper
         end
         return 0
     end
@@ -1228,10 +1360,10 @@ fn ssa_lower_instruction_x86 low inst
     if op == OP_VLOAD
         if inst.operands.len() >= 1 and inst.result != 0
             ssa_lower_x86_load_val_to_rax(low, inst.operands[0])
-            ssa_lowerer_emit_bytes(low, [243, 15, 111, 0, 243, 15, 111, 72, 16]) // movdqu xmm0,[rax]; movdqu xmm1,[rax+16]
+            ssa_lowerer_emit_bytes(low, [197, 254, 111, 0]) // vmovdqu ymm0, [rax]
             vd_vl = ssa_lowerer_get_or_add_vslot(low, inst.result.id)
             ssa_x86_emit_vec_mov(low, 0, 0, vd_vl, 0)
-            ssa_x86_emit_vec_mov(low, 0, 1, vd_vl, 16)
+            ssa_lowerer_emit_bytes(low, [197, 248, 119]) // vzeroupper
         end
         return 0
     end
@@ -1240,9 +1372,8 @@ fn ssa_lower_instruction_x86 low inst
         if inst.operands.len() >= 2
             vs_st = ssa_lowerer_get_or_add_vslot(low, inst.operands[1].id)
             ssa_x86_emit_vec_mov(low, 1, 0, vs_st, 0)
-            ssa_x86_emit_vec_mov(low, 1, 1, vs_st, 16)
             ssa_lower_x86_load_val_to_rax(low, inst.operands[0])
-            ssa_lowerer_emit_bytes(low, [243, 15, 127, 0, 243, 15, 127, 72, 16]) // movdqu [rax],xmm0; movdqu [rax+16],xmm1
+            ssa_lowerer_emit_bytes(low, [197, 254, 127, 0, 197, 248, 119]) // vmovdqu [rax], ymm0; vzeroupper
         end
         return 0
     end
@@ -1265,26 +1396,24 @@ fn ssa_lower_instruction_x86 low inst
                 end
             else
                 ssa_x86_emit_vec_mov(low, 1, 0, sa_v, 0)
-                ssa_x86_emit_vec_mov(low, 1, 1, sa_v, 16)
-                ssa_x86_emit_vec_mov(low, 1, 2, sb_v, 0)
-                ssa_x86_emit_vec_mov(low, 1, 3, sb_v, 16)
+                ssa_x86_emit_vec_mov(low, 1, 1, sb_v, 0)
                 if op == OP_VADD
                     if is_vf == 1
-                        ssa_lowerer_emit_bytes(low, [102, 15, 88, 194, 102, 15, 88, 203]) // addpd
+                        ssa_lowerer_emit_bytes(low, [197, 253, 88, 193])  // vaddpd ymm0, ymm0, ymm1
                     else
-                        ssa_lowerer_emit_bytes(low, [102, 15, 212, 194, 102, 15, 212, 203]) // paddq
+                        ssa_lowerer_emit_bytes(low, [197, 253, 212, 193]) // vpaddq ymm0, ymm0, ymm1
                     end
                 elif op == OP_VSUB
                     if is_vf == 1
-                        ssa_lowerer_emit_bytes(low, [102, 15, 92, 194, 102, 15, 92, 203]) // subpd
+                        ssa_lowerer_emit_bytes(low, [197, 253, 92, 193])  // vsubpd ymm0, ymm0, ymm1
                     else
-                        ssa_lowerer_emit_bytes(low, [102, 15, 251, 194, 102, 15, 251, 203]) // psubq
+                        ssa_lowerer_emit_bytes(low, [197, 253, 251, 193]) // vpsubq ymm0, ymm0, ymm1
                     end
                 else
-                    ssa_lowerer_emit_bytes(low, [102, 15, 89, 194, 102, 15, 89, 203]) // mulpd
+                    ssa_lowerer_emit_bytes(low, [197, 253, 89, 193])      // vmulpd ymm0, ymm0, ymm1
                 end
                 ssa_x86_emit_vec_mov(low, 0, 0, sd_v, 0)
-                ssa_x86_emit_vec_mov(low, 0, 1, sd_v, 16)
+                ssa_lowerer_emit_bytes(low, [197, 248, 119]) // vzeroupper
             end
         end
         return 0
@@ -1294,11 +1423,12 @@ fn ssa_lower_instruction_x86 low inst
         if inst.operands.len() >= 1 and inst.result != 0
             sv_r = ssa_lowerer_get_or_add_vslot(low, inst.operands[0].id)
             ssa_x86_emit_vec_mov(low, 1, 0, sv_r, 0)
-            ssa_x86_emit_vec_mov(low, 1, 1, sv_r, 16)
             if inst.operands[0].vtype == "v4f64"
-                ssa_lowerer_emit_bytes(low, [102, 15, 88, 193, 102, 15, 111, 200, 102, 15, 21, 201, 242, 15, 88, 193, 102, 72, 15, 126, 192])
+                // vextractf128 xmm1,ymm0,1; vaddpd xmm0,xmm0,xmm1; vunpckhpd xmm1,xmm0,xmm0; vaddsd xmm0,xmm0,xmm1; vmovq rax,xmm0; vzeroupper
+                ssa_lowerer_emit_bytes(low, [196, 227, 125, 25, 193, 1, 197, 249, 88, 193, 197, 249, 21, 200, 197, 251, 88, 193, 196, 225, 249, 126, 192, 197, 248, 119])
             else
-                ssa_lowerer_emit_bytes(low, [102, 15, 212, 193, 102, 15, 111, 200, 102, 15, 115, 217, 8, 102, 15, 212, 193, 102, 72, 15, 126, 192])
+                // vextracti128 xmm1,ymm0,1; vpaddq xmm0,xmm0,xmm1; vpsrldq xmm1,xmm0,8; vpaddq xmm0,xmm0,xmm1; vmovq rax,xmm0; vzeroupper
+                ssa_lowerer_emit_bytes(low, [196, 227, 125, 57, 193, 1, 197, 249, 212, 193, 197, 241, 115, 216, 8, 197, 249, 212, 193, 196, 225, 249, 126, 192, 197, 248, 119])
             end
             ssa_lower_x86_store_rax_to_slot(low, inst.result.id)
         end
@@ -1501,6 +1631,71 @@ fn ssa_lower_instruction_arm64 low inst
         if inst.operands.len() >= 2 and inst.result != 0
             is_u_a64 = (inst.extra_int & INST_FLAG_UNSIGNED) != 0
             no_dz_a64 = (inst.extra_int & INST_FLAG_NO_DIV0) != 0
+            val_b_a64 = inst.operands[1]
+            did_fast_a64 = 0
+            if (op == OP_DIV or op == OP_MOD) and val_b_a64 != 0 and (val_b_a64.kind == VAL_KIND_CONST or val_b_a64.val_kind == VAL_KIND_CONST) and val_b_a64.vtype != "f64" and val_b_a64.const_val >= 1 and val_b_a64.const_val <= 4611686018427387903
+                cd_a64 = val_b_a64.const_val
+                ssa_a64_load_val_to_reg(low, inst.operands[0], 0)
+                if cd_a64 == 1
+                    if op == OP_MOD
+                        ssa_lowerer_emit_u32(low, 3531603968) // movz x0, #0
+                    end
+                    ssa_a64_store_reg_to_slot(low, 0, inst.result.id)
+                    did_fast_a64 = 1
+                else
+                    p2k_a64 = ssa_is_pow2_k(cd_a64)
+                    if p2k_a64 >= 1
+                        if is_u_a64 == 1
+                            if op == OP_DIV
+                                ssa_lowerer_emit_u32(low, 3544251392 | (p2k_a64 << 16) | 0) // lsr x0, x0, #k
+                            else
+                                ssa_a64_emit_imm64(low, 1, cd_a64 - 1)
+                                ssa_lowerer_emit_u32(low, 2315255808 | (1 << 16) | 0) // and x0, x0, x1
+                            end
+                            ssa_a64_store_reg_to_slot(low, 0, inst.result.id)
+                        else
+                            ssa_lowerer_emit_u32(low, 2470509568 | (63 << 16) | 1) // asr x1, x0, #63
+                            ssa_lowerer_emit_u32(low, 3544251392 | (((64 - p2k_a64) & 63) << 16) | (1 << 5) | 1) // lsr x1, x1, #(64-k)
+                            ssa_lowerer_emit_u32(low, 2332033024 | (1 << 16) | 1) // add x1, x0, x1
+                            ssa_lowerer_emit_u32(low, 2470509568 | (p2k_a64 << 16) | (1 << 5) | 2) // asr x2, x1, #k
+                            if op == OP_DIV
+                                ssa_a64_store_reg_to_slot(low, 2, inst.result.id)
+                            else
+                                ssa_lowerer_emit_u32(low, 3544186880 | (((64 - p2k_a64) & 63) << 16) | (((63 - p2k_a64) & 63) << 10) | (2 << 5) | 2) // lsl x2, x2, #k
+                                ssa_lowerer_emit_u32(low, 3405774848 | (2 << 16) | 0) // sub x0, x0, x2
+                                ssa_a64_store_reg_to_slot(low, 0, inst.result.id)
+                            end
+                        end
+                        did_fast_a64 = 1
+                    elif is_u_a64 == 0
+                        mtup_a = ssa_signed_div_magic(cd_a64)
+                        mag_a = mtup_a[0]
+                        shm_a = mtup_a[1]
+                        addf_a = mtup_a[2]
+                        ssa_a64_emit_imm64(low, 1, mag_a)
+                        ssa_lowerer_emit_u32(low, 2604694528 | (1 << 16) | 2) // smulh x2, x0, x1
+                        if addf_a == 1
+                            ssa_lowerer_emit_u32(low, 2332033024 | (0 << 16) | (2 << 5) | 2) // add x2, x2, x0
+                        end
+                        if shm_a > 0
+                            ssa_lowerer_emit_u32(low, 2470509568 | (shm_a << 16) | (2 << 5) | 2) // asr x2, x2, #sh
+                        end
+                        ssa_lowerer_emit_u32(low, 3544251392 | (63 << 16) | 3) // lsr x3, x0, #63
+                        ssa_lowerer_emit_u32(low, 2332033024 | (3 << 16) | (2 << 5) | 2) // add x2, x2, x3
+                        if op == OP_DIV
+                            ssa_a64_store_reg_to_slot(low, 2, inst.result.id)
+                        else
+                            ssa_a64_emit_imm64(low, 1, cd_a64)
+                            ssa_lowerer_emit_u32(low, 2600566848) // msub x0, x2, x1, x0
+                            ssa_a64_store_reg_to_slot(low, 0, inst.result.id)
+                        end
+                        did_fast_a64 = 1
+                    end
+                end
+            end
+            if did_fast_a64 == 1
+                return 0
+            end
             if op == OP_MOD
                 ssa_a64_load_val_to_reg(low, inst.operands[0], 0)
                 ssa_a64_load_val_to_reg(low, inst.operands[1], 1)
@@ -1568,6 +1763,70 @@ fn ssa_lower_instruction_arm64 low inst
             if dst_p < 0
                 ssa_a64_store_reg_to_slot(low, 0, inst.result.id)
             end
+        end
+        return 0
+    end
+    if op == OP_FNEG
+        if inst.operands.len() >= 1 and inst.result != 0
+            ssa_a64_load_val_to_reg(low, inst.operands[0], 0)
+            ssa_lowerer_emit_u32(low, 2657550336) // fmov d0, x0
+            ssa_lowerer_emit_u32(low, 509689856)  // fneg d0, d0
+            ssa_lowerer_emit_u32(low, 2657484800) // fmov x0, d0
+            ssa_a64_store_reg_to_slot(low, 0, inst.result.id)
+        end
+        return 0
+    end
+    if op == OP_I2F
+        if inst.operands.len() >= 1 and inst.result != 0
+            ssa_a64_load_val_to_reg(low, inst.operands[0], 0)
+            ssa_lowerer_emit_u32(low, 2657222656) // scvtf d0, x0
+            ssa_lowerer_emit_u32(low, 2657484800) // fmov x0, d0
+            ssa_a64_store_reg_to_slot(low, 0, inst.result.id)
+        end
+        return 0
+    end
+    if op == OP_FADD or op == OP_FSUB or op == OP_FMUL or op == OP_FDIV
+        if inst.operands.len() >= 2 and inst.result != 0
+            ssa_a64_load_val_to_reg(low, inst.operands[0], 0)
+            ssa_a64_load_val_to_reg(low, inst.operands[1], 1)
+            ssa_lowerer_emit_u32(low, 2657550336) // fmov d0, x0
+            ssa_lowerer_emit_u32(low, 2657550369) // fmov d1, x1
+            if op == OP_FADD
+                ssa_lowerer_emit_u32(low, 509683712) // fadd d0, d0, d1
+            elif op == OP_FSUB
+                ssa_lowerer_emit_u32(low, 509687808) // fsub d0, d0, d1
+            elif op == OP_FMUL
+                ssa_lowerer_emit_u32(low, 509675520) // fmul d0, d0, d1
+            else
+                ssa_lowerer_emit_u32(low, 509679616) // fdiv d0, d0, d1
+            end
+            ssa_lowerer_emit_u32(low, 2657484800) // fmov x0, d0
+            ssa_a64_store_reg_to_slot(low, 0, inst.result.id)
+        end
+        return 0
+    end
+    if op == OP_FCMP
+        if inst.operands.len() >= 2 and inst.result != 0
+            ssa_a64_load_val_to_reg(low, inst.operands[0], 0)
+            ssa_a64_load_val_to_reg(low, inst.operands[1], 1)
+            ssa_lowerer_emit_u32(low, 2657550336) // fmov d0, x0
+            ssa_lowerer_emit_u32(low, 2657550369) // fmov d1, x1
+            ssa_lowerer_emit_u32(low, 509681664)  // fcmp d0, d1
+            fpred_a = inst.extra_int
+            if fpred_a == CMP_EQ
+                ssa_lowerer_emit_u32(low, 2594117600) // cset x0, eq
+            elif fpred_a == CMP_NE
+                ssa_lowerer_emit_u32(low, 2594113504) // cset x0, ne
+            elif fpred_a == CMP_SLT
+                ssa_lowerer_emit_u32(low, 2594133984) // cset x0, mi (NaN-safe <)
+            elif fpred_a == CMP_SLE
+                ssa_lowerer_emit_u32(low, 2594146272) // cset x0, ls (NaN-safe <=)
+            elif fpred_a == CMP_SGT
+                ssa_lowerer_emit_u32(low, 2594166752) // cset x0, gt (NaN-safe >)
+            else
+                ssa_lowerer_emit_u32(low, 2594158560) // cset x0, ge (NaN-safe >=)
+            end
+            ssa_a64_store_reg_to_slot(low, 0, inst.result.id)
         end
         return 0
     end
@@ -2189,13 +2448,24 @@ fn ssa_lower_instruction_riscv64 low inst
     end
     if op == OP_COPY
         if inst.operands.len() >= 1 and inst.result != 0
-            dst_p = ssa_rv_find_phys_reg(low, inst.result.id)
-            if dst_p >= 0
-                ssa_rv_load_val_to_reg(low, inst.operands[0], dst_p)
+            if inst.result.vtype == "v4i64"
+                vs_or = ssa_lowerer_get_or_add_vslot(low, inst.operands[0].id)
+                vd_or = ssa_lowerer_get_or_add_vslot(low, inst.result.id)
+                ln_cr = 0
+                while ln_cr < 4
+                    ssa_rv_emit_load_slot(low, 10, vs_or - (ln_cr * 8))
+                    ssa_rv_emit_store_slot(low, 10, vd_or - (ln_cr * 8))
+                    ln_cr = ln_cr + 1
+                end
             else
-                sr = ssa_rv_resolve_val_reg(low, inst.operands[0], 10)
-                off_d = ssa_lowerer_get_or_add_slot(low, inst.result.id)
-                ssa_rv_emit_store_slot(low, sr, off_d)
+                dst_p = ssa_rv_find_phys_reg(low, inst.result.id)
+                if dst_p >= 0
+                    ssa_rv_load_val_to_reg(low, inst.operands[0], dst_p)
+                else
+                    sr = ssa_rv_resolve_val_reg(low, inst.operands[0], 10)
+                    off_d = ssa_lowerer_get_or_add_slot(low, inst.result.id)
+                    ssa_rv_emit_store_slot(low, sr, off_d)
+                end
             end
         end
         return 0
@@ -2204,6 +2474,72 @@ fn ssa_lower_instruction_riscv64 low inst
         if inst.operands.len() >= 2 and inst.result != 0
             is_u_rv = (inst.extra_int & INST_FLAG_UNSIGNED) != 0
             no_dz_rv = (inst.extra_int & INST_FLAG_NO_DIV0) != 0
+            val_b_rv = inst.operands[1]
+            did_fast_rv = 0
+            if (op == OP_DIV or op == OP_MOD) and val_b_rv != 0 and (val_b_rv.kind == VAL_KIND_CONST or val_b_rv.val_kind == VAL_KIND_CONST) and val_b_rv.vtype != "f64" and val_b_rv.const_val >= 1 and val_b_rv.const_val <= 4611686018427387903
+                cd_rv = val_b_rv.const_val
+                ssa_rv_load_val_to_reg(low, inst.operands[0], 10)
+                if cd_rv == 1
+                    if op == OP_MOD
+                        ssa_rv_i(low, 19, 10, 0, 0, 0) // li a0, 0
+                    end
+                    ssa_rv_store_reg_to_slot(low, 10, inst.result.id)
+                    did_fast_rv = 1
+                else
+                    p2k_rv = ssa_is_pow2_k(cd_rv)
+                    if p2k_rv >= 1
+                        if is_u_rv == 1
+                            if op == OP_DIV
+                                ssa_rv_i(low, 19, 10, 5, 10, p2k_rv) // srli a0, a0, k
+                            else
+                                ssa_rv_emit_li(low, 11, cd_rv - 1)
+                                ssa_rv_r(low, 51, 10, 7, 10, 11, 0) // and a0, a0, a1
+                            end
+                            ssa_rv_store_reg_to_slot(low, 10, inst.result.id)
+                        else
+                            ssa_rv_i(low, 19, 11, 5, 10, 1024 | 63) // srai a1, a0, 63
+                            ssa_rv_i(low, 19, 11, 5, 11, 64 - p2k_rv) // srli a1, a1, 64-k
+                            ssa_rv_r(low, 51, 11, 0, 10, 11, 0) // add a1, a0, a1
+                            ssa_rv_i(low, 19, 12, 5, 11, 1024 | p2k_rv) // srai a2, a1, k
+                            if op == OP_DIV
+                                ssa_rv_store_reg_to_slot(low, 12, inst.result.id)
+                            else
+                                ssa_rv_i(low, 19, 12, 1, 12, p2k_rv) // slli a2, a2, k
+                                ssa_rv_r(low, 51, 10, 0, 10, 12, 32) // sub a0, a0, a2
+                                ssa_rv_store_reg_to_slot(low, 10, inst.result.id)
+                            end
+                        end
+                        did_fast_rv = 1
+                    elif is_u_rv == 0
+                        mtup_r = ssa_signed_div_magic(cd_rv)
+                        mag_r = mtup_r[0]
+                        shm_r = mtup_r[1]
+                        addf_r = mtup_r[2]
+                        ssa_rv_emit_li(low, 11, mag_r)
+                        ssa_rv_r(low, 51, 12, 1, 10, 11, 1) // mulh a2, a0, a1
+                        if addf_r == 1
+                            ssa_rv_r(low, 51, 12, 0, 12, 10, 0) // add a2, a2, a0
+                        end
+                        if shm_r > 0
+                            ssa_rv_i(low, 19, 12, 5, 12, 1024 | shm_r) // srai a2, a2, sh
+                        end
+                        ssa_rv_i(low, 19, 13, 5, 10, 63) // srli a3, a0, 63
+                        ssa_rv_r(low, 51, 12, 0, 12, 13, 0) // add a2, a2, a3
+                        if op == OP_DIV
+                            ssa_rv_store_reg_to_slot(low, 12, inst.result.id)
+                        else
+                            ssa_rv_emit_li(low, 11, cd_rv)
+                            ssa_rv_r(low, 51, 12, 0, 12, 11, 1) // mul a2, a2, a1
+                            ssa_rv_r(low, 51, 10, 0, 10, 12, 32) // sub a0, a0, a2
+                            ssa_rv_store_reg_to_slot(low, 10, inst.result.id)
+                        end
+                        did_fast_rv = 1
+                    end
+                end
+            end
+            if did_fast_rv == 1
+                return 0
+            end
             if op == OP_DIV or op == OP_MOD
                 ssa_rv_load_val_to_reg(low, inst.operands[0], 10)
                 ssa_rv_load_val_to_reg(low, inst.operands[1], 11)
@@ -2566,6 +2902,136 @@ fn ssa_lower_instruction_riscv64 low inst
             ssa_rv_i(low, 19, 12, 1, 12, 3)                   // slli x12, x12, 3
             ssa_rv_r(low, 51, 11, 0, 11, 12, 0)               // add x11, x11, x12
             ssa_rv_s(low, 35, 3, 11, 13, 0)                   // sd x13, 0(x11)
+        end
+        return 0
+    end
+    if op == OP_SYSCALL
+        // LP64 Linux RISC-V syscall: operands[0]=nr (a7=x17), operands[1..6]=a0..a5 (x10..x15), ecall
+        n_sys_r = inst.operands.len()
+        if n_sys_r > 7 n_sys_r = 7 end
+        si_sr = n_sys_r - 1
+        while si_sr >= 1
+            ssa_rv_load_val_to_reg(low, inst.operands[si_sr], 9 + si_sr)
+            si_sr = si_sr - 1
+        end
+        if n_sys_r >= 1
+            ssa_rv_load_val_to_reg(low, inst.operands[0], 17) // a7 = syscall nr
+        end
+        ssa_lowerer_emit_u32(low, 115) // ecall (0x00000073)
+        if inst.result != 0
+            ssa_rv_store_reg_to_slot(low, 10, inst.result.id)
+        end
+        return 0
+    end
+    if op == OP_TABLE_COL_LOAD
+        if inst.operands.len() >= 2 and inst.result != 0
+            ssa_rv_load_val_to_reg(low, inst.operands[0], 7)  // t2 = tbl
+            ssa_rv_load_val_to_reg(low, inst.operands[1], 11) // a1 = row idx
+            tc_or = inst.extra_int
+            if tc_or >= (0 - 2048) and tc_or <= 2047
+                ssa_rv_i(low, 3, 12, 3, 7, tc_or)
+            else
+                ssa_rv_emit_li(low, 12, tc_or)
+                ssa_rv_r(low, 51, 12, 0, 7, 12, 0)
+                ssa_rv_i(low, 3, 12, 3, 12, 0)
+            end
+            ssa_rv_i(low, 19, 11, 1, 11, 3)     // slli a1, a1, 3
+            ssa_rv_r(low, 51, 12, 0, 12, 11, 0) // add a2, a2, a1
+            ssa_rv_i(low, 3, 10, 3, 12, 0)      // ld a0, 0(a2)
+            ssa_rv_store_reg_to_slot(low, 10, inst.result.id)
+        end
+        return 0
+    end
+    if op == OP_TABLE_COL_STORE
+        if inst.operands.len() >= 3
+            ssa_rv_load_val_to_reg(low, inst.operands[0], 7)  // t2 = tbl
+            ssa_rv_load_val_to_reg(low, inst.operands[1], 11) // a1 = row idx
+            ssa_rv_load_val_to_reg(low, inst.operands[2], 13) // a3 = val
+            tc_or2 = inst.extra_int
+            if tc_or2 >= (0 - 2048) and tc_or2 <= 2047
+                ssa_rv_i(low, 3, 12, 3, 7, tc_or2)
+            else
+                ssa_rv_emit_li(low, 12, tc_or2)
+                ssa_rv_r(low, 51, 12, 0, 7, 12, 0)
+                ssa_rv_i(low, 3, 12, 3, 12, 0)
+            end
+            ssa_rv_i(low, 19, 11, 1, 11, 3)     // slli a1, a1, 3
+            ssa_rv_r(low, 51, 12, 0, 12, 11, 0) // add a2, a2, a1
+            ssa_rv_s(low, 35, 3, 12, 13, 0)     // sd a3, 0(a2)
+        end
+        return 0
+    end
+    if op == OP_VSPLAT
+        if inst.operands.len() >= 1 and inst.result != 0
+            ssa_rv_load_val_to_reg(low, inst.operands[0], 10)
+            vd_sr = ssa_lowerer_get_or_add_vslot(low, inst.result.id)
+            ln_sr = 0
+            while ln_sr < 4
+                ssa_rv_emit_store_slot(low, 10, vd_sr - (ln_sr * 8))
+                ln_sr = ln_sr + 1
+            end
+        end
+        return 0
+    end
+    if op == OP_VLOAD
+        if inst.operands.len() >= 1 and inst.result != 0
+            ssa_rv_load_val_to_reg(low, inst.operands[0], 7) // t2 = base ptr
+            vd_vlr = ssa_lowerer_get_or_add_vslot(low, inst.result.id)
+            ln_vlr = 0
+            while ln_vlr < 4
+                ssa_rv_i(low, 3, 10, 3, 7, ln_vlr * 8) // ld a0, (ln*8)(t2)
+                ssa_rv_emit_store_slot(low, 10, vd_vlr - (ln_vlr * 8))
+                ln_vlr = ln_vlr + 1
+            end
+        end
+        return 0
+    end
+    if op == OP_VSTORE
+        if inst.operands.len() >= 2
+            ssa_rv_load_val_to_reg(low, inst.operands[0], 7) // t2 = base ptr
+            vs_vr = ssa_lowerer_get_or_add_vslot(low, inst.operands[1].id)
+            ln_str = 0
+            while ln_str < 4
+                ssa_rv_emit_load_slot(low, 10, vs_vr - (ln_str * 8))
+                ssa_rv_s(low, 35, 3, 7, 10, ln_str * 8) // sd a0, (ln*8)(t2)
+                ln_str = ln_str + 1
+            end
+        end
+        return 0
+    end
+    if op == OP_VADD or op == OP_VSUB or op == OP_VMUL
+        if inst.operands.len() >= 2 and inst.result != 0
+            sa_vr = ssa_lowerer_get_or_add_vslot(low, inst.operands[0].id)
+            sb_vr = ssa_lowerer_get_or_add_vslot(low, inst.operands[1].id)
+            sd_vr = ssa_lowerer_get_or_add_vslot(low, inst.result.id)
+            ln_vr = 0
+            while ln_vr < 4
+                ssa_rv_emit_load_slot(low, 10, sa_vr - (ln_vr * 8))
+                ssa_rv_emit_load_slot(low, 11, sb_vr - (ln_vr * 8))
+                if op == OP_VADD
+                    ssa_rv_r(low, 51, 10, 0, 10, 11, 0)  // add a0, a0, a1
+                elif op == OP_VSUB
+                    ssa_rv_r(low, 51, 10, 0, 10, 11, 32) // sub a0, a0, a1
+                else
+                    ssa_rv_r(low, 51, 10, 0, 10, 11, 1)  // mul a0, a0, a1
+                end
+                ssa_rv_emit_store_slot(low, 10, sd_vr - (ln_vr * 8))
+                ln_vr = ln_vr + 1
+            end
+        end
+        return 0
+    end
+    if op == OP_VREDUCE_ADD
+        if inst.operands.len() >= 1 and inst.result != 0
+            sr_vr = ssa_lowerer_get_or_add_vslot(low, inst.operands[0].id)
+            ssa_rv_emit_load_slot(low, 10, sr_vr)
+            ln_rr = 1
+            while ln_rr < 4
+                ssa_rv_emit_load_slot(low, 11, sr_vr - (ln_rr * 8))
+                ssa_rv_r(low, 51, 10, 0, 10, 11, 0) // add a0, a0, a1
+                ln_rr = ln_rr + 1
+            end
+            ssa_rv_store_reg_to_slot(low, 10, inst.result.id)
         end
         return 0
     end
@@ -2990,7 +3456,7 @@ fn ssa_lower_function_ra low fn_obj mod_fn_set ra_res
     // ── ARM64 (AAPCS64) Native SSA CFG Lowering (up to 16 params/args!) ─────
     if low.low_target_arch == TARGET_ID_ARM64()
         fn_elig_a = fn_obj.is_ssa_native_ready
-        if param_count > 16 or frame_size > 60000 or fn_obj.return_type == "str" or fn_obj.return_type == "string" or fn_obj.return_type == "f64" or fn_obj.return_type == "float"
+        if param_count > 16 or frame_size > 60000 or fn_obj.return_type == "str" or fn_obj.return_type == "string"
             fn_elig_a = 0
         end
         if fn_elig_a == 1
@@ -3002,7 +3468,11 @@ fn ssa_lower_function_ra low fn_obj mod_fn_set ra_res
                     ei = ebb.instructions[eii]
                     if ei.is_dead == 0
                         eop = ei.op
-                        if eop != OP_NOP and eop != OP_ALLOCA and eop != OP_STORE and eop != OP_LOAD and eop != OP_COPY and eop != OP_ADD and eop != OP_SUB and eop != OP_MUL and eop != OP_DIV and eop != OP_MOD and eop != OP_AND and eop != OP_OR and eop != OP_XOR and eop != OP_SHL and eop != OP_SHR and eop != OP_NEG and eop != OP_CMP and eop != OP_JMP and eop != OP_BR and eop != OP_RET and eop != OP_CALL and eop != OP_FIELD_LOAD and eop != OP_FIELD_STORE and eop != OP_POOL_GET and eop != OP_POOL_SET and eop != OP_LIST_GET_UNCHECKED and eop != OP_LIST_SET_UNCHECKED and eop != OP_TABLE_COL_LOAD and eop != OP_TABLE_COL_STORE and eop != OP_VSPLAT and eop != OP_VLOAD and eop != OP_VSTORE and eop != OP_VADD and eop != OP_VSUB and eop != OP_VMUL and eop != OP_VREDUCE_ADD
+                        if eop != OP_NOP and eop != OP_ALLOCA and eop != OP_STORE and eop != OP_LOAD and eop != OP_COPY and eop != OP_ADD and eop != OP_SUB and eop != OP_MUL and eop != OP_DIV and eop != OP_MOD and eop != OP_AND and eop != OP_OR and eop != OP_XOR and eop != OP_SHL and eop != OP_SHR and eop != OP_NEG and eop != OP_CMP and eop != OP_FADD and eop != OP_FSUB and eop != OP_FMUL and eop != OP_FDIV and eop != OP_FCMP and eop != OP_I2F and eop != OP_FNEG and eop != OP_JMP and eop != OP_BR and eop != OP_RET and eop != OP_CALL and eop != OP_FIELD_LOAD and eop != OP_FIELD_STORE and eop != OP_POOL_GET and eop != OP_POOL_SET and eop != OP_LIST_GET_UNCHECKED and eop != OP_LIST_SET_UNCHECKED and eop != OP_TABLE_COL_LOAD and eop != OP_TABLE_COL_STORE and eop != OP_VSPLAT and eop != OP_VLOAD and eop != OP_VSTORE and eop != OP_VADD and eop != OP_VSUB and eop != OP_VMUL and eop != OP_VREDUCE_ADD
+                            fn_elig_a = 0
+                            break
+                        end
+                        if (eop == OP_VADD or eop == OP_VSUB or eop == OP_VMUL or eop == OP_VREDUCE_ADD) and ei.result != 0 and ei.result.vtype == "v4f64"
                             fn_elig_a = 0
                             break
                         end
@@ -3017,7 +3487,7 @@ fn ssa_lower_function_ra low fn_obj mod_fn_set ra_res
                                 fn_elig_a = 0
                                 break
                             end
-                            if ei.result != 0 and (ei.result.vtype == "str" or ei.result.vtype == "f64")
+                            if ei.result != 0 and ei.result.vtype == "str"
                                 fn_elig_a = 0
                                 break
                             end
@@ -3113,7 +3583,15 @@ fn ssa_lower_function_ra low fn_obj mod_fn_set ra_res
         low.low_patches = list()
         push(low.low_fn_sizes, buf_len(low.low_code) - fn_start_off)
         push(low.low_fn_eligible, fn_elig_a)
-        push(low.low_fn_ret_types, "int")
+        rt_out_a = "int"
+        if fn_obj.return_type == "f64" or fn_obj.return_type == "float"
+            rt_out_a = "float"
+        elif fn_obj.return_type == "str" or fn_obj.return_type == "string"
+            rt_out_a = "string"
+        elif fn_obj.return_type != "" and fn_obj.return_type != "i64" and fn_obj.return_type != "int"
+            rt_out_a = fn_obj.return_type
+        end
+        push(low.low_fn_ret_types, rt_out_a)
         push(low.low_fn_locals, 0)
         return 0
     end
@@ -3133,9 +3611,15 @@ fn ssa_lower_function_ra low fn_obj mod_fn_set ra_res
                     ei = ebb.instructions[eii]
                     if ei.is_dead == 0
                         eop = ei.op
-                        if eop != OP_NOP and eop != OP_ALLOCA and eop != OP_STORE and eop != OP_LOAD and eop != OP_COPY and eop != OP_ADD and eop != OP_SUB and eop != OP_MUL and eop != OP_DIV and eop != OP_MOD and eop != OP_AND and eop != OP_OR and eop != OP_XOR and eop != OP_SHL and eop != OP_SHR and eop != OP_NEG and eop != OP_CMP and eop != OP_JMP and eop != OP_BR and eop != OP_RET and eop != OP_CALL and eop != OP_FIELD_LOAD and eop != OP_FIELD_STORE and eop != OP_POOL_GET and eop != OP_POOL_SET and eop != OP_LIST_GET_UNCHECKED and eop != OP_LIST_SET_UNCHECKED
+                        if eop != OP_NOP and eop != OP_ALLOCA and eop != OP_STORE and eop != OP_LOAD and eop != OP_COPY and eop != OP_ADD and eop != OP_SUB and eop != OP_MUL and eop != OP_DIV and eop != OP_MOD and eop != OP_AND and eop != OP_OR and eop != OP_XOR and eop != OP_SHL and eop != OP_SHR and eop != OP_NEG and eop != OP_CMP and eop != OP_JMP and eop != OP_BR and eop != OP_RET and eop != OP_CALL and eop != OP_FIELD_LOAD and eop != OP_FIELD_STORE and eop != OP_POOL_GET and eop != OP_POOL_SET and eop != OP_LIST_GET_UNCHECKED and eop != OP_LIST_SET_UNCHECKED and eop != OP_SYSCALL and eop != OP_TABLE_COL_LOAD and eop != OP_TABLE_COL_STORE and eop != OP_VSPLAT and eop != OP_VLOAD and eop != OP_VSTORE and eop != OP_VADD and eop != OP_VSUB and eop != OP_VMUL and eop != OP_VREDUCE_ADD
                             fn_elig_r = 0
                             break
+                        end
+                        if (eop == OP_VSPLAT or eop == OP_VLOAD or eop == OP_VSTORE or eop == OP_VADD or eop == OP_VSUB or eop == OP_VMUL or eop == OP_VREDUCE_ADD)
+                            if (ei.result != 0 and ei.result.vtype == "v4f64") or (ei.operands.len() > 0 and ei.operands[0] != 0 and ei.operands[0].vtype == "v4f64")
+                                fn_elig_r = 0
+                                break
+                            end
                         end
                         if eop == OP_FIELD_LOAD or eop == OP_FIELD_STORE
                             if ei.extra_int < 0 or (ei.extra_int % 8) != 0 or ei.extra_int >= 2048
@@ -3272,7 +3756,11 @@ fn ssa_lower_function_ra low fn_obj mod_fn_set ra_res
                     ei_w = ebb_w.instructions[eii_w]
                     if ei_w.is_dead == 0
                         wop_v = ei_w.op
-                        if wop_v != OP_NOP and wop_v != OP_ALLOCA and wop_v != OP_STORE and wop_v != OP_LOAD and wop_v != OP_COPY and wop_v != OP_ADD and wop_v != OP_SUB and wop_v != OP_MUL and wop_v != OP_DIV and wop_v != OP_MOD and wop_v != OP_AND and wop_v != OP_OR and wop_v != OP_XOR and wop_v != OP_SHL and wop_v != OP_SHR and wop_v != OP_NEG and wop_v != OP_CMP and wop_v != OP_JMP and wop_v != OP_BR and wop_v != OP_RET and wop_v != OP_CALL
+                        if wop_v != OP_NOP and wop_v != OP_ALLOCA and wop_v != OP_STORE and wop_v != OP_LOAD and wop_v != OP_COPY and wop_v != OP_ADD and wop_v != OP_SUB and wop_v != OP_MUL and wop_v != OP_DIV and wop_v != OP_MOD and wop_v != OP_AND and wop_v != OP_OR and wop_v != OP_XOR and wop_v != OP_SHL and wop_v != OP_SHR and wop_v != OP_NEG and wop_v != OP_CMP and wop_v != OP_FADD and wop_v != OP_FSUB and wop_v != OP_FMUL and wop_v != OP_FDIV and wop_v != OP_FCMP and wop_v != OP_I2F and wop_v != OP_FNEG and wop_v != OP_JMP and wop_v != OP_BR and wop_v != OP_RET and wop_v != OP_CALL
+                            fn_elig_w = 0
+                            break
+                        end
+                        if (wop_v == OP_COPY or wop_v == OP_LOAD or wop_v == OP_STORE) and ei_w.result != 0 and (ei_w.result.vtype == "v4i64" or ei_w.result.vtype == "v4f64")
                             fn_elig_w = 0
                             break
                         end
@@ -3472,6 +3960,46 @@ fn ssa_lower_function_ra low fn_obj mod_fn_set ra_res
                             ssa_lowerer_emit_byte(low, 0)
                             ssa_wasm_emit_val(low, iw.operands[0])
                             ssa_lowerer_emit_byte(low, 125) // i64.sub
+                            ssa_lowerer_emit_byte(low, 33)
+                            ssa_wasm_emit_uleb(low, ssa_wasm_slot_idx(low, iw.result.id))
+                        elif wop == OP_FNEG and iw.operands.len() >= 1 and iw.result != 0
+                            ssa_wasm_emit_val(low, iw.operands[0])
+                            ssa_lowerer_emit_byte(low, 191) // f64.reinterpret_i64 (0xBF)
+                            ssa_lowerer_emit_byte(low, 154) // f64.neg (0x9A)
+                            ssa_lowerer_emit_byte(low, 189) // i64.reinterpret_f64 (0xBD)
+                            ssa_lowerer_emit_byte(low, 33)
+                            ssa_wasm_emit_uleb(low, ssa_wasm_slot_idx(low, iw.result.id))
+                        elif wop == OP_I2F and iw.operands.len() >= 1 and iw.result != 0
+                            ssa_wasm_emit_val(low, iw.operands[0])
+                            ssa_lowerer_emit_byte(low, 185) // f64.convert_i64_s (0xB9)
+                            ssa_lowerer_emit_byte(low, 189) // i64.reinterpret_f64 (0xBD)
+                            ssa_lowerer_emit_byte(low, 33)
+                            ssa_wasm_emit_uleb(low, ssa_wasm_slot_idx(low, iw.result.id))
+                        elif (wop == OP_FADD or wop == OP_FSUB or wop == OP_FMUL or wop == OP_FDIV) and iw.operands.len() >= 2 and iw.result != 0
+                            ssa_wasm_emit_val(low, iw.operands[0])
+                            ssa_lowerer_emit_byte(low, 191) // f64.reinterpret_i64
+                            ssa_wasm_emit_val(low, iw.operands[1])
+                            ssa_lowerer_emit_byte(low, 191) // f64.reinterpret_i64
+                            if wop == OP_FADD ssa_lowerer_emit_byte(low, 160)     // f64.add (0xA0)
+                            elif wop == OP_FSUB ssa_lowerer_emit_byte(low, 161)   // f64.sub (0xA1)
+                            elif wop == OP_FMUL ssa_lowerer_emit_byte(low, 162)   // f64.mul (0xA2)
+                            else ssa_lowerer_emit_byte(low, 163) end              // f64.div (0xA3)
+                            ssa_lowerer_emit_byte(low, 189) // i64.reinterpret_f64
+                            ssa_lowerer_emit_byte(low, 33)
+                            ssa_wasm_emit_uleb(low, ssa_wasm_slot_idx(low, iw.result.id))
+                        elif wop == OP_FCMP and iw.operands.len() >= 2 and iw.result != 0
+                            ssa_wasm_emit_val(low, iw.operands[0])
+                            ssa_lowerer_emit_byte(low, 191) // f64.reinterpret_i64
+                            ssa_wasm_emit_val(low, iw.operands[1])
+                            ssa_lowerer_emit_byte(low, 191) // f64.reinterpret_i64
+                            fwp = iw.extra_int
+                            if fwp == CMP_EQ ssa_lowerer_emit_byte(low, 97)       // f64.eq (0x61)
+                            elif fwp == CMP_NE ssa_lowerer_emit_byte(low, 98)     // f64.ne (0x62)
+                            elif fwp == CMP_SLT ssa_lowerer_emit_byte(low, 99)    // f64.lt (0x63)
+                            elif fwp == CMP_SGT ssa_lowerer_emit_byte(low, 100)   // f64.gt (0x64)
+                            elif fwp == CMP_SLE ssa_lowerer_emit_byte(low, 101)   // f64.le (0x65)
+                            else ssa_lowerer_emit_byte(low, 102) end              // f64.ge (0x66)
+                            ssa_lowerer_emit_byte(low, 173) // i64.extend_i32_u (0xAD)
                             ssa_lowerer_emit_byte(low, 33)
                             ssa_wasm_emit_uleb(low, ssa_wasm_slot_idx(low, iw.result.id))
                         elif wop == OP_CALL
