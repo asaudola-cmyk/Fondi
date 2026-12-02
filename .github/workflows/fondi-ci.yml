@@ -127,7 +127,8 @@ jobs:
           ./bin/fondic --shared /tmp/ci_so.fd -o /tmp/ci_so.so
           test "$(readelf -l /tmp/ci_so.so | grep -c RWE || true)" = "0"
           ./bin/fondic -g examples/01_hello_bilingual.fd -o /tmp/ci_dw
-          readelf -wi /tmp/ci_dw | grep -q "DWARF Version:.*5"
+          readelf -wi /tmp/ci_dw | grep -q "Version:.*5"
+          readelf -wl /tmp/ci_dw | grep -q "DWARF Version:.*5"
           readelf -wi /tmp/ci_dw | grep -q "DW_UT_compile"
           readelf --debug-dump=decodedline /tmp/ci_dw | grep -q "01_hello_bilingual.fd"
           readelf --debug-dump=info /tmp/ci_dw | grep -q "DW_TAG_subprogram"
