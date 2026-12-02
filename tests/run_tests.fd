@@ -43,9 +43,9 @@ fn spawn_process cmd_path arg1 arg2
         syscall(59, cmd_path, argv, env, 0, 0, 0)
         syscall(60, 127, 0, 0, 0, 0, 0)
 
-    // WHY: Use WNOHANG polling loop with sys_nanosleep and 60-second timeout.
-    // Prevents cloud CI runner VM vCPU throttling from prematurely killing large 235k-token compiler tests.
-    timeout_ms = 60000
+    // WHY: Use WNOHANG polling loop with sys_nanosleep and 180-second timeout.
+    // Prevents cloud CI runner VM vCPU throttling from prematurely killing large 818k-token self-compilation tests.
+    timeout_ms = 180000
     elapsed_ms = 0
     ts = syscall(9, 0, 16, 3, 34, -1, 0)
     mem_word_write(ts, 0, 0)
@@ -62,7 +62,7 @@ fn spawn_process cmd_path arg1 arg2
     syscall(11, ts, 16, 0, 0, 0, 0)
 
     if w_res == 0
-        // Process exceeded 60-second execution budget! Kill with SIGKILL (syscall 62, signal 9)
+        // Process exceeded 180-second execution budget! Kill with SIGKILL (syscall 62, signal 9)
         syscall(62, pid, 9, 0, 0, 0, 0)
         syscall(61, pid, st, 0, 0, 0, 0) // Reap child zombie
         raw_status = 9 // SIGKILL exit marker
