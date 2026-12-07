@@ -67,6 +67,7 @@ struct SsaLowerer
     low_used_callee // list of callee-saved hw regs ({3,12,13,14,15}) used in active function
     low_frame_patch // byte offset of prologue `sub rsp, imm32` for exact spilled-only frame backpatch
     low_only_eligible // 1 in pipeline mode: skip emitting dead bytes for ineligible functions
+    low_used_ymm    // 1 if active function uses AVX2 ymm regs; hoists vzeroupper to CALL/epilogue!
     low_patches     // list of intra-function SsaJumpPatch structs
     low_call_patches // list of inter-function OP_CALL / runtime helper SsaJumpPatch structs
     low_str_relocs  // list of [code_offset, rodata_offset] pairs for OP_STR_LIT
@@ -95,6 +96,7 @@ fn ssa_lowerer_new target_arch
     low.low_used_callee = list()
     low.low_frame_patch = 0 - 1
     low.low_only_eligible = 0
+    low.low_used_ymm = 0
     low.low_patches = list()
     low.low_call_patches = list()
     low.low_str_relocs = list()
@@ -425,8 +427,11 @@ fn ssa_lower_x86_prologue low frame_size
 end
 
 fn ssa_lower_x86_epilogue low
-    // WHY: Restores saved callee-saved regs (if any) and tears down frame (`leave; ret` = 2B when leaf).
+    // WHY: Restores saved callee-saved regs (if any), hoists vzeroupper if YMM used, and tears down frame.
     code = low.low_code
+    if low.low_used_ymm == 1
+        ssa_lowerer_emit_bytes(low, [197, 248, 119]) // vzeroupper hoisted to exit
+    end
     n_c = 0
     if low.low_used_callee != 0 n_c = low.low_used_callee.len() end
     if n_c == 0
@@ -562,6 +567,81 @@ fn ssa_lower_instruction_x86 low inst
         if inst.operands.len() >= 2 and inst.result != 0
             val_a = inst.operands[0]
             val_b = inst.operands[1]
+
+            // Fast GCC -O3 path 1: Direct 2-address reg-imm / reg-reg ALU when result lives in a physical reg
+            dst_r_alu = ssa_x86_find_phys_reg(low, inst.result.id)
+            if dst_r_alu >= 0 and (op == OP_ADD or op == OP_SUB or op == OP_AND or op == OP_OR or op == OP_XOR)
+                op_rr = 1
+                imm_ext = 0
+                if op == OP_OR
+                    op_rr = 9
+                    imm_ext = 1
+                elif op == OP_AND
+                    op_rr = 33
+                    imm_ext = 4
+                elif op == OP_SUB
+                    op_rr = 41
+                    imm_ext = 5
+                elif op == OP_XOR
+                    op_rr = 49
+                    imm_ext = 6
+                end
+                is_imm32_b = 0
+                if val_b != 0 and (val_b.kind == VAL_KIND_CONST or val_b.val_kind == VAL_KIND_CONST) and val_b.vtype != "f64" and val_b.const_val >= (0 - 2147483648) and val_b.const_val <= 2147483647
+                    is_imm32_b = 1
+                end
+                if is_imm32_b == 1
+                    ssa_lower_x86_load_val_to_reg(low, val_a, dst_r_alu)
+                    iv_b = val_b.const_val
+                    rex_a = 72
+                    if dst_r_alu >= 8 rex_a = 73 end
+                    if iv_b >= (0 - 128) and iv_b <= 127
+                        ssa_lowerer_emit_bytes(low, [rex_a, 131, 192 | (imm_ext << 3) | (dst_r_alu & 7), iv_b & 255])
+                    else
+                        ssa_lowerer_emit_bytes(low, [rex_a, 129, 192 | (imm_ext << 3) | (dst_r_alu & 7)])
+                        ssa_lowerer_emit_u32(low, iv_b)
+                    end
+                    return 0
+                end
+                b_reg_a = 0 - 1
+                if val_b != 0 and val_b.kind != VAL_KIND_CONST and val_b.val_kind != VAL_KIND_CONST
+                    b_reg_a = ssa_x86_find_phys_reg(low, val_b.id)
+                end
+                if b_reg_a >= 0 and b_reg_a != dst_r_alu
+                    ssa_lower_x86_load_val_to_reg(low, val_a, dst_r_alu)
+                    rex_rr = 72
+                    if b_reg_a >= 8 rex_rr = rex_rr + 4 end
+                    if dst_r_alu >= 8 rex_rr = rex_rr + 1 end
+                    ssa_lowerer_emit_bytes(low, [rex_rr, op_rr, 192 | ((b_reg_a & 7) << 3) | (dst_r_alu & 7)])
+                else
+                    // Load val_b into rcx (disjoint from alloc pool) BEFORE val_a -> dst_r_alu so aliasing dst_r_alu == val_b never clobbers!
+                    ssa_lower_x86_load_val_to_reg(low, val_b, 1)
+                    ssa_lower_x86_load_val_to_reg(low, val_a, dst_r_alu)
+                    rex_rcx = 72
+                    if dst_r_alu >= 8 rex_rcx = 73 end
+                    ssa_lowerer_emit_bytes(low, [rex_rcx, op_rr, 192 | (1 << 3) | (dst_r_alu & 7)])
+                end
+                return 0
+            end
+            if dst_r_alu >= 0 and (op == OP_SHL or op == OP_SHR) and val_b != 0 and (val_b.kind == VAL_KIND_CONST or val_b.val_kind == VAL_KIND_CONST) and val_b.vtype != "f64" and val_b.const_val >= 0 and val_b.const_val < 64
+                ssa_lower_x86_load_val_to_reg(low, val_a, dst_r_alu)
+                sh_imm = val_b.const_val
+                if sh_imm > 0
+                    sh_mod = 224
+                    if op == OP_SHR
+                        if (inst.extra_int & INST_FLAG_UNSIGNED) != 0
+                            sh_mod = 232
+                        else
+                            sh_mod = 248
+                        end
+                    end
+                    rex_sh = 72
+                    if dst_r_alu >= 8 rex_sh = 73 end
+                    ssa_lowerer_emit_bytes(low, [rex_sh, 193, sh_mod | (dst_r_alu & 7), sh_imm])
+                end
+                return 0
+            end
+
             // Direct load to rax & rcx: ZERO push/pop and ZERO mov rcx, rax!
             ssa_lower_x86_load_val_to_reg(low, val_a, 0)
             is_const_dm = 0
@@ -600,6 +680,7 @@ fn ssa_lower_instruction_x86 low inst
                 ssa_lowerer_emit_byte(low, 193)
             elif op == OP_DIV or op == OP_MOD
                 is_udiv = (inst.extra_int & INST_FLAG_UNSIGNED) != 0
+                is_nonneg_dm = (inst.extra_int & INST_FLAG_NONNEG) != 0
                 no_dz = (inst.extra_int & INST_FLAG_NO_DIV0) != 0
                 did_fast_dm = 0
                 if is_const_dm == 1
@@ -612,7 +693,7 @@ fn ssa_lower_instruction_x86 low inst
                     else
                         p2k = ssa_is_pow2_k(cd)
                         if p2k >= 1
-                            if is_udiv == 1
+                            if is_udiv == 1 or is_nonneg_dm == 1
                                 if op == OP_DIV
                                     ssa_lowerer_emit_bytes(low, [72, 193, 232, p2k]) // shr rax, k
                                 else
@@ -648,7 +729,9 @@ fn ssa_lower_instruction_x86 low inst
                             if sh_m > 0
                                 ssa_lowerer_emit_bytes(low, [72, 193, 250, sh_m]) // sar rdx, sh_m
                             end
-                            ssa_lowerer_emit_bytes(low, [76, 137, 192, 72, 193, 232, 63, 72, 1, 194]) // mov rax, r8; shr rax, 63; add rdx, rax
+                            if is_nonneg_dm == 0
+                                ssa_lowerer_emit_bytes(low, [76, 137, 192, 72, 193, 232, 63, 72, 1, 194]) // mov rax, r8; shr rax, 63; add rdx, rax
+                            end
                             if op == OP_DIV
                                 ssa_lowerer_emit_bytes(low, [72, 137, 208]) // mov rax, rdx
                             else
@@ -1115,7 +1198,10 @@ fn ssa_lower_instruction_x86 low inst
             end
             arg_i = arg_i + 1
         end
-        // Emit call rel32 (0xE8, disp32)
+        // Emit vzeroupper before external/user call if AVX2 YMM used, then call rel32 (0xE8, disp32)
+        if low.low_used_ymm == 1
+            ssa_lowerer_emit_bytes(low, [197, 248, 119])
+        end
         ssa_lowerer_emit_byte(low, 232)
         patch_call = low.low_code.len()
         ssa_lowerer_emit_u32(low, 0)
@@ -1141,7 +1227,7 @@ fn ssa_lower_instruction_x86 low inst
                 vd_off = ssa_lowerer_get_or_add_vslot(low, inst.result.id)
                 ssa_x86_emit_vec_mov(low, 1, 0, vs_off, 0)
                 ssa_x86_emit_vec_mov(low, 0, 0, vd_off, 0)
-                ssa_lowerer_emit_bytes(low, [197, 248, 119]) // vzeroupper
+                low.low_used_ymm = 1
             else
                 dst_r = ssa_x86_find_phys_reg(low, inst.result.id)
                 if dst_r >= 0
@@ -1352,7 +1438,7 @@ fn ssa_lower_instruction_x86 low inst
             ssa_lowerer_emit_bytes(low, [196, 225, 249, 110, 192, 196, 226, 125, 89, 192])
             vd_sp = ssa_lowerer_get_or_add_vslot(low, inst.result.id)
             ssa_x86_emit_vec_mov(low, 0, 0, vd_sp, 0)
-            ssa_lowerer_emit_bytes(low, [197, 248, 119]) // vzeroupper
+            low.low_used_ymm = 1
         end
         return 0
     end
@@ -1363,7 +1449,7 @@ fn ssa_lower_instruction_x86 low inst
             ssa_lowerer_emit_bytes(low, [197, 254, 111, 0]) // vmovdqu ymm0, [rax]
             vd_vl = ssa_lowerer_get_or_add_vslot(low, inst.result.id)
             ssa_x86_emit_vec_mov(low, 0, 0, vd_vl, 0)
-            ssa_lowerer_emit_bytes(low, [197, 248, 119]) // vzeroupper
+            low.low_used_ymm = 1
         end
         return 0
     end
@@ -1373,7 +1459,8 @@ fn ssa_lower_instruction_x86 low inst
             vs_st = ssa_lowerer_get_or_add_vslot(low, inst.operands[1].id)
             ssa_x86_emit_vec_mov(low, 1, 0, vs_st, 0)
             ssa_lower_x86_load_val_to_rax(low, inst.operands[0])
-            ssa_lowerer_emit_bytes(low, [197, 254, 127, 0, 197, 248, 119]) // vmovdqu [rax], ymm0; vzeroupper
+            ssa_lowerer_emit_bytes(low, [197, 254, 127, 0]) // vmovdqu [rax], ymm0
+            low.low_used_ymm = 1
         end
         return 0
     end
@@ -1413,7 +1500,7 @@ fn ssa_lower_instruction_x86 low inst
                     ssa_lowerer_emit_bytes(low, [197, 253, 89, 193])      // vmulpd ymm0, ymm0, ymm1
                 end
                 ssa_x86_emit_vec_mov(low, 0, 0, sd_v, 0)
-                ssa_lowerer_emit_bytes(low, [197, 248, 119]) // vzeroupper
+                low.low_used_ymm = 1
             end
         end
         return 0
@@ -1424,12 +1511,13 @@ fn ssa_lower_instruction_x86 low inst
             sv_r = ssa_lowerer_get_or_add_vslot(low, inst.operands[0].id)
             ssa_x86_emit_vec_mov(low, 1, 0, sv_r, 0)
             if inst.operands[0].vtype == "v4f64"
-                // vextractf128 xmm1,ymm0,1; vaddpd xmm0,xmm0,xmm1; vunpckhpd xmm1,xmm0,xmm0; vaddsd xmm0,xmm0,xmm1; vmovq rax,xmm0; vzeroupper
-                ssa_lowerer_emit_bytes(low, [196, 227, 125, 25, 193, 1, 197, 249, 88, 193, 197, 249, 21, 200, 197, 251, 88, 193, 196, 225, 249, 126, 192, 197, 248, 119])
+                // vextractf128 xmm1,ymm0,1; vaddpd xmm0,xmm0,xmm1; vunpckhpd xmm1,xmm0,xmm0; vaddsd xmm0,xmm0,xmm1; vmovq rax,xmm0
+                ssa_lowerer_emit_bytes(low, [196, 227, 125, 25, 193, 1, 197, 249, 88, 193, 197, 249, 21, 200, 197, 251, 88, 193, 196, 225, 249, 126, 192])
             else
-                // vextracti128 xmm1,ymm0,1; vpaddq xmm0,xmm0,xmm1; vpsrldq xmm1,xmm0,8; vpaddq xmm0,xmm0,xmm1; vmovq rax,xmm0; vzeroupper
-                ssa_lowerer_emit_bytes(low, [196, 227, 125, 57, 193, 1, 197, 249, 212, 193, 197, 241, 115, 216, 8, 197, 249, 212, 193, 196, 225, 249, 126, 192, 197, 248, 119])
+                // vextracti128 xmm1,ymm0,1; vpaddq xmm0,xmm0,xmm1; vpsrldq xmm1,xmm0,8; vpaddq xmm0,xmm0,xmm1; vmovq rax,xmm0
+                ssa_lowerer_emit_bytes(low, [196, 227, 125, 57, 193, 1, 197, 249, 212, 193, 197, 241, 115, 216, 8, 197, 249, 212, 193, 196, 225, 249, 126, 192])
             end
+            low.low_used_ymm = 1
             ssa_lower_x86_store_rax_to_slot(low, inst.result.id)
         end
         return 0
@@ -3435,6 +3523,7 @@ fn ssa_lower_function_ra low fn_obj mod_fn_set ra_res
     low.low_slot_map = dict()
     low.low_reg_map = 0
     low.low_used_callee = list()
+    low.low_used_ymm = 0
     low.low_frame_patch = 0 - 1
     low.low_cur_offset = 8
     low.low_blocks = list()
@@ -4187,22 +4276,174 @@ fn ssa_lower_function_ra low fn_obj mod_fn_set ra_res
         pi_arg = pi_arg + 1
     end
 
-    // 3. Lower each basic block sequentially
+    // 3. Pre-scan SSA value use counts for OP_CMP+OP_BR macro-fusion & lower each basic block sequentially
+    use_counts = dict()
+    ubi = 0
+    while ubi < fn_obj.blocks.len()
+        ubb = fn_obj.blocks[ubi]
+        uii = 0
+        while uii < ubb.instructions.len()
+            uinst = ubb.instructions[uii]
+            if uinst.is_dead == 0 and uinst.operands != 0
+                uoi = 0
+                while uoi < uinst.operands.len()
+                    uop = uinst.operands[uoi]
+                    if uop != 0 and uop.kind != VAL_KIND_CONST and uop.val_kind != VAL_KIND_CONST and uop.id != ""
+                        if has_key(use_counts, uop.id) == 1
+                            use_counts[uop.id] = use_counts[uop.id] + 1
+                        else
+                            use_counts[uop.id] = 1
+                        end
+                    end
+                    uoi = uoi + 1
+                end
+            end
+            uii = uii + 1
+        end
+        ubi = ubi + 1
+    end
+
     bi = 0
     while bi < fn_obj.blocks.len()
         bb = fn_obj.blocks[bi]
+        next_lbl = ""
+        if (bi + 1) < fn_obj.blocks.len()
+            next_lbl = fn_obj.blocks[bi + 1].label
+        end
         // Record block label offset
         bo = SsaBlockOffset()
         bo.sbo_label = bb.label
         bo.sbo_offset = buf_len(low.low_code)
         push(low.low_blocks, bo)
 
-        // Lower block instructions
+        // Lower block instructions with OP_CMP+OP_BR fusion and fallthrough OP_JMP elision
         ii = 0
         while ii < bb.instructions.len()
             inst = bb.instructions[ii]
-            ssa_lower_instruction_x86(low, inst)
-            ii = ii + 1
+            did_fuse_or_elide = 0
+            if inst.is_dead == 0 and inst.op == OP_CMP and inst.operands.len() >= 2 and inst.result != 0 and (ii + 1) < bb.instructions.len()
+                next_inst = bb.instructions[ii + 1]
+                if next_inst.is_dead == 0 and next_inst.op == OP_BR and next_inst.operands.len() >= 1 and next_inst.operands[0] != 0 and next_inst.operands[0].id == inst.result.id and has_key(use_counts, inst.result.id) == 1 and use_counts[inst.result.id] == 1
+                    low.low_total_insts = low.low_total_insts + 2
+                    val_ca = inst.operands[0]
+                    val_cb = inst.operands[1]
+                    ra_c = 0 - 1
+                    if val_ca != 0 and val_ca.kind != VAL_KIND_CONST and val_ca.val_kind != VAL_KIND_CONST
+                        ra_c = ssa_x86_find_phys_reg(low, val_ca.id)
+                    end
+                    did_cmp = 0
+                    if ra_c >= 0 and val_cb != 0 and (val_cb.kind == VAL_KIND_CONST or val_cb.val_kind == VAL_KIND_CONST) and val_cb.vtype != "f64"
+                        iv_c = val_cb.const_val
+                        rex_c = 72
+                        if ra_c >= 8 rex_c = 73 end
+                        if iv_c >= (0 - 128) and iv_c <= 127
+                            ssa_lowerer_emit_bytes(low, [rex_c, 131, 248 | (ra_c & 7), iv_c & 255])
+                            did_cmp = 1
+                        elif iv_c >= (0 - 2147483648) and iv_c <= 2147483647
+                            ssa_lowerer_emit_bytes(low, [rex_c, 129, 248 | (ra_c & 7)])
+                            ssa_lowerer_emit_u32(low, iv_c)
+                            did_cmp = 1
+                        end
+                    elif ra_c >= 0 and val_cb != 0 and val_cb.kind != VAL_KIND_CONST and val_cb.val_kind != VAL_KIND_CONST
+                        rb_c = ssa_x86_find_phys_reg(low, val_cb.id)
+                        if rb_c >= 0
+                            rex_c = 72
+                            if rb_c >= 8 rex_c = rex_c + 4 end
+                            if ra_c >= 8 rex_c = rex_c + 1 end
+                            ssa_lowerer_emit_bytes(low, [rex_c, 57, 192 | ((rb_c & 7) << 3) | (ra_c & 7)])
+                            did_cmp = 1
+                        end
+                    end
+                    if did_cmp == 0
+                        ssa_lower_x86_load_val_to_reg(low, val_ca, 0)
+                        if val_cb != 0 and (val_cb.kind == VAL_KIND_CONST or val_cb.val_kind == VAL_KIND_CONST) and val_cb.vtype != "f64" and val_cb.const_val >= (0 - 128) and val_cb.const_val <= 127
+                            ssa_lowerer_emit_bytes(low, [72, 131, 248, val_cb.const_val & 255])
+                        elif val_cb != 0 and (val_cb.kind == VAL_KIND_CONST or val_cb.val_kind == VAL_KIND_CONST) and val_cb.vtype != "f64" and val_cb.const_val >= (0 - 2147483648) and val_cb.const_val <= 2147483647
+                            ssa_lowerer_emit_bytes(low, [72, 129, 248])
+                            ssa_lowerer_emit_u32(low, val_cb.const_val)
+                        else
+                            ssa_lower_x86_load_val_to_reg(low, val_cb, 1)
+                            ssa_lowerer_emit_bytes(low, [72, 57, 200]) // cmp rax, rcx
+                        end
+                    end
+
+                    pred_c = inst.extra_int
+                    jcc_true = 131 // CMP_UGE -> jae
+                    if pred_c == CMP_EQ jcc_true = 132
+                    elif pred_c == CMP_NE jcc_true = 133
+                    elif pred_c == CMP_SLT jcc_true = 140
+                    elif pred_c == CMP_SLE jcc_true = 142
+                    elif pred_c == CMP_SGT jcc_true = 143
+                    elif pred_c == CMP_SGE jcc_true = 141
+                    elif pred_c == CMP_ULT jcc_true = 130
+                    elif pred_c == CMP_ULE jcc_true = 134
+                    elif pred_c == CMP_UGT jcc_true = 135
+                    end
+
+                    f_then = next_inst.extra_str
+                    f_else = ""
+                    if next_inst.extra_list.len() > 0
+                        f_then = next_inst.extra_list[0]
+                        if next_inst.extra_list.len() > 1
+                            f_else = next_inst.extra_list[1]
+                        end
+                    end
+
+                    if (ii + 2) == bb.instructions.len() and next_lbl != "" and f_else == next_lbl
+                        ssa_lowerer_emit_byte(low, 15)
+                        ssa_lowerer_emit_byte(low, jcc_true)
+                        p_ft = buf_len(low.low_code)
+                        ssa_lowerer_emit_u32(low, 0)
+                        jp_ft = SsaJumpPatch()
+                        jp_ft.sjp_offset = p_ft
+                        jp_ft.sjp_target = f_then
+                        jp_ft.sjp_kind = 1
+                        push(low.low_patches, jp_ft)
+                    elif (ii + 2) == bb.instructions.len() and next_lbl != "" and len(f_else) > 0 and f_then == next_lbl
+                        ssa_lowerer_emit_byte(low, 15)
+                        ssa_lowerer_emit_byte(low, jcc_true ^ 1)
+                        p_fe = buf_len(low.low_code)
+                        ssa_lowerer_emit_u32(low, 0)
+                        jp_fe = SsaJumpPatch()
+                        jp_fe.sjp_offset = p_fe
+                        jp_fe.sjp_target = f_else
+                        jp_fe.sjp_kind = 1
+                        push(low.low_patches, jp_fe)
+                    else
+                        ssa_lowerer_emit_byte(low, 15)
+                        ssa_lowerer_emit_byte(low, jcc_true)
+                        p_ft2 = buf_len(low.low_code)
+                        ssa_lowerer_emit_u32(low, 0)
+                        jp_ft2 = SsaJumpPatch()
+                        jp_ft2.sjp_offset = p_ft2
+                        jp_ft2.sjp_target = f_then
+                        jp_ft2.sjp_kind = 1
+                        push(low.low_patches, jp_ft2)
+                        if len(f_else) > 0
+                            ssa_lowerer_emit_byte(low, 233)
+                            p_fe2 = buf_len(low.low_code)
+                            ssa_lowerer_emit_u32(low, 0)
+                            jp_fe2 = SsaJumpPatch()
+                            jp_fe2.sjp_offset = p_fe2
+                            jp_fe2.sjp_target = f_else
+                            jp_fe2.sjp_kind = 0
+                            push(low.low_patches, jp_fe2)
+                        end
+                    end
+                    ii = ii + 2
+                    did_fuse_or_elide = 1
+                end
+            end
+
+            if did_fuse_or_elide == 0
+                if inst.is_dead == 0 and inst.op == OP_JMP and (ii + 1) == bb.instructions.len() and next_lbl != "" and inst.extra_str == next_lbl
+                    low.low_total_insts = low.low_total_insts + 1
+                    ii = ii + 1
+                else
+                    ssa_lower_instruction_x86(low, inst)
+                    ii = ii + 1
+                end
+            end
         bi = bi + 1
 
     // 4. Backpatch prologue `sub rsp, imm32` strictly to actual spilled slots with 16-byte SysV ABI alignment!

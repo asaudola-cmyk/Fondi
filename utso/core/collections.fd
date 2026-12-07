@@ -339,9 +339,19 @@
 
 @fn queue_dequeue(q)
   @if q.q_front >= q.q_back
-    return { q_data: q.q_data, q_front: q.q_front, q_back: q.q_back }
+    return { q_data: [], q_front: 0, q_back: 0 }
   @end
-  return { q_data: q.q_data, q_front: q.q_front + 1, q_back: q.q_back }
+  nf = q.q_front + 1
+  nb = q.q_back
+  @if nf >= nb
+    return { q_data: [], q_front: 0, q_back: 0 }
+  @end
+  // WHY: Compact backing slice once consumed prefix exceeds half of buffer (>64) to bound memory O(live).
+  @if nf > 64 && nf * 2 >= q.q_data.len()
+    comp = list_slice(q.q_data, nf, nb)
+    return { q_data: comp, q_front: 0, q_back: comp.len() }
+  @end
+  return { q_data: q.q_data, q_front: nf, q_back: nb }
 @end
 
 @fn queue_front(q)
@@ -367,6 +377,7 @@
 @struct FondiSet
   ms_data: array
   ms_size: i64
+  ms_map: dict
 @end
 
 //WHY: Canonical constructor for an empty array instance
@@ -380,32 +391,50 @@
 @end
 
 @fn set_new()
-  return { ms_data: [], ms_size: 0 }
+  return { ms_data: [], ms_size: 0, ms_map: dict() }
 @end
 
 @fn set_add(s, val)
-  @if list_contains(s.ms_data, val) == 1
+  m = s.ms_map
+  @if has_key(m, val) == 1
     return s
   @end
+  idx = s.ms_data.len()
+  m[val] = idx
   new_data = s.ms_data.push(val)
-  return { ms_data: new_data, ms_size: s.ms_size + 1 }
+  return { ms_data: new_data, ms_size: s.ms_size + 1, ms_map: m }
 @end
 
 @fn set_contains(s, val)
-  return list_contains(s.ms_data, val)
+  return has_key(s.ms_map, val)
 @end
 
 @fn set_remove(s, val)
-  @! Manual filter — interpreter doesn't support inline @fn lambdas
-  new_data = []
-  i = 0
-  @while i < s.ms_data.len()
-    @if s.ms_data[i] != val
-      new_data = new_data.push(s.ms_data[i])
-    @end
-    i = i + 1
+  @if has_key(s.ms_map, val) == 0
+    return s
   @end
-  return { ms_data: new_data, ms_size: new_data.len() }
+  del_key(s.ms_map, val)
+  new_sz = s.ms_size - 1
+  @if new_sz <= 0
+    return { ms_data: [], ms_size: 0, ms_map: dict() }
+  @end
+  // WHY: Amortized O(1) removal via dict tombstone; compact ms_data only when >50% stale.
+  @if s.ms_data.len() > 64 && new_sz * 2 <= s.ms_data.len()
+    comp = []
+    new_m = dict()
+    i = 0
+    n = s.ms_data.len()
+    @while i < n
+      v = s.ms_data[i]
+      @if has_key(s.ms_map, v) == 1 && s.ms_map[v] == i
+        new_m[v] = comp.len()
+        comp = comp.push(v)
+      @end
+      i = i + 1
+    @end
+    return { ms_data: comp, ms_size: comp.len(), ms_map: new_m }
+  @end
+  return { ms_data: s.ms_data, ms_size: new_sz, ms_map: s.ms_map }
 @end
 
 @fn set_size(s)
@@ -413,25 +442,47 @@
 @end
 
 @fn set_to_list(s)
-  return s.ms_data
+  @if s.ms_data.len() == s.ms_size
+    return s.ms_data
+  @end
+  out = []
+  i = 0
+  n = s.ms_data.len()
+  @while i < n
+    v = s.ms_data[i]
+    @if has_key(s.ms_map, v) == 1 && s.ms_map[v] == i
+      out = out.push(v)
+    @end
+    i = i + 1
+  @end
+  return out
 @end
 
 @fn set_union(a, b)
-  result = a
+  result = set_new()
+  al = set_to_list(a)
   i = 0
-  @while i < b.ms_data.len()
-    result = set_add(result, b.ms_data[i])
+  @while i < al.len()
+    result = set_add(result, al[i])
     i = i + 1
+  @end
+  bl = set_to_list(b)
+  j = 0
+  @while j < bl.len()
+    result = set_add(result, bl[j])
+    j = j + 1
   @end
   return result
 @end
 
 @fn set_intersection(a, b)
   result = set_new()
+  al = set_to_list(a)
   i = 0
-  @while i < a.ms_data.len()
-    @if set_contains(b, a.ms_data[i]) == 1
-      result = set_add(result, a.ms_data[i])
+  @while i < al.len()
+    v = al[i]
+    @if set_contains(b, v) == 1
+      result = set_add(result, v)
     @end
     i = i + 1
   @end
@@ -507,111 +558,186 @@
   return len(map)
 @end
 
-@! ─── Deque (Double-ended Queue) ─────────────────────────────
+@! ─── Deque (Amortized O(1) Two-Stack Double-Ended Queue) ───
 
 @struct Deque
-  dq_queue: array
+  dq_front: array
+  dq_back: array
   dq_val: i64
 @end
 
 @fn deque_new()
-  return { dq_queue: [], dq_val: 0 }
+  return { dq_front: [], dq_back: [], dq_val: 0 }
 @end
 
 @fn deque_push_back(d, val)
-  new_q = d.dq_queue.push(val)
-  return { dq_queue: new_q, dq_val: d.dq_val }
+  nb = d.dq_back.push(val)
+  return { dq_front: d.dq_front, dq_back: nb, dq_val: d.dq_val }
 @end
 
 @fn deque_push_front(d, val)
-  new_q = [val]
-  i = 0
-  @while i < d.dq_queue.len()
-    new_q = new_q.push(d.dq_queue[i])
-    i = i + 1
-  @end
-  return { dq_queue: new_q, dq_val: d.dq_val }
+  nf = d.dq_front.push(val)
+  return { dq_front: nf, dq_back: d.dq_back, dq_val: d.dq_val }
 @end
 
 @fn deque_pop_front(d)
-  @if d.dq_queue.len() == 0
+  f = d.dq_front
+  b = d.dq_back
+  fl = f.len()
+  bl = b.len()
+  @if fl == 0 && bl == 0
     return d
   @end
-  new_q = list_slice(d.dq_queue, 1, d.dq_queue.len())
-  return { dq_queue: new_q, dq_val: d.dq_queue[0] }
+  @if fl == 0
+    // WHY: Split back stack at midpoint into reversed front + remaining back for O(1) amortized ops.
+    split = (bl + 1) / 2
+    nf = []
+    i = split - 1
+    @while i >= 0
+      nf = nf.push(b[i])
+      i = i - 1
+    @end
+    nb = []
+    j = split
+    @while j < bl
+      nb = nb.push(b[j])
+      j = j + 1
+    @end
+    f = nf
+    b = nb
+  @end
+  v = pop_value(f)
+  return { dq_front: f, dq_back: b, dq_val: v }
 @end
 
 @fn deque_pop_back(d)
-  n = d.dq_queue.len()
-  @if n == 0
+  f = d.dq_front
+  b = d.dq_back
+  fl = f.len()
+  bl = b.len()
+  @if fl == 0 && bl == 0
     return d
   @end
-  new_q = list_slice(d.dq_queue, 0, n - 1)
-  return { dq_queue: new_q, dq_val: d.dq_queue[n - 1] }
+  @if bl == 0
+    // WHY: Split front stack at midpoint into reversed back + remaining front for O(1) amortized ops.
+    split = (fl + 1) / 2
+    nb = []
+    i = split - 1
+    @while i >= 0
+      nb = nb.push(f[i])
+      i = i - 1
+    @end
+    nf = []
+    j = split
+    @while j < fl
+      nf = nf.push(f[j])
+      j = j + 1
+    @end
+    f = nf
+    b = nb
+  @end
+  v = pop_value(b)
+  return { dq_front: f, dq_back: b, dq_val: v }
 @end
 
 @fn deque_front(d)
-  @if d.dq_queue.len() == 0
-    return 0
+  @if d.dq_front.len() > 0
+    return d.dq_front[d.dq_front.len() - 1]
   @end
-  return d.dq_queue[0]
+  @if d.dq_back.len() > 0
+    return d.dq_back[0]
+  @end
+  return 0
 @end
 
 @fn deque_back(d)
-  n = d.dq_queue.len()
-  @if n == 0
-    return 0
+  @if d.dq_back.len() > 0
+    return d.dq_back[d.dq_back.len() - 1]
   @end
-  return d.dq_queue[n - 1]
+  @if d.dq_front.len() > 0
+    return d.dq_front[0]
+  @end
+  return 0
 @end
 
 @fn deque_size(d)
-  return d.dq_queue.len()
+  return d.dq_front.len() + d.dq_back.len()
 @end
 
 @fn deque_is_empty(d)
-  @if d.dq_queue.len() == 0
+  @if d.dq_front.len() + d.dq_back.len() == 0
     return 1
   @end
   return 0
 @end
 
-@! ─── Priority Queue (min-heap via sorted insert) ────────────
+@! ─── Priority Queue (O(log N) Binary Min-Heap) ───────────────
 
 @fn pq_new()
   return { keys: [], vals: [], hm_size: 0, hm_buckets: [], hm_cap: 0 }
 @end
 
 @fn pq_push(pq, priority, val)
-  @! Insert in sorted order (ascending priority)
-  new_keys = []
-  new_vals = []
-  inserted = 0
-  i = 0
-  @while i < pq.keys.len()
-    @if inserted == 0 && priority <= pq.keys[i]
-      new_keys = new_keys.push(priority)
-      new_vals = new_vals.push(val)
-      inserted = 1
+  ks = pq.keys.push(priority)
+  vs = pq.vals.push(val)
+  idx = ks.len() - 1
+  @while idx > 0
+    parent = (idx - 1) / 2
+    @if ks[idx] < ks[parent]
+      tk = ks[parent]
+      tv = vs[parent]
+      ks = list_set(ks, parent, ks[idx])
+      vs = list_set(vs, parent, vs[idx])
+      ks = list_set(ks, idx, tk)
+      vs = list_set(vs, idx, tv)
+      idx = parent
+    @else
+      break
     @end
-    new_keys = new_keys.push(pq.keys[i])
-    new_vals = new_vals.push(pq.vals[i])
-    i = i + 1
   @end
-  @if inserted == 0
-    new_keys = new_keys.push(priority)
-    new_vals = new_vals.push(val)
-  @end
-  return { keys: new_keys, vals: new_vals, hm_size: new_keys.len(), hm_buckets: [], hm_cap: 0 }
+  return { keys: ks, vals: vs, hm_size: ks.len(), hm_buckets: [], hm_cap: 0 }
 @end
 
 @fn pq_pop(pq)
-  @if pq.keys.len() == 0
+  n = pq.keys.len()
+  @if n == 0
     return pq
   @end
-  new_keys = list_slice(pq.keys, 1, pq.keys.len())
-  new_vals = list_slice(pq.vals, 1, pq.vals.len())
-  return { keys: new_keys, vals: new_vals, hm_size: new_keys.len(), hm_buckets: [], hm_cap: 0 }
+  ks = pq.keys
+  vs = pq.vals
+  @if n == 1
+    pop_value(ks)
+    pop_value(vs)
+    return { keys: ks, vals: vs, hm_size: 0, hm_buckets: [], hm_cap: 0 }
+  @end
+  last_k = pop_value(ks)
+  last_v = pop_value(vs)
+  ks = list_set(ks, 0, last_k)
+  vs = list_set(vs, 0, last_v)
+  sz = ks.len()
+  idx = 0
+  @while 1 == 1
+    left = (2 * idx) + 1
+    right = left + 1
+    smallest = idx
+    @if left < sz && ks[left] < ks[smallest]
+      smallest = left
+    @end
+    @if right < sz && ks[right] < ks[smallest]
+      smallest = right
+    @end
+    @if smallest == idx
+      break
+    @end
+    tk = ks[idx]
+    tv = vs[idx]
+    ks = list_set(ks, idx, ks[smallest])
+    vs = list_set(vs, idx, vs[smallest])
+    ks = list_set(ks, smallest, tk)
+    vs = list_set(vs, smallest, tv)
+    idx = smallest
+  @end
+  return { keys: ks, vals: vs, hm_size: sz, hm_buckets: [], hm_cap: 0 }
 @end
 
 @fn pq_peek(pq)

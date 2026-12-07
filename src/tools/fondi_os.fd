@@ -257,8 +257,8 @@ fn unikernel_build_image builder
     hdr = builder.ub_header
     multiboot2_serialize_header(hdr, img)
 
-    // Real 32-bit x86 Ring-0 COM1 0x3F8 115200 8N1 + VGA 0xB8000 boot loop + cli;hlt
-    boot_code = [250, 102, 186, 249, 3, 48, 192, 238, 102, 186, 251, 3, 176, 128, 238, 102, 186, 248, 3, 176, 1, 238, 102, 186, 249, 3, 48, 192, 238, 102, 186, 251, 3, 176, 3, 238, 102, 186, 250, 3, 176, 199, 238, 102, 186, 252, 3, 176, 11, 238, 232, 0, 0, 0, 0, 94, 129, 198, 53, 0, 0, 0, 191, 0, 128, 11, 0, 172, 132, 192, 116, 32, 102, 186, 253, 3, 236, 168, 32, 116, 247, 138, 70, 255, 102, 186, 248, 3, 238, 60, 10, 116, 230, 136, 7, 198, 71, 1, 10, 131, 199, 2, 235, 219, 250, 244, 235, 252, 91, 76, 73, 80, 73, 32, 83, 79, 86, 69, 82, 69, 73, 71, 78, 32, 82, 73, 78, 71, 45, 48, 32, 85, 78, 73, 75, 69, 82, 78, 69, 76, 32, 66, 79, 79, 84, 69, 68, 93, 10, 0]
+    // Real 32-bit x86 Ring-0 COM1 0x3F8 115200 8N1 + VGA 0xB8000 boot loop + cli;hlt + "[FONDI RING-0 UNIKERNEL BOOTED]\n\0"
+    boot_code = [250, 102, 186, 249, 3, 48, 192, 238, 102, 186, 251, 3, 176, 128, 238, 102, 186, 248, 3, 176, 1, 238, 102, 186, 249, 3, 48, 192, 238, 102, 186, 251, 3, 176, 3, 238, 102, 186, 250, 3, 176, 199, 238, 102, 186, 252, 3, 176, 11, 238, 232, 0, 0, 0, 0, 94, 129, 198, 53, 0, 0, 0, 191, 0, 128, 11, 0, 172, 132, 192, 116, 32, 102, 186, 253, 3, 236, 168, 32, 116, 247, 138, 70, 255, 102, 186, 248, 3, 238, 60, 10, 116, 230, 136, 7, 198, 71, 1, 10, 131, 199, 2, 235, 219, 250, 244, 235, 252, 91, 70, 79, 78, 68, 73, 32, 82, 73, 78, 71, 45, 48, 32, 85, 78, 73, 75, 69, 82, 78, 69, 76, 32, 66, 79, 79, 84, 69, 68, 93, 10, 0]
     bi = 0
     while bi < len(boot_code)
         push(img, get(boot_code, bi))
@@ -276,7 +276,85 @@ fn unikernel_build_image builder
     builder.ub_total_image_size = len(img) + 4096 // Header+code + 4KB Long Mode page tables
     return img
 
+fn os_resolve_fondic
+    if syscall(21, "bin/fondic", 1, 0, 0, 0, 0) == 0
+        return "bin/fondic"
+    if syscall(21, "/usr/local/bin/fondic", 1, 0, 0, 0, 0) == 0
+        return "/usr/local/bin/fondic"
+    if syscall(21, "/usr/bin/fondic", 1, 0, 0, 0, 0) == 0
+        return "/usr/bin/fondic"
+    return "bin/fondic"
+
+fn os_compile_multiboot2_bare fondic_path input_path out_path
+    // WHY: Compiles user .fd application directly into a real bare-metal Multiboot2 kernel image
+    // via bin/fondic --target=multiboot2-bare using Linux fork/execve/wait4.
+    argv_p = syscall(9, 0, 64, 3, 34, -1, 0)
+    mem_word_write(argv_p, 0, fondic_path)
+    mem_word_write(argv_p, 8, input_path)
+    mem_word_write(argv_p, 16, "--target=multiboot2-bare")
+    mem_word_write(argv_p, 24, "-o")
+    mem_word_write(argv_p, 32, out_path)
+    mem_word_write(argv_p, 40, 0)
+
+    env_p = syscall(9, 0, 16, 3, 34, -1, 0)
+    mem_word_write(env_p, 0, 0)
+
+    st_p = syscall(9, 0, 8, 3, 34, -1, 0)
+    mem_word_write(st_p, 0, 0)
+
+    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0
+        syscall(59, fondic_path, argv_p, env_p, 0, 0, 0)
+        syscall(231, 127, 0, 0, 0, 0, 0)
+
+    syscall(61, pid, st_p, 0, 0, 0, 0)
+    raw = mem_word_read(st_p, 0)
+    sig = raw & 127
+    rc = 0
+    if sig != 0
+        rc = 128 + sig
+    else
+        rc = (raw / 256) % 256
+
+    syscall(11, argv_p, 64, 0, 0, 0, 0)
+    syscall(11, env_p, 16, 0, 0, 0, 0)
+    syscall(11, st_p, 8, 0, 0, 0, 0)
+    return rc
+
 fn unikernel_boot_main
+    args = argv()
+    argc = len(args)
+
+    if argc >= 2
+        input_path = ""
+        out_path = ""
+        ai = 1
+        while ai < argc
+            a = get(args, ai)
+            if a == "-h" or a == "--help"
+                say "Usage: fondi-os [<app.fd> [-o out.bin]]"
+                return 0
+            elif a == "-o"
+                if ai + 1 < argc
+                    ai = ai + 1
+                    out_path = get(args, ai)
+            elif len(input_path) == 0
+                input_path = a
+            ai = ai + 1
+
+        if len(input_path) > 0
+            if len(out_path) == 0
+                syscall(83, "dist", 493, 0, 0, 0, 0)
+                out_path = "dist/fondi_kernel.bin"
+            fondic_path = os_resolve_fondic()
+            say "[fondi-os] Compiling bare-metal Multiboot2 kernel: " + input_path + " -> " + out_path
+            rc = os_compile_multiboot2_bare(fondic_path, input_path, out_path)
+            if rc != 0
+                say "error: bare-metal compilation failed (exit=" + str(rc) + ")"
+                syscall(231, rc, 0, 0, 0, 0, 0)
+            say "  [ok] bare-metal Multiboot2 image ready: " + out_path
+            return 0
+
     say "[unikernel] Fondi Ring-0 Multiboot2 Image Builder (0xE85250D6)"
 
     builder = unikernel_builder_new("fondi_os_kernel")

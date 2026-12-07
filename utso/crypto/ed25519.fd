@@ -107,78 +107,71 @@ import "utso/crypto/sha512"
   return res
 @end
 
+@fn _fe_cselect(a, b, cond)
+  @! WHY: Constant-time 16-limb field element select: returns b when cond == 1, a when cond == 0.
+  mask = 0 - (cond & 1)
+  out = []
+  i = 0
+  @while i < 16
+    ai = a[i]
+    bi = b[i]
+    out = out.push(ai ^ ((ai ^ bi) & mask))
+    i = i + 1
+  @end
+  return out
+@end
+
 @fn fe_normalize(c)
   carry = 0
   i = 0
   @while i < 16
     sum = c[i] + carry
-    c = list_set(c, i, sum % 65536)
-    carry = sum / 65536
+    c = list_set(c, i, sum & 65535)
+    carry = sum >> 16
     i = i + 1
   @end
 
-  top_bit = c[15] / 32768
-  c = list_set(c, 15, c[15] % 32768)
+  top_bit = c[15] >> 15
+  c = list_set(c, 15, c[15] & 32767)
   overflow = (carry * 38) + (top_bit * 19)
 
   carry = overflow
   i = 0
   @while i < 16
     sum = c[i] + carry
-    c = list_set(c, i, sum % 65536)
-    carry = sum / 65536
+    c = list_set(c, i, sum & 65535)
+    carry = sum >> 16
     i = i + 1
   @end
 
-  top_bit2 = c[15] / 32768
-  c = list_set(c, 15, c[15] % 32768)
+  top_bit2 = c[15] >> 15
+  c = list_set(c, 15, c[15] & 32767)
   overflow2 = (carry * 38) + (top_bit2 * 19)
 
-  @if overflow2 > 0
-    c = list_set(c, 0, c[0] + overflow2)
-    carry = 0
-    i = 0
-    @while i < 16
-      sum = c[i] + carry
-      c = list_set(c, i, sum % 65536)
-      carry = sum / 65536
-      i = i + 1
-    @end
+  // Unconditional carry fold (zero branch on overflow2)
+  c = list_set(c, 0, c[0] + overflow2)
+  carry = 0
+  i = 0
+  @while i < 16
+    sum = c[i] + carry
+    c = list_set(c, i, sum & 65535)
+    carry = sum >> 16
+    i = i + 1
   @end
 
-  @! Check if c >= p, if so subtract p
+  @! Constant-time check & conditional subtraction: t = c - p; select t iff borrow == 0 (c >= p)
   p = fe_p()
-  ge = 1
-  i = 15
-  @while i >= 0
-    @if c[i] > p[i]
-      ge = 1
-      i = -1
-    @elif c[i] < p[i]
-      ge = 0
-      i = -1
-    @else
-      i = i - 1
-    @end
+  t = []
+  borrow = 0
+  i = 0
+  @while i < 16
+    diff = c[i] - p[i] - borrow
+    t = t.push(diff & 65535)
+    borrow = (diff >> 16) & 1
+    i = i + 1
   @end
-
-  @if ge == 1
-    borrow = 0
-    i = 0
-    @while i < 16
-      diff = c[i] - p[i] - borrow
-      @if diff < 0
-        diff = diff + 65536
-        borrow = 1
-      @else
-        borrow = 0
-      @end
-      c = list_set(c, i, diff % 65536)
-      i = i + 1
-    @end
-  @end
-
-  return c
+  ge = 1 ^ borrow
+  return _fe_cselect(c, t, ge)
 @end
 
 @fn fe_add(a, b)
@@ -272,6 +265,7 @@ import "utso/crypto/sha512"
 @end
 
 @fn fe_pow(base, exp_limbs)
+  @! WHY: Fixed-schedule constant-time square-and-multiply avoiding secret exponent bit branches.
   res = fe_one()
   curr = base
   i = 0
@@ -280,11 +274,10 @@ import "utso/crypto/sha512"
     bit = 0
     @while bit < 16
       low_b = limb & 1
-      @if low_b == 1
-        res = fe_mul(res, curr)
-      @end
+      prod = fe_mul(res, curr)
+      res = _fe_cselect(res, prod, low_b)
       curr = fe_sqr(curr)
-      limb = (limb / 2)
+      limb = limb >> 1
       bit = bit + 1
     @end
     i = i + 1
@@ -339,7 +332,7 @@ import "utso/crypto/sha512"
 @end
 
 @fn scalar_mod_l(bytes_in)
-  @! Binary shift-and-subtract reduction modulo L for up to 512-bit inputs
+  @! Constant-time binary shift-and-subtract reduction modulo L for up to 512-bit inputs
   l = scalar_l_limbs()
   rem = fe_zero()
 
@@ -347,61 +340,32 @@ import "utso/crypto/sha512"
   bit_idx = (total_bytes * 8) - 1
 
   @while bit_idx >= 0
-    byte_pos = bit_idx / 8
-    bit_pos = bit_idx % 8
-    in_bit = 0
-    @if byte_pos < bytes_in.len()
-      in_bit = (bytes_in[byte_pos] / fondi_pow2(bit_pos)) & 1
-    @end
+    byte_pos = bit_idx >> 3
+    bit_pos = bit_idx & 7
+    in_bit = ((bytes_in[byte_pos] & 255) >> bit_pos) & 1
 
     @! Shift rem left by 1 and insert in_bit
     carry = in_bit
     i = 0
     @while i < 16
-      shifted = (rem[i] * 2) | carry
-      rem = list_set(rem, i, shifted % 65536)
-      carry = (shifted / 65536) & 1
+      shifted = (rem[i] << 1) | carry
+      rem = list_set(rem, i, shifted & 65535)
+      carry = (shifted >> 16) & 1
       i = i + 1
     @end
 
-    @! Compare rem >= L
-    ge = 0
-    @if carry > 0
-      ge = 1
-    @else
-      k = 15
-      @while k >= 0
-        @if rem[k] > l[k]
-          ge = 1
-          k = -1
-        @elif rem[k] < l[k]
-          ge = 0
-          k = -1
-        @else
-          @if k == 0
-            ge = 1
-          @end
-          k = k - 1
-        @end
-      @end
+    @! Constant-time compare (carry, rem) >= L and conditional subtract L
+    t = []
+    borrow = 0
+    j = 0
+    @while j < 16
+      diff = rem[j] - l[j] - borrow
+      t = t.push(diff & 65535)
+      borrow = (diff >> 16) & 1
+      j = j + 1
     @end
-
-    @! If rem >= L, rem = rem - L
-    @if ge == 1
-      borrow = 0
-      j = 0
-      @while j < 16
-        diff = rem[j] - l[j] - borrow
-        @if diff < 0
-          diff = diff + 65536
-          borrow = 1
-        @else
-          borrow = 0
-        @end
-        rem[j] = diff % 65536
-        j = j + 1
-      @end
-    @end
+    ge = (carry | (1 ^ borrow)) & 1
+    rem = _fe_cselect(rem, t, ge)
 
     bit_idx = bit_idx - 1
   @end
@@ -416,48 +380,23 @@ import "utso/crypto/sha512"
   i = 0
   @while i < 16
     sum = a[i] + b[i] + carry
-    res = res.push(sum % 65536)
-    carry = sum / 65536
+    res = res.push(sum & 65535)
+    carry = sum >> 16
     i = i + 1
   @end
 
-  @! Check if res >= L
-  ge = 0
-  @if carry > 0
-    ge = 1
-  @else
-    k = 15
-    @while k >= 0
-      @if res[k] > l[k]
-        ge = 1
-        k = -1
-      @elif res[k] < l[k]
-        ge = 0
-        k = -1
-      @else
-        @if k == 0 ge = 1 @end
-        k = k - 1
-      @end
-    @end
+  @! Constant-time compare (carry, res) >= L and conditional subtract L
+  t = []
+  borrow = 0
+  j = 0
+  @while j < 16
+    diff = res[j] - l[j] - borrow
+    t = t.push(diff & 65535)
+    borrow = (diff >> 16) & 1
+    j = j + 1
   @end
-
-  @if ge == 1
-    borrow = 0
-    j = 0
-    @while j < 16
-      diff = res[j] - l[j] - borrow
-      @if diff < 0
-        diff = diff + 65536
-        borrow = 1
-      @else
-        borrow = 0
-      @end
-      res[j] = diff % 65536
-      j = j + 1
-    @end
-  @end
-
-  return res
+  ge = (carry | (1 ^ borrow)) & 1
+  return _fe_cselect(res, t, ge)
 @end
 
 @fn scalar_mul_l(a, b)
@@ -630,10 +569,7 @@ import "utso/crypto/sha512"
   y = fe_mul(pt.y, z_inv)
 
   bytes = fe_to_bytes(y)
-  sign = x[0] & 1
-  @if sign == 1
-    bytes[31] = bytes[31] | 128
-  @end
+  bytes[31] = bytes[31] | ((x[0] & 1) << 7)
   return bytes
 @end
 

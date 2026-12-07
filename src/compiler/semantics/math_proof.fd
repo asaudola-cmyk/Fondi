@@ -1972,7 +1972,15 @@
   @elif str_eq(k, "BinaryOp") == 1 || str_eq(k, "Binary") == 1
     rl = mp_refine_check_expr(expr.left, env, fn_name, alias_preds, alias_vars, fn_sig_map, strict_prove)
     @if rl[0] == 0 return rl @end
-    return mp_refine_check_expr(expr.right, env, fn_name, alias_preds, alias_vars, fn_sig_map, strict_prove)
+    rr_bin = mp_refine_check_expr(expr.right, env, fn_name, alias_preds, alias_vars, fn_sig_map, strict_prove)
+    @if rr_bin[0] == 0 return rr_bin @end
+    @if strict_prove == 1 && (expr.op == "/" || expr.op == "%" || expr.op == "ভাগ" || expr.op == "ভাগশেষ")
+      div_iv = mp_iv_eval(expr.right, env, "", 0)
+      @if div_iv[0] == 1 && div_iv[1] == 0 && div_iv[2] == 1 && div_iv[3] == 0
+        return [0, "Refinement Proof Error in '" + fn_name + "': division/modulo by statically-proven zero"]
+      @end
+    @end
+    return [1, ""]
   @elif expr.expr != 0
     return mp_refine_check_expr(expr.expr, env, fn_name, alias_preds, alias_vars, fn_sig_map, strict_prove)
   @end
@@ -2006,6 +2014,29 @@
       @end
       @if str_eq(sk, "Assign") == 1 && st.target != ""
         env[st.target] = mp_iv_eval(rhs, env, "", 0)
+      @elif str_eq(sk, "AssignOp") == 1 && st.target != ""
+        // WHY: Update interval on compound assignment (`+=`, `-=`, `*=`, etc.) so `x -= 10` never keeps stale `x > 0`!
+        cur_lhs_iv = mp_iv_any()
+        @if env != 0 && has_key(env, st.target) == 1
+          cur_lhs_iv = env[st.target]
+        @end
+        rhs_iv_co = mp_iv_eval(rhs, env, "", 0)
+        aop_co = st.op
+        @if aop_co == "+=" && cur_lhs_iv[0] == 1 && rhs_iv_co[0] == 1 && cur_lhs_iv[2] == 1 && rhs_iv_co[2] == 1
+          n_lo = cur_lhs_iv[1] + rhs_iv_co[1]
+          n_hi = cur_lhs_iv[3] + rhs_iv_co[3]
+          n_nz = 0
+          @if n_lo > 0 || n_hi < 0 n_nz = 1 @end
+          env[st.target] = [1, n_lo, 1, n_hi, n_nz]
+        @elif aop_co == "-=" && cur_lhs_iv[0] == 1 && rhs_iv_co[2] == 1 && cur_lhs_iv[2] == 1 && rhs_iv_co[0] == 1
+          n_lo = cur_lhs_iv[1] - rhs_iv_co[3]
+          n_hi = cur_lhs_iv[3] - rhs_iv_co[1]
+          n_nz = 0
+          @if n_lo > 0 || n_hi < 0 n_nz = 1 @end
+          env[st.target] = [1, n_lo, 1, n_hi, n_nz]
+        @else
+          env[st.target] = mp_iv_any()
+        @end
       @end
     @elif str_eq(sk, "ExprStmt") == 1 || str_eq(sk, "ExpressionStmt") == 1 || str_eq(sk, "Call") == 1
       ex = st.expr
@@ -2039,13 +2070,49 @@
         // Early return implies negated condition holds on the fallthrough path!
         mp_apply_cond_fact(cn, env, 1)
       @end
-    @elif str_eq(sk, "ZoneStmt") == 1 || str_eq(sk, "FlowStmt") == 1 || str_eq(sk, "WhileLoop") == 1 || str_eq(sk, "While") == 1 || str_eq(sk, "ForLoop") == 1 || str_eq(sk, "For") == 1 || str_eq(sk, "Block") == 1
+    @elif str_eq(sk, "WhileLoop") == 1 || str_eq(sk, "While") == 1 || str_eq(sk, "ForLoop") == 1 || str_eq(sk, "For") == 1
+      // WHY: Any variable mutated inside a loop loses pre-loop interval guarantees across iterations 2..N;
+      // widen loop-mutated targets before verifying body refinements and invalidate them on exit.
+      loop_env = mp_env_clone(env)
+      mut_vars = []
+      mp_collect_mutated_vars(st.body, mut_vars)
+      mvi = 0
+      @while mvi < mut_vars.len()
+        mvn = mut_vars[mvi]
+        @if mvn != ""
+          loop_env[mvn] = mp_iv_any()
+          env[mvn] = mp_iv_any()
+        @end
+        mvi = mvi + 1
+      @end
+      rb = mp_refine_check_stmts(st.body, loop_env, fn_name, fn_ret_t, alias_preds, alias_vars, fn_sig_map, strict_prove)
+      @if rb[0] == 0 return rb @end
+    @elif str_eq(sk, "ZoneStmt") == 1 || str_eq(sk, "FlowStmt") == 1 || str_eq(sk, "Block") == 1
       rb = mp_refine_check_stmts(st.body, mp_env_clone(env), fn_name, fn_ret_t, alias_preds, alias_vars, fn_sig_map, strict_prove)
       @if rb[0] == 0 return rb @end
     @end
     si = si + 1
   @end
   return [1, ""]
+@end
+
+@fn mp_collect_mutated_vars(stmts, out_vars)
+  @if stmts == 0 || out_vars == 0 return 0 @end
+  ci = 0
+  @while ci < stmts.len()
+    cs = stmts[ci]
+    @if cs != 0
+      ck = cs.kind
+      @if (str_eq(ck, "Assign") == 1 || str_eq(ck, "AssignOp") == 1) && cs.target != ""
+        out_vars = out_vars.push(cs.target)
+      @end
+      @if cs.body != 0 mp_collect_mutated_vars(cs.body, out_vars) @end
+      @if cs.then_body != 0 mp_collect_mutated_vars(cs.then_body, out_vars) @end
+      @if cs.else_body != 0 mp_collect_mutated_vars(cs.else_body, out_vars) @end
+    @end
+    ci = ci + 1
+  @end
+  return 1
 @end
 
 @fn mp_seed_param_pred(pred, alias_var, param_name, env)
@@ -2352,6 +2419,29 @@
           @if has_key(nonnull_env, st.target) == 0 push(nn_keys, st.target) @end
           nonnull_env[st.target] = is_nn
         @end
+      @elif str_eq(k, "AssignOp") == 1 && st.target != ""
+        @if st.index == 0 && str_contains(st.target, ".") == 0 && str_contains(st.target, "[") == 0
+          @if has_key(rel_env, st.target) == 1 rel_env[st.target] = "" @end
+          cur_a_iv = mp_iv_any()
+          @if has_key(env, st.target) == 1 cur_a_iv = env[st.target] @end
+          rhs_a_iv = mp_iv_eval(rhs, env, "", 0)
+          @if st.op == "+=" && cur_a_iv[0] == 1 && rhs_a_iv[0] == 1 && cur_a_iv[2] == 1 && rhs_a_iv[2] == 1
+            an_lo = cur_a_iv[1] + rhs_a_iv[1]
+            an_hi = cur_a_iv[3] + rhs_a_iv[3]
+            an_nz = 0
+            @if an_lo > 0 || an_hi < 0 an_nz = 1 @end
+            env[st.target] = [1, an_lo, 1, an_hi, an_nz]
+          @elif st.op == "-=" && cur_a_iv[0] == 1 && rhs_a_iv[2] == 1 && cur_a_iv[2] == 1 && rhs_a_iv[0] == 1
+            an_lo = cur_a_iv[1] - rhs_a_iv[3]
+            an_hi = cur_a_iv[3] - rhs_a_iv[1]
+            an_nz = 0
+            @if an_lo > 0 || an_hi < 0 an_nz = 1 @end
+            env[st.target] = [1, an_lo, 1, an_hi, an_nz]
+          @else
+            env[st.target] = mp_iv_any()
+          @end
+          nonnull_env[st.target] = 0
+        @end
       @end
     @elif str_eq(k, "ExprStmt") == 1 || str_eq(k, "ExpressionStmt") == 1 || str_eq(k, "Call") == 1
       ex = st.expr
@@ -2384,6 +2474,19 @@
       ew = mp_env_clone(env)
       rkw = mp_rel_clone(rel_env, rel_keys)
       nnw = mp_rel_clone(nonnull_env, nn_keys)
+      mut_vars_a = []
+      mp_collect_mutated_vars(st.body, mut_vars_a)
+      mva_i = 0
+      @while mva_i < mut_vars_a.len()
+        mvn_a = mut_vars_a[mva_i]
+        @if mvn_a != ""
+          ew[mvn_a] = mp_iv_any()
+          env[mvn_a] = mp_iv_any()
+          nnw[mvn_a] = 0
+          nonnull_env[mvn_a] = 0
+        @end
+        mva_i = mva_i + 1
+      @end
       mp_apply_cond_fact(cnw, ew, 0)
       mp_apply_sym_rel(cnw, ew, rkw, rel_keys, nnw, nn_keys, list_vars)
       // Preserve lower bound >= 0 ONLY for loop indices incremented monotonically and collections not shrunk
@@ -2407,7 +2510,24 @@
         rki = rki + 1
       @end
       mp_annotate_stmts(st.body, ew, rkw, rel_keys, nnw, nn_keys, list_vars, struct_set)
-    @elif str_eq(k, "ZoneStmt") == 1 || str_eq(k, "FlowStmt") == 1 || str_eq(k, "ForLoop") == 1 || str_eq(k, "For") == 1 || str_eq(k, "Block") == 1
+    @elif str_eq(k, "ForLoop") == 1 || str_eq(k, "For") == 1
+      ef_l = mp_env_clone(env)
+      nnf_l = mp_rel_clone(nonnull_env, nn_keys)
+      mut_vars_f = []
+      mp_collect_mutated_vars(st.body, mut_vars_f)
+      mvf_i = 0
+      @while mvf_i < mut_vars_f.len()
+        mvn_f = mut_vars_f[mvf_i]
+        @if mvn_f != ""
+          ef_l[mvn_f] = mp_iv_any()
+          env[mvn_f] = mp_iv_any()
+          nnf_l[mvn_f] = 0
+          nonnull_env[mvn_f] = 0
+        @end
+        mvf_i = mvf_i + 1
+      @end
+      mp_annotate_stmts(st.body, ef_l, mp_rel_clone(rel_env, rel_keys), rel_keys, nnf_l, nn_keys, list_vars, struct_set)
+    @elif str_eq(k, "ZoneStmt") == 1 || str_eq(k, "FlowStmt") == 1 || str_eq(k, "Block") == 1
       mp_annotate_stmts(st.body, mp_env_clone(env), mp_rel_clone(rel_env, rel_keys), rel_keys, mp_rel_clone(nonnull_env, nn_keys), nn_keys, list_vars, struct_set)
     @end
     i = i + 1
@@ -2490,7 +2610,7 @@
     @end
     di = di + 1
   @end
-  @if has_ref == 0 return [1, ""] @end
+  @if has_ref == 0 && strict_prove == 0 return [1, ""] @end
 
   fn_sig_map = dict()
   di = 0

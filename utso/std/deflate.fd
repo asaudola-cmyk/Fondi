@@ -150,8 +150,172 @@ fn fd_deflate_store_compress(data: str) -> str
     return res
 end
 
+fn _fd_def_rev_bits(val: i64, nbits: i64) -> i64
+    out = 0
+    i = 0
+    while i < nbits
+        out = (out << 1) | ((val >> i) & 1)
+        i = i + 1
+    end
+    return out
+end
+
+fn _fd_def_write_bits(out_buf: i64, wst: list, val: i64, nbits: i64) -> i64
+    bb = wst[0] | ((val & ((1 << nbits) - 1)) << wst[1])
+    bc = wst[1] + nbits
+    while bc >= 8
+        buf_write_byte(out_buf, bb & 255)
+        bb = bb >> 8
+        bc = bc - 8
+    end
+    list_set(wst, 0, bb)
+    list_set(wst, 1, bc)
+    return 0
+end
+
+fn _fd_def_flush_bits(out_buf: i64, wst: list) -> i64
+    if wst[1] > 0
+        buf_write_byte(out_buf, wst[0] & 255)
+        list_set(wst, 0, 0)
+        list_set(wst, 1, 0)
+    end
+    return 0
+end
+
+fn _fd_def_emit_fixed_lit(out_buf: i64, wst: list, sym: i64) -> i64
+    if sym <= 143
+        _fd_def_write_bits(out_buf, wst, _fd_def_rev_bits(48 + sym, 8), 8)
+    elif sym <= 255
+        _fd_def_write_bits(out_buf, wst, _fd_def_rev_bits(400 + (sym - 144), 9), 9)
+    elif sym <= 279
+        _fd_def_write_bits(out_buf, wst, _fd_def_rev_bits(sym - 256, 7), 7)
+    else
+        _fd_def_write_bits(out_buf, wst, _fd_def_rev_bits(192 + (sym - 280), 8), 8)
+    end
+    return 0
+end
+
+fn fd_deflate_compress(data: str) -> str
+    // WHY: Real RFC 1951 Type 1 Fixed-Huffman + LZ77 hash-chain compressor (32KB window,
+    // 4096-slot 3-byte hash head table, max chain depth 32, match lengths 3..258).
+    n = len(data)
+    out = buf_new(n + 64)
+    wst = [0, 0]
+    // BFINAL = 1 (1 bit), BTYPE = 01 Fixed Huffman (2 bits)
+    _fd_def_write_bits(out, wst, 1, 1)
+    _fd_def_write_bits(out, wst, 1, 2)
+
+    if n == 0
+        _fd_def_emit_fixed_lit(out, wst, 256)
+        _fd_def_flush_bits(out, wst)
+        res_empty = buf_to_str(out)
+        buf_free(out)
+        return res_empty
+    end
+
+    len_base = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258]
+    len_ext  = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0]
+    dst_base = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577]
+    dst_ext  = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13]
+
+    htab = list()
+    hi = 0
+    while hi < 4096
+        push(htab, 0 - 1)
+        hi = hi + 1
+    end
+    prev_win = list()
+    wi = 0
+    while wi < 32768
+        push(prev_win, 0 - 1)
+        wi = wi + 1
+    end
+
+    pos = 0
+    while pos < n
+        best_len = 0
+        best_dist = 0
+        if pos + 3 <= n
+            b0 = mem_byte_read(data, pos) & 255
+            b1 = mem_byte_read(data, pos + 1) & 255
+            b2 = mem_byte_read(data, pos + 2) & 255
+            h = ((b0 * 257) ^ (b1 * 131) ^ (b2 * 17)) & 4095
+            cand = htab[h]
+            list_set(prev_win, pos & 32767, cand)
+            list_set(htab, h, pos)
+
+            max_l = n - pos
+            if max_l > 258
+                max_l = 258
+            end
+            steps = 0
+            while cand >= 0 and (pos - cand) <= 32768 and steps < 32
+                if best_len < 3 or (mem_byte_read(data, cand + best_len) & 255) == (mem_byte_read(data, pos + best_len) & 255)
+                    ml = 0
+                    while ml < max_l and (mem_byte_read(data, cand + ml) & 255) == (mem_byte_read(data, pos + ml) & 255)
+                        ml = ml + 1
+                    end
+                    if ml >= 3 and ml > best_len
+                        best_len = ml
+                        best_dist = pos - cand
+                        if best_len >= 258
+                            break
+                        end
+                    end
+                end
+                nxt_cand = prev_win[cand & 32767]
+                if nxt_cand >= cand
+                    break
+                end
+                cand = nxt_cand
+                steps = steps + 1
+            end
+        end
+
+        if best_len >= 3
+            li = 28
+            while li > 0 and len_base[li] > best_len
+                li = li - 1
+            end
+            _fd_def_emit_fixed_lit(out, wst, 257 + li)
+            if len_ext[li] > 0
+                _fd_def_write_bits(out, wst, best_len - len_base[li], len_ext[li])
+            end
+            di = 29
+            while di > 0 and dst_base[di] > best_dist
+                di = di - 1
+            end
+            _fd_def_write_bits(out, wst, _fd_def_rev_bits(di, 5), 5)
+            if dst_ext[di] > 0
+                _fd_def_write_bits(out, wst, best_dist - dst_base[di], dst_ext[di])
+            end
+
+            step = 1
+            while step < best_len and pos + step + 3 <= n
+                mb0 = mem_byte_read(data, pos + step) & 255
+                mb1 = mem_byte_read(data, pos + step + 1) & 255
+                mb2 = mem_byte_read(data, pos + step + 2) & 255
+                mh = ((mb0 * 257) ^ (mb1 * 131) ^ (mb2 * 17)) & 4095
+                list_set(prev_win, (pos + step) & 32767, htab[mh])
+                list_set(htab, mh, pos + step)
+                step = step + 1
+            end
+            pos = pos + best_len
+        else
+            _fd_def_emit_fixed_lit(out, wst, mem_byte_read(data, pos) & 255)
+            pos = pos + 1
+        end
+    end
+
+    _fd_def_emit_fixed_lit(out, wst, 256)
+    _fd_def_flush_bits(out, wst)
+    res = buf_to_str(out)
+    buf_free(out)
+    return res
+end
+
 fn fd_gzip_compress(data: str) -> str
-    comp = fd_deflate_store_compress(data)
+    comp = fd_deflate_compress(data)
     crc = fd_crc32(data)
     isize = len(data) & 4294967295
     out = buf_new(len(comp) + 20)
@@ -172,12 +336,12 @@ fn fd_gzip_compress(data: str) -> str
 end
 
 fn fd_zlib_compress(data: str) -> str
-    comp = fd_deflate_store_compress(data)
+    comp = fd_deflate_compress(data)
     adler = fd_adler32(data)
     out = buf_new(len(comp) + 8)
-    // CMF=0x78 (deflate, 32K window), FLG=0x01 (FCHECK makes (0x78*256+0x01)%31 == 0)
+    // CMF=0x78 (deflate, 32K window), FLG=0x9C (default compression, (0x78*256+0x9C)%31 == 0)
     buf_write_byte(out, 120)
-    buf_write_byte(out, 1)
+    buf_write_byte(out, 156)
     buf_write_str(out, comp)
     _def_write_u32_be(out, adler)
     res = buf_to_str(out)

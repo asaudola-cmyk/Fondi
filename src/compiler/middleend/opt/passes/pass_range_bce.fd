@@ -250,6 +250,37 @@ fn pass_range_bce_run fn_obj
         while li < len(loops)
             lp = get(loops, li)
             iv = lp.loop_ind_var
+            if iv != 0 and lp.loop_ind_step_val > 0 and (lp.loop_ind_pred == CMP_SLT or lp.loop_ind_pred == CMP_SLE)
+                init_v = lp.loop_ind_init_ssa
+                if init_v != 0 and _prb_is_const_val(init_v) == 1 and init_v.const_val >= 0
+                    // Proven non-negative induction variable `iv >= 0`: annotate `iv / C` and `iv % C` (C >= 1)
+                    // with INST_FLAG_UNSIGNED + INST_FLAG_NO_DIV0 so backend drops signed negative-fixup code!
+                    ubi = 0
+                    while ubi < len(lp.loop_blocks)
+                        ubl = get(lp.loop_blocks, ubi)
+                        if ubl != lp.loop_preheader_lbl
+                            ubb = ir_function_find_block(fn_obj, ubl)
+                            if ubb != 0
+                                uii = 0
+                                while uii < len(ubb.instructions)
+                                    ui = get(ubb.instructions, uii)
+                                    if ui.is_dead == 0 and (ui.op == OP_DIV or ui.op == OP_MOD) and len(ui.operands) >= 2
+                                        if get(ui.operands, 0) == iv
+                                            udiv = get(ui.operands, 1)
+                                            if _prb_is_const_val(udiv) == 1 and udiv.const_val >= 1 and udiv.vtype != "f64"
+                                                ui.extra_int = ui.extra_int | INST_FLAG_NONNEG | INST_FLAG_NO_DIV0
+                                                hits = hits + 1
+                                            end
+                                        end
+                                    end
+                                    uii = uii + 1
+                                end
+                            end
+                        end
+                        ubi = ubi + 1
+                    end
+                end
+            end
             if iv != 0 and lp.loop_ind_step_val == 1 and lp.loop_ind_pred == CMP_SLT
                 init_v = lp.loop_ind_init_ssa
                 bnd_v = lp.loop_ind_bound_val

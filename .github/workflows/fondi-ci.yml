@@ -1,7 +1,7 @@
 name: Fondi 0.0.01 CI
 
 # Verifies 3-stage Static-PIE deterministic -O2 bootstrap, W^X (0 RWE) audit across bin/*,
-# 228 regression suites, root fondi.lock + capability verification, utso/examples compile sweeps,
+# 229 regression suites, root fondi.lock + capability verification, utso/examples compile sweeps,
 # valid OPC .vsix packaging, --kavach & --prove, fuzz --cov, chaos, Node V8 WASM execution,
 # RISC-V 64 live VM parity, Shared .so + DWARF v5 (-g + fondi-dbg), Windows PE32+, macOS Mach-O & ARM64.
 
@@ -71,8 +71,10 @@ jobs:
           ./bin/fondic src/tools/fondi_fmt.fd --kavach -O2 -o /tmp/ci_kv_fmt
           ./bin/fondic src/tools/fondi_inspect.fd --kavach -O2 -o /tmp/ci_kv_ins
           rm -f /tmp/ci_kv_doc /tmp/ci_kv_fmt /tmp/ci_kv_ins
+          ./bin/fondi prove --rules
           ./bin/fondi prove examples/04_refinement_types_and_proof.fd
           ./bin/fondi check examples/03_kavach_capabilities.fd
+          ./bin/fondi check --verify-ssa-diff examples/01_hello_bilingual.fd
           ./bin/fondi inspect --selftest
           ./bin/fondi bench --quick
 

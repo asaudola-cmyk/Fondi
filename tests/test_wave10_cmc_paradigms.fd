@@ -1,0 +1,334 @@
+#![loose]
+//============================================================================
+// Fondi 0.0.01 Test Suite (Test 229): Wave 10 — CMC Paradigms, Static Gates,
+// Srota HAL, Bit-Blasting Prover, LZ77 Deflate, O(log N) PQ, GPU SPIR-V & Verilog
+// File: tests/test_wave10_cmc_paradigms.fd
+//============================================================================
+
+include "utso/io"
+include "utso/memory"
+include "utso/srota.fd"
+include "utso/cmc.fd"
+include "utso/std/deflate.fd"
+include "utso/core/collections.fd"
+include "utso/crypto/aes.fd"
+include "src/compiler/backend/emulators/gpu_spirv_runner.fd"
+
+fn w10_assert(cond: i64, msg: str) -> i64 {
+    if cond == 0 {
+        say "FAIL [Wave 10 CMC]: " + msg
+        exit(1)
+    }
+    return 1
+}
+
+fn w10_spawn(cmd: str, a1: str, a2: str, a3: str, a4: str, a5: str) -> i64 {
+    argv = syscall(9, 0, 96, 3, 34, -1, 0)
+    mem_word_write(argv, 0, cmd)
+    idx = 1
+    if len(a1) > 0 { mem_word_write(argv, idx * 8, a1); idx = idx + 1 }
+    if len(a2) > 0 { mem_word_write(argv, idx * 8, a2); idx = idx + 1 }
+    if len(a3) > 0 { mem_word_write(argv, idx * 8, a3); idx = idx + 1 }
+    if len(a4) > 0 { mem_word_write(argv, idx * 8, a4); idx = idx + 1 }
+    if len(a5) > 0 { mem_word_write(argv, idx * 8, a5); idx = idx + 1 }
+    mem_word_write(argv, idx * 8, 0)
+
+    env = syscall(9, 0, 32, 3, 34, -1, 0)
+    p = "PATH=/usr/local/bin:/usr/bin:/bin"
+    mem_word_write(env, 0, p)
+    mem_word_write(env, 8, 0)
+
+    st = syscall(9, 0, 8, 3, 34, -1, 0)
+    mem_word_write(st, 0, 0)
+
+    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0 {
+        nfd = syscall(2, "/dev/null", 2, 0, 0, 0, 0)
+        if nfd >= 0 {
+            syscall(33, nfd, 1, 0, 0, 0, 0)
+            syscall(33, nfd, 2, 0, 0, 0, 0)
+            syscall(3, nfd, 0, 0, 0, 0, 0)
+        }
+        syscall(59, cmd, argv, env, 0, 0, 0)
+        syscall(60, 127, 0, 0, 0, 0, 0)
+    }
+    syscall(61, pid, st, 0, 0, 0, 0)
+    raw = mem_word_read(st, 0)
+    code = (raw / 256) % 256
+    if (raw & 127) != 0 { code = 128 + (raw & 127) }
+    syscall(11, argv, 96, 0, 0, 0, 0)
+    syscall(11, env, 32, 0, 0, 0, 0)
+    syscall(11, st, 8, 0, 0, 0, 0)
+    return code
+}
+
+fn w10_str_contains(hay: str, needle: str) -> i64 {
+    lh = len(hay)
+    ln = len(needle)
+    if ln == 0 { return 1 }
+    if lh < ln { return 0 }
+    i = 0
+    while i <= lh - ln {
+        if str_sub(hay, i, i + ln) == needle {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn w10_unlink(path: str) -> i64 {
+    syscall(87, path, 0, 0, 0, 0, 0)
+    return 0
+}
+
+fn test_1_srota_32op_hal() -> i64 {
+    say "  -> [1/6] Eka-Srota 32-op Capability HAL, W^X & SPSC Channel..."
+    w10_assert(srota_op_count() == 32, "Eka-Srota exposes 32 canonical ops")
+
+    root = srota_init_root_cap()
+    fscap = srota_cap_attenuate_fs(root, "/sandbox/data")
+    w10_assert(srota_fs_check(fscap, "/sandbox/data/item.bin") == 1, "allowed subpath")
+    w10_assert(srota_fs_check(fscap, "/sandbox/data/../etc/passwd") == 0, "blocks .. traversal")
+    w10_assert(srota_fs_check(fscap, "/sandbox/data_evil/x") == 0, "blocks prefix confusion")
+
+    netcap = srota_cap_attenuate_net(root, "*.fondi.dev")
+    w10_assert(srota_net_check(netcap, "api.fondi.dev") == 1, "wildcard domain match")
+    w10_assert(srota_net_check(netcap, "evil.example.com") == 0, "rejects unauthorized host")
+
+    pg = srota_vmem_reserve(4096)
+    w10_assert(pg != 0 and pg != -1, "vmem_reserve mmap succeeded")
+    w10_assert(srota_vmem_protect(pg, 4096, SROTA_PROT_WRITE() | SROTA_PROT_EXEC()) == -1, "W^X rejects PROT_WRITE|PROT_EXEC")
+    w10_assert(srota_vmem_protect(pg, 4096, 7) == -1, "W^X rejects RWX=7")
+    w10_assert(srota_vmem_protect(pg, 4096, SROTA_PROT_READ() | SROTA_PROT_WRITE()) == 0, "RW permitted")
+    srota_vmem_release(pg, 4096)
+
+    w10_assert(srota_mono_ns() > 0, "monotonic clock > 0")
+    dit_rc = srota_enable_hw_dit()
+    w10_assert(dit_rc >= 0, "Ring-3 DIT speculation query succeeded cleanly")
+
+    ch = srota_channel_new(4096)
+    w10_assert(ch != 0 and ch != -1, "SrotaChannel allocated")
+    w10_assert(srota_channel_send_u64(ch, 123456789) == 1, "channel send ok")
+    w10_assert(srota_channel_send_u64(ch, 987654321) == 1, "channel send 2 ok")
+    w10_assert(srota_channel_len(ch) == 2, "channel len == 2")
+    w10_assert(srota_channel_recv_u64(ch) == 123456789, "FIFO recv 1 exact")
+    w10_assert(srota_channel_recv_u64(ch) == 987654321, "FIFO recv 2 exact")
+    srota_channel_free(ch)
+    return 1
+}
+
+fn test_2_cmc_six_libraries() -> i64 {
+    say "  -> [2/6] All 6 Utso CMC Libraries (Z-Set, Q32.32 RevNet, Kshetra, BitWeaving, Lattice, ProofCert)..."
+    // 1. Sutra-Delta: Leibniz equijoin
+    za = zset_new(); zset_add(za, "k1", 2); zset_add(za, "k2", 1)
+    zb = zset_new(); zset_add(zb, "k1", 3); zset_add(zb, "k2", 4)
+    da = zset_new(); zset_add(da, "k1", 1); zset_add(da, "k2", -1)
+    db = zset_new(); zset_add(db, "k1", 2)
+    j_old = zset_equijoin(za, zb)
+    dj = delta_equijoin(za, da, zb, db)
+    j_inc = zset_apply_delta(j_old, dj)
+    j_full = zset_equijoin(zset_apply_delta(za, da), zset_apply_delta(zb, db))
+    w10_assert(zset_equals(j_inc, j_full) == 1, "Leibniz delta_equijoin exact match")
+
+    // 2. Samamukhi: Q32.32 reversible codec, KalaStepper (0 history), O(1) RevNet gradient
+    qa = q32_32_from_i64(7)
+    qb = q32_32_from_i64(6)
+    w10_assert(q32_32_to_i64(q32_32_mul(qa, qb)) == 42, "Q32.32 7*6==42")
+    enc = rev_codec_encode(31415926, 2026)
+    dec = rev_codec_decode(enc[0], enc[1])
+    w10_assert(dec[0] == 31415926 and dec[1] == 2026, "bijective Feistel codec roundtrip")
+    st = kala_stepper_new(q32_32_from_i64(5), q32_32_from_i64(2), q32_32_from_i64(1) / 8, q32_32_from_i64(1) / 4)
+    w10_assert(st.ks_history_bytes == 0, "zero-history symplectic stepper")
+    si = 0
+    while si < 20 { kala_step_forward(st); si = si + 1 }
+    while si > 0 { kala_step_back(st); si = si - 1 }
+    w10_assert(st.ks_x == q32_32_from_i64(5) and st.ks_v == q32_32_from_i64(2), "20-step exact time reversal")
+    ws = [q32_32_from_i64(1) / 4, q32_32_from_i64(1) / 8, q32_32_from_i64(1) / 16, q32_32_from_i64(1) / 4]
+    rg = rev_nn_grad_o1_mem(q32_32_from_i64(2), q32_32_from_i64(3), ws, q32_32_from_i64(1), q32_32_from_i64(1))
+    w10_assert(rg.rgr_peak_act_slots == 2, "O(1) activation slots in RevNet backprop")
+
+    // 3. Kshetra-Vayu: region reset, FBIP reuse, GenArena stale handle trap
+    reg = kshetra_new(8192)
+    mk = kshetra_mark(reg)
+    p1 = kshetra_alloc(reg, 64)
+    w10_assert(p1 != 0, "kshetra_alloc ok")
+    kshetra_reset(reg, mk)
+    kshetra_destroy(reg)
+
+    ga = gen_arena_new(8)
+    h1 = gen_insert(ga, 999)
+    w10_assert(gen_get(ga, h1) == 999, "gen_get valid")
+    w10_assert(gen_remove(ga, h1) == 1, "gen_remove ok")
+    w10_assert(gen_get(ga, h1) == -1, "gen_get stale handle rejected")
+
+    // 4. Stambha-Manifold: BitWeaving/V + Strip-Mined sum + Dilated Morton + vEB
+    ec = ecol_new(10, 1000, 130)
+    ci = 0
+    exp_sum = 0
+    exp_ge = 0
+    while ci < 130 {
+        v = 10 + ((ci * 17) % 500)
+        ecol_set(ec, ci, v)
+        exp_sum = exp_sum + v
+        if v >= 250 { exp_ge = exp_ge + 1 }
+        ci = ci + 1
+    }
+    w10_assert(ecol_sum_strip_mined(ec) == exp_sum, "strip-mined column sum parity")
+    w10_assert(ecol_count_ge_bitweave(ec, 250) == exp_ge, "BitWeaving/V GE count parity")
+    m = morton2d_encode(12345, 54321)
+    w10_assert(morton2d_decode_x(m) == 12345 and morton2d_decode_y(m) == 54321, "Dilated Morton roundtrip")
+    veb = veb_build([2, 5, 9, 14, 21, 33, 55, 89])
+    w10_assert(veb_contains(veb, 21) == 1 and veb_contains(veb, 22) == 0, "vEB tree search")
+
+    // 5. Pravaha-Alok: CRDT laws & deterministic KalaSim
+    w10_assert(lattice_verify_laws(11, 29, 7, LATTICE_MAX()) == 1, "lattice ACI laws verified")
+    ks1 = kalasim_new(42); kalasim_schedule(ks1, 5, 1, 10); kalasim_schedule(ks1, 2, 1, 20); kalasim_run_all(ks1)
+    ks2 = kalasim_new(42); kalasim_schedule(ks2, 5, 1, 10); kalasim_schedule(ks2, 2, 1, 20); kalasim_run_all(ks2)
+    w10_assert(ks1.ksim_trace_hash == ks2.ksim_trace_hash, "deterministic --sim-seed replay")
+
+    // 6. Kavach-Pramana: Ed25519 + SHA-256 FDPC proof cert & tamper detection
+    payload = [70, 68, 78, 49, 1, 2, 3, 4]
+    seed = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]
+    cert = kp_build_proof_cert(payload, 1, 15, 7, seed)
+    w10_assert(kp_verify_proof_cert(cert, payload, 15, 7) == 1, "FDPC proof cert verified")
+    list_set(payload, 2, 99)
+    w10_assert(kp_verify_proof_cert(cert, payload, 15, 7) == 0, "FDPC detects payload tampering")
+    return 1
+}
+
+fn test_3_deflate_pq_and_ct_aes() -> i64 {
+    say "  -> [3/6] Real LZ77 Deflate Compression, O(log N) PQ & CT AES S-box..."
+    src = "FONDI_CMC_MANIFOLD_2026_" + "FONDI_CMC_MANIFOLD_2026_" + "FONDI_CMC_MANIFOLD_2026_" + "FONDI_CMC_MANIFOLD_2026_" + "FONDI_CMC_MANIFOLD_2026_" + "FONDI_CMC_MANIFOLD_2026_" + "FONDI_CMC_MANIFOLD_2026_" + "FONDI_CMC_MANIFOLD_2026_"
+    comp = fd_deflate_compress(src)
+    w10_assert(len(comp) < len(src) / 2, "LZ77+FixedHuffman compresses repetitive data >2x (" + str(len(src)) + " -> " + str(len(comp)) + ")")
+    dec = fd_deflate_decompress(comp)
+    w10_assert(dec.fdr_ok == 1 and dec.fdr_data == src, "LZ77 deflate roundtrip exact")
+
+    pq = pq_new()
+    i = 200
+    while i >= 1 {
+        pr = (i * 37) % 199
+        pq = pq_push(pq, pr, pr)
+        i = i - 1
+    }
+    w10_assert(pq_size(pq) == 200, "PQ size == 200")
+    prev_p = -1
+    popped = 0
+    while pq_is_empty(pq) == 0 {
+        top_p = pq_peek(pq)
+        pq = pq_pop(pq)
+        w10_assert(top_p >= prev_p, "min-heap monotonic priority pop")
+        prev_p = top_p
+        popped = popped + 1
+    }
+    w10_assert(popped == 200, "PQ popped all 200 elements")
+    w10_assert(aes_sbox_ct(0) == 99 and aes_sbox_ct(1) == 124 and aes_sbox_ct(255) == 22, "FIPS-197 CT algebraic AES S-box anchors")
+    return 1
+}
+
+fn test_4_cli_prover_diff_and_targets() -> i64 {
+    say "  -> [4/6] pure-Fondi prove --rules, --verify-ssa-diff, SPIR-V GPU, Verilog & Tools..."
+    w10_assert(w10_spawn("./bin/fondi", "prove", "--rules", "", "", "") == 0, "fondi prove --rules exit 0")
+    w10_assert(w10_spawn("./bin/fondi", "check", "--verify-ssa-diff", "examples/01_hello_bilingual.fd", "", "") == 0, "--verify-ssa-diff exit 0")
+    w10_assert(w10_spawn("./bin/fondi-fmt", "--stdout", "examples/01_hello_bilingual.fd", "", "", "") == 0, "fondi-fmt --stdout exit 0")
+
+    spv_out = "/tmp/w10_test_gpu.spv"
+    w10_assert(w10_spawn("./bin/fondic", "examples/01_hello_bilingual.fd", "--target=gpu", "-o", spv_out, "") == 0, "--target=gpu emits .spv")
+    gr = gpu_spirv_runner_new()
+    w10_assert(gpu_spirv_runner_load_file(gr, spv_out) == 1, "gpu_spirv_runner strict validation passed")
+    w10_assert(gr.gsr_num_instructions >= 10, "SPIR-V compute stream has >= 10 instructions")
+    has_fn_end = 0
+    opi = 0
+    while opi < gr.gsr_opcodes_found.len() {
+        if gr.gsr_opcodes_found[opi] == 56 { has_fn_end = 1 }
+        opi = opi + 1
+    }
+    w10_assert(has_fn_end == 1, "SPIR-V stream includes OpFunctionEnd(56)")
+    w10_unlink(spv_out)
+
+    v_src = "/tmp/w10_vlog_src.fd"
+    v_out = "/tmp/w10_vlog_hw.v"
+    file_write(v_src, "fn main() -> i64\n    a = 10\n    b = a + 5\n    c = b * 2\n    return c\nend\n")
+    w10_assert(w10_spawn("./bin/fondic", v_src, "--target=verilog", "-o", v_out, "") == 0, "--target=verilog exit 0")
+    v_code = file_read(v_out)
+    w10_assert(w10_str_contains(v_code, "wire [63:0] w_") == 1, "Verilog SSA combinational wire forwarding emitted")
+    w10_unlink(v_src)
+    w10_unlink(v_out)
+    return 1
+}
+
+fn test_5_static_cmc_rejection_gates() -> i64 {
+    say "  -> [5/6] Static Rejection Gates (@constant_time, @no_alloc, @reversible, Ownership & Proof)..."
+    p_ct_br = "/tmp/w10_neg_ct_br.fd"
+    p_ct_ix = "/tmp/w10_neg_ct_ix.fd"
+    p_na    = "/tmp/w10_neg_noalloc.fd"
+    p_rev   = "/tmp/w10_neg_rev.fd"
+    p_own   = "/tmp/w10_neg_own.fd"
+    p_prf   = "/tmp/w10_neg_prf.fd"
+    out_bin = "/tmp/w10_neg_out"
+
+    file_write(p_ct_br, "fn budget_ct_bad_branch(secret_key: i64) -> i64\n    if secret_key > 0\n        return 1\n    end\n    return 0\nend\nfn main() -> i64\n    return budget_ct_bad_branch(1)\nend\n")
+    w10_assert(w10_spawn("./bin/fondic", p_ct_br, "-o", out_bin, "", "") != 0, "reject secret branch in CT fn")
+
+    file_write(p_ct_ix, "fn budget_ct_bad_idx(secret_key: i64, tbl: list) -> i64\n    return tbl[secret_key]\nend\nfn main() -> i64\n    return budget_ct_bad_idx(0, [1, 2])\nend\n")
+    w10_assert(w10_spawn("./bin/fondic", p_ct_ix, "-o", out_bin, "", "") != 0, "reject secret index in CT fn")
+
+    file_write(p_na, "fn budget_no_alloc_bad() -> i64\n    xs = list()\n    push(xs, 1)\n    return 1\nend\nfn main() -> i64\n    return budget_no_alloc_bad()\nend\n")
+    w10_assert(w10_spawn("./bin/fondic", p_na, "-o", out_bin, "", "") != 0, "reject list()/push() in no_alloc fn")
+
+    file_write(p_rev, "fn bij_bad(x: i64) -> i64\n    y = 1\n    y = 2\n    return y + x\nend\nfn main() -> i64\n    return bij_bad(3)\nend\n")
+    w10_assert(w10_spawn("./bin/fondic", p_rev, "-o", out_bin, "", "") != 0, "reject destructive overwrite in reversible fn")
+
+    file_write(p_own, "fn bad_zone() -> i64\n    r = 0\n    zone {\n        p = 42\n        r = &p\n    }\n    return r\nend\nfn main() -> i64\n    return bad_zone()\nend\n")
+    w10_assert(w10_spawn("./bin/fondic", "--strict-ownership", p_own, "-o", out_bin, "") != 0, "reject &p escape from zone")
+
+    file_write(p_prf, "fn bad_div(n: i64) -> i64\n    d = 2\n    d -= 2\n    return n / d\nend\nfn main() -> i64\n    return bad_div(10)\nend\n")
+    w10_assert(w10_spawn("./bin/fondic", "--prove", p_prf, "-o", out_bin, "") != 0, "--prove catches AssignOp -= zero divisor")
+
+    p_prf_loop = "/tmp/w10_neg_prf_loop.fd"
+    file_write(p_prf_loop, "type NonZero = i64 where self != 0\nfn safe_div(n: i64, d: NonZero) -> i64\n    return n / d\nend\nfn bad_loop_div(n: i64) -> i64\n    d = 2\n    i = 0\n    while i < 2\n        d = d - 1\n        i = i + 1\n    end\n    return safe_div(n, d)\nend\nfn main() -> i64\n    return bad_loop_div(10)\nend\n")
+    w10_assert(w10_spawn("./bin/fondic", "--prove", p_prf_loop, "-o", out_bin, "") != 0, "--prove catches loop-mutated divisor")
+    w10_unlink(p_prf_loop)
+
+    w10_unlink(p_ct_br); w10_unlink(p_ct_ix); w10_unlink(p_na)
+    w10_unlink(p_rev); w10_unlink(p_own); w10_unlink(p_prf); w10_unlink(out_bin)
+    return 1
+}
+
+fn test_6_constant_divmod_nonneg_opt() -> i64 {
+    say "  -> [6/6] Loop INST_FLAG_NONNEG Div/Mod Parity & Fast Codegen..."
+    i = 0
+    s_pow2 = 0
+    s_magic = 0
+    while i < 200 {
+        s_pow2 = s_pow2 + (i / 8) + (i % 8)
+        s_magic = s_magic + (i / 7) + (i % 7)
+        i = i + 1
+    }
+    d8 = 8
+    d7 = 7
+    j = 0
+    e_pow2 = 0
+    e_magic = 0
+    while j < 200 {
+        e_pow2 = e_pow2 + (j / d8) + (j % d8)
+        e_magic = e_magic + (j / d7) + (j % d7)
+        j = j + 1
+    }
+    w10_assert(s_pow2 == e_pow2, "loop non-negative pow2 div/mod parity")
+    w10_assert(s_magic == e_magic, "loop non-negative magic div/mod parity")
+    return 1
+}
+
+fn main() -> i64 uses [Io, Fs, Clock, Silicon] {
+    say "=== Running Test 229: Wave 10 Fondi CMC v2 Master Blueprint ==="
+    test_1_srota_32op_hal()
+    test_2_cmc_six_libraries()
+    test_3_deflate_pq_and_ct_aes()
+    test_4_cli_prover_diff_and_targets()
+    test_5_static_cmc_rejection_gates()
+    test_6_constant_divmod_nonneg_opt()
+    say "PASS: test_wave10_cmc_paradigms (All 6 Wave 10 CMC verification gates passed!)"
+    return 0
+}

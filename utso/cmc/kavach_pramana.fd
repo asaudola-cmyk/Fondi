@@ -1,0 +1,320 @@
+#![loose]
+//============================================================================
+// Fondi 0.0.01 CMC Library — Ed25519 Proof-Carrying Certificates (FDPC\x01)
+// Module: utso/cmc/kavach_pramana.fd
+//============================================================================
+// WHY: Builds and verifies `.fondi.proof` (`FDPC\x01`) binary certificates
+// binding an artifact's SHA-256 digest, W^X `0 RWE` verification, capability
+// mask, and budget flags under an RFC 8032 Ed25519 signature.
+//
+// Wire Format (160 bytes, little-endian):
+//   0..4   : Magic "FDPC\x01" ([70, 68, 80, 67, 1])
+//   5      : wx_zero_rwe (1 = proven 0 RWE, 0 = rejected)
+//   6..7   : cert_flags (LE u16 = 1)
+//   8..15  : cap_mask (LE u64)
+//   16..23 : budget_flags (LE u64)
+//   24..31 : binary_len (LE u64)
+//   32..63 : sha256(binary_bytes) (32 bytes)
+//   64..95 : signer Ed25519 public key (32 bytes)
+//   96..159: Ed25519 signature over bytes 0..95 (64 bytes)
+
+import "utso/crypto/sha256"
+import "utso/crypto/ed25519"
+
+fn _kp_u64_shr(x: i64, k: i64) -> i64
+    if k <= 0
+        return x
+    end
+    if k >= 64
+        return 0
+    end
+    v = (x >> 1) & 9223372036854775807
+    if k == 1
+        return v
+    end
+    return v >> (k - 1)
+end
+
+fn _kp_push_u16_le(buf: list, val: i64) -> i64
+    push(buf, val & 255)
+    push(buf, _kp_u64_shr(val, 8) & 255)
+    return 0
+end
+
+fn _kp_push_u64_le(buf: list, val: i64) -> i64
+    i = 0
+    while i < 8
+        push(buf, _kp_u64_shr(val, i * 8) & 255)
+        i = i + 1
+    end
+    return 0
+end
+
+fn _kp_read_u16_le(buf: list, off: i64) -> i64
+    b0 = buf[off] & 255
+    b1 = buf[off + 1] & 255
+    return b0 | (b1 << 8)
+end
+
+fn _kp_read_u32_le(buf: list, off: i64) -> i64
+    b0 = buf[off] & 255
+    b1 = buf[off + 1] & 255
+    b2 = buf[off + 2] & 255
+    b3 = buf[off + 3] & 255
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+fn _kp_read_u64_le(buf: list, off: i64) -> i64
+    acc = 0
+    i = 0
+    while i < 8
+        b = buf[off + i] & 255
+        acc = acc | (b << (i * 8))
+        i = i + 1
+    end
+    return acc
+end
+
+fn kp_elf_check_zero_rwe(elf_bytes: list) -> i64
+    // WHY: Audits ELF64 PT_LOAD segments so any segment combining PF_W (2) and
+    // PF_X (1) fails W^X enforcement before proof issuance or execution.
+    if elf_bytes == 0 or len(elf_bytes) < 64
+        return 0
+    end
+    // Magic \x7FELF and EI_CLASS == 2 (ELFCLASS64)
+    if (elf_bytes[0] & 255) != 127 or (elf_bytes[1] & 255) != 69 or (elf_bytes[2] & 255) != 76 or (elf_bytes[3] & 255) != 70
+        return 0
+    end
+    if (elf_bytes[4] & 255) != 2
+        return 0
+    end
+    phoff = _kp_read_u64_le(elf_bytes, 32)
+    phentsz = _kp_read_u16_le(elf_bytes, 54)
+    phnum = _kp_read_u16_le(elf_bytes, 56)
+    if phoff < 64 or phentsz < 56 or phnum <= 0
+        return 0
+    end
+    n = len(elf_bytes)
+    if phoff + (phnum * phentsz) > n
+        return 0
+    end
+    i = 0
+    while i < phnum
+        poff = phoff + (i * phentsz)
+        ptype = _kp_read_u32_le(elf_bytes, poff)
+        pflags = _kp_read_u32_le(elf_bytes, poff + 4)
+        // PT_LOAD == 1; reject PF_W | PF_X == 3
+        if ptype == 1 and (pflags & 3) == 3
+            return 0
+        end
+        i = i + 1
+    end
+    return 1
+end
+
+fn kp_build_proof_cert(binary_bytes: list, wx_zero_rwe: i64, cap_mask: i64, budget_flags: i64, secret_seed32: list) -> list
+    if binary_bytes == 0 or secret_seed32 == 0 or len(secret_seed32) != 32
+        return list()
+    end
+    kp = ed25519_keygen(secret_seed32)
+    digest = sha256_hash_bytes(binary_bytes)
+
+    tbs = list()
+    // Magic: "FDPC\x01"
+    push(tbs, 70)
+    push(tbs, 68)
+    push(tbs, 80)
+    push(tbs, 67)
+    push(tbs, 1)
+    if wx_zero_rwe != 0
+        push(tbs, 1)
+    else
+        push(tbs, 0)
+    end
+    _kp_push_u16_le(tbs, 1)
+    _kp_push_u64_le(tbs, cap_mask)
+    _kp_push_u64_le(tbs, budget_flags)
+    _kp_push_u64_le(tbs, len(binary_bytes))
+
+    i = 0
+    while i < 32
+        push(tbs, digest[i] & 255)
+        i = i + 1
+    end
+    i = 0
+    while i < 32
+        push(tbs, kp.public_key[i] & 255)
+        i = i + 1
+    end
+
+    sig = ed25519_sign(secret_seed32, tbs)
+    cert = list()
+    i = 0
+    while i < 96
+        push(cert, tbs[i] & 255)
+        i = i + 1
+    end
+    i = 0
+    while i < 64
+        push(cert, sig[i] & 255)
+        i = i + 1
+    end
+    return cert
+end
+
+fn kp_verify_proof_cert(cert_bytes: list, binary_bytes: list, expected_cap_mask: i64, expected_budget_flags: i64) -> i64
+    // WHY: Constant-time digest comparison + strict W^X 0-RWE + capability and
+    // budget mask validation followed by Ed25519 cryptographic signature check.
+    if cert_bytes == 0 or binary_bytes == 0 or len(cert_bytes) != 160
+        return 0
+    end
+    if (cert_bytes[0] & 255) != 70 or (cert_bytes[1] & 255) != 68 or (cert_bytes[2] & 255) != 80 or (cert_bytes[3] & 255) != 67 or (cert_bytes[4] & 255) != 1
+        return 0
+    end
+    if (cert_bytes[5] & 255) != 1
+        return 0
+    end
+    cap_mask = _kp_read_u64_le(cert_bytes, 8)
+    budget_flags = _kp_read_u64_le(cert_bytes, 16)
+    bin_len = _kp_read_u64_le(cert_bytes, 24)
+    if bin_len != len(binary_bytes)
+        return 0
+    end
+    if (cap_mask & expected_cap_mask) != expected_cap_mask
+        return 0
+    end
+    if (budget_flags & expected_budget_flags) != expected_budget_flags
+        return 0
+    end
+
+    actual_digest = sha256_hash_bytes(binary_bytes)
+    diff = 0
+    i = 0
+    while i < 32
+        diff = diff | ((cert_bytes[32 + i] & 255) ^ (actual_digest[i] & 255))
+        i = i + 1
+    end
+    if diff != 0
+        return 0
+    end
+
+    tbs = list()
+    i = 0
+    while i < 96
+        push(tbs, cert_bytes[i] & 255)
+        i = i + 1
+    end
+    pubkey = list()
+    i = 0
+    while i < 32
+        push(pubkey, cert_bytes[64 + i] & 255)
+        i = i + 1
+    end
+    sig = list()
+    i = 0
+    while i < 64
+        push(sig, cert_bytes[96 + i] & 255)
+        i = i + 1
+    end
+
+    return ed25519_verify(pubkey, tbs, sig)
+end
+
+fn kp_verify_proof_cert_with_pubkey(cert_bytes: list, binary_bytes: list, expected_pubkey: list, expected_cap_mask: i64, expected_budget_flags: i64) -> i64
+    if expected_pubkey == 0 or len(expected_pubkey) != 32 or cert_bytes == 0 or len(cert_bytes) != 160
+        return 0
+    end
+    diff = 0
+    i = 0
+    while i < 32
+        diff = diff | ((cert_bytes[64 + i] & 255) ^ (expected_pubkey[i] & 255))
+        i = i + 1
+    end
+    if diff != 0
+        return 0
+    end
+    return kp_verify_proof_cert(cert_bytes, binary_bytes, expected_cap_mask, expected_budget_flags)
+end
+
+fn kp_cert_cap_mask(cert_bytes: list) -> i64
+    if cert_bytes == 0 or len(cert_bytes) != 160
+        return 0
+    end
+    return _kp_read_u64_le(cert_bytes, 8)
+end
+
+fn kp_cert_budget_flags(cert_bytes: list) -> i64
+    if cert_bytes == 0 or len(cert_bytes) != 160
+        return 0
+    end
+    return _kp_read_u64_le(cert_bytes, 16)
+end
+
+fn kp_write_proof_file(path: str, cert_bytes: list) -> i64 uses [Fs, Silicon]
+    if len(path) == 0 or cert_bytes == 0 or len(cert_bytes) == 0
+        return -1
+    end
+    n = len(cert_bytes)
+    b = buf_new(n)
+    i = 0
+    while i < n
+        buf_write_byte(b, cert_bytes[i] & 255)
+        i = i + 1
+    end
+    // O_WRONLY (1) | O_CREAT (64) | O_TRUNC (512) = 577, mode 0644 = 420
+    fd = syscall(2, path, 577, 420, 0, 0, 0)
+    if fd < 0
+        buf_free(b)
+        return fd
+    end
+    ptr = buf_ptr(b)
+    written = 0
+    while written < n
+        nw = syscall(1, fd, ptr + written, n - written, 0, 0, 0)
+        if nw == -4
+            continue
+        end
+        if nw <= 0
+            syscall(3, fd, 0, 0, 0, 0, 0)
+            buf_free(b)
+            return -1
+        end
+        written = written + nw
+    end
+    syscall(3, fd, 0, 0, 0, 0, 0)
+    buf_free(b)
+    return written
+end
+
+fn kp_read_proof_file(path: str) -> list uses [Fs, Silicon]
+    out = list()
+    if len(path) == 0
+        return out
+    end
+    fd = syscall(2, path, 0, 0, 0, 0, 0)
+    if fd < 0
+        return out
+    end
+    tmp = syscall(9, 0, 4096, 3, 34, -1, 0)
+    if tmp <= 0
+        syscall(3, fd, 0, 0, 0, 0, 0)
+        return out
+    end
+    while 1 == 1
+        nr = syscall(0, fd, tmp, 4096, 0, 0, 0)
+        if nr == -4
+            continue
+        end
+        if nr <= 0
+            break
+        end
+        i = 0
+        while i < nr
+            push(out, mem_byte_read(tmp, i) & 255)
+            i = i + 1
+        end
+    end
+    syscall(11, tmp, 4096, 0, 0, 0, 0)
+    syscall(3, fd, 0, 0, 0, 0, 0)
+    return out
+end

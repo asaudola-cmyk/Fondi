@@ -70,6 +70,7 @@ OP_COPY               = 50 // SSA register-to-register copy (phi deconstruction)
 INST_FLAG_NO_DIV0     = 1  // Proven non-zero divisor (skip runtime _fondi_div_by_zero check)
 INST_FLAG_NO_NULL     = 2  // Proven non-null pointer (skip runtime _fondi_throw_null_deref check)
 INST_FLAG_UNSIGNED    = 4  // Unsigned arithmetic/shift semantics (div/udiv, rem/urem, shr/lshr)
+INST_FLAG_NONNEG      = 8  // Proven non-negative signed dividend (0 <= x <= INT64_MAX; skip signed div negative-fixup)
 
 //── 2. Comparison Predicates ──────────────────────────────────────────────────
 //WHY: Unifying relational comparisons under a single OP_CMP opcode with a predicate

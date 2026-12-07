@@ -1,0 +1,370 @@
+//============================================================================
+// Fondi 0.0.01 CMC Library — Isolated Regions, Perceus FBIP & GenArena
+// Module: utso/cmc/kshetra_vayu.fd
+//============================================================================
+// WHY: Provides (1) KshetraRegion thread-local arenas backed by independent
+// anonymous mmap pages (zero contention on global _heap_ptr), (2) Perceus
+// Functional-But-In-Place (FBIP) fixed-slot pools reusing last-use/freed
+// slots in-place, and (3) 64-bit generational Handle<T> (24-bit epoch |
+// 40-bit index) defeating use-after-free via monotonic epoch invalidation.
+
+fn _kv_u64_shr(x: i64, k: i64) -> i64
+    if k <= 0
+        return x
+    end
+    if k >= 64
+        return 0
+    end
+    v = (x >> 1) & 9223372036854775807
+    if k == 1
+        return v
+    end
+    return v >> (k - 1)
+end
+
+fn _kv_page_align(n: i64) -> i64
+    if n <= 0
+        return 4096
+    end
+    rem = n % 4096
+    if rem == 0
+        return n
+    end
+    return n + (4096 - rem)
+end
+
+fn _kv_align8(n: i64) -> i64
+    if n <= 0
+        return 8
+    end
+    rem = n % 8
+    if rem == 0
+        return n
+    end
+    return n + (8 - rem)
+end
+
+// ── 1. Thread-Local Isolated KshetraRegion (Independent mmap pages) ─────────
+struct KshetraRegion
+    kr_base: i64
+    kr_cap: i64
+    kr_offset: i64
+    kr_alive: i64
+end
+
+fn kshetra_new(cap: i64) -> KshetraRegion uses [Silicon]
+    // WHY: Maps a private anonymous slab directly from the kernel so concurrent
+    // threads never serialize on or corrupt a shared global heap bump pointer.
+    sz = _kv_page_align(cap)
+    base = syscall(9, 0, sz, 3, 34, -1, 0)
+    r = KshetraRegion()
+    if base <= 0
+        r.kr_base = 0
+        r.kr_cap = 0
+        r.kr_offset = 0
+        r.kr_alive = 0
+        return r
+    end
+    r.kr_base = base
+    r.kr_cap = sz
+    r.kr_offset = 0
+    r.kr_alive = 1
+    return r
+end
+
+fn kshetra_mark(r: KshetraRegion) -> i64
+    if r == 0 or r.kr_alive != 1
+        return -1
+    end
+    return r.kr_offset
+end
+
+fn kshetra_alloc(r: KshetraRegion, sz: i64) -> i64
+    if r == 0 or r.kr_alive != 1 or sz <= 0
+        return 0
+    end
+    asz = _kv_align8(sz)
+    off = r.kr_offset
+    if off + asz > r.kr_cap
+        return 0
+    end
+    r.kr_offset = off + asz
+    return r.kr_base + off
+end
+
+fn kshetra_reset(r: KshetraRegion, mark: i64) -> i64
+    if r == 0 or r.kr_alive != 1
+        return -1
+    end
+    if mark < 0 or mark > r.kr_offset
+        return -1
+    end
+    // Zero-scrub rolled-back suffix so stale bytes cannot leak into future allocations
+    p = r.kr_base + mark
+    nbytes = r.kr_offset - mark
+    words = nbytes / 8
+    wi = 0
+    while wi < words
+        mem_word_write(p, wi * 8, 0)
+        wi = wi + 1
+    end
+    bi = words * 8
+    while bi < nbytes
+        mem_byte_write(p, bi, 0)
+        bi = bi + 1
+    end
+    r.kr_offset = mark
+    return mark
+end
+
+fn kshetra_destroy(r: KshetraRegion) -> i64 uses [Silicon]
+    if r == 0 or r.kr_alive != 1
+        return 0
+    end
+    rc = syscall(11, r.kr_base, r.kr_cap, 0, 0, 0, 0)
+    r.kr_base = 0
+    r.kr_cap = 0
+    r.kr_offset = 0
+    r.kr_alive = 0
+    if rc < 0
+        return 0
+    end
+    return 1
+end
+
+// ── 2. Perceus Functional-But-In-Place Pool (FbipPool) ──────────────────────
+struct FbipPool
+    fp_base: i64
+    fp_map_bytes: i64
+    fp_slot_size: i64
+    fp_cap: i64
+    fp_next_idx: i64
+    fp_freelist: list
+    fp_in_use: list
+    fp_reuse_hits: i64
+    fp_fresh_allocs: i64
+end
+
+fn fbip_new(slot_size: i64, cap: i64) -> FbipPool uses [Silicon]
+    ssz = _kv_align8(slot_size)
+    c = cap
+    if c < 1
+        c = 16
+    end
+    map_bytes = _kv_page_align(ssz * c)
+    base = syscall(9, 0, map_bytes, 3, 34, -1, 0)
+    p = FbipPool()
+    p.fp_base = 0
+    p.fp_map_bytes = 0
+    p.fp_slot_size = ssz
+    p.fp_cap = 0
+    p.fp_next_idx = 0
+    p.fp_freelist = list()
+    p.fp_in_use = list()
+    p.fp_reuse_hits = 0
+    p.fp_fresh_allocs = 0
+    if base <= 0
+        return p
+    end
+    p.fp_base = base
+    p.fp_map_bytes = map_bytes
+    p.fp_cap = c
+    i = 0
+    while i < c
+        push(p.fp_in_use, 0)
+        i = i + 1
+    end
+    return p
+end
+
+fn fbip_alloc(pool: FbipPool) -> i64
+    if pool == 0 or pool.fp_base <= 0
+        return 0
+    end
+    n_free = len(pool.fp_freelist)
+    if n_free > 0
+        ptr = pool.fp_freelist[n_free - 1]
+        _fondi_list_pop(pool.fp_freelist)
+        idx = (ptr - pool.fp_base) / pool.fp_slot_size
+        list_set(pool.fp_in_use, idx, 1)
+        pool.fp_reuse_hits = pool.fp_reuse_hits + 1
+        return ptr
+    end
+    if pool.fp_next_idx >= pool.fp_cap
+        return 0
+    end
+    idx = pool.fp_next_idx
+    pool.fp_next_idx = idx + 1
+    list_set(pool.fp_in_use, idx, 1)
+    pool.fp_fresh_allocs = pool.fp_fresh_allocs + 1
+    return pool.fp_base + (idx * pool.fp_slot_size)
+end
+
+fn fbip_reuse_or_alloc(pool: FbipPool, prev_ptr: i64, refcount: i64) -> i64
+    // WHY: Perceus FBIP fast-path — when a value has unique ownership
+    // (refcount == 1) and sits in this pool, mutate its backing slot in-place
+    // with zero freelist round-trip or fresh slab bump.
+    if pool == 0 or pool.fp_base <= 0
+        return 0
+    end
+    if prev_ptr >= pool.fp_base and refcount == 1
+        off = prev_ptr - pool.fp_base
+        end_off = pool.fp_cap * pool.fp_slot_size
+        if off < end_off and (off % pool.fp_slot_size) == 0
+            idx = off / pool.fp_slot_size
+            if pool.fp_in_use[idx] == 1
+                pool.fp_reuse_hits = pool.fp_reuse_hits + 1
+                return prev_ptr
+            end
+        end
+    end
+    return fbip_alloc(pool)
+end
+
+fn fbip_free(pool: FbipPool, ptr: i64) -> i64
+    if pool == 0 or pool.fp_base <= 0 or ptr < pool.fp_base
+        return 0
+    end
+    off = ptr - pool.fp_base
+    end_off = pool.fp_cap * pool.fp_slot_size
+    if off >= end_off or (off % pool.fp_slot_size) != 0
+        return 0
+    end
+    idx = off / pool.fp_slot_size
+    if pool.fp_in_use[idx] != 1
+        return 0
+    end
+    list_set(pool.fp_in_use, idx, 0)
+    push(pool.fp_freelist, ptr)
+    return 1
+end
+
+fn fbip_destroy(pool: FbipPool) -> i64 uses [Silicon]
+    if pool == 0 or pool.fp_base <= 0
+        return 0
+    end
+    rc = syscall(11, pool.fp_base, pool.fp_map_bytes, 0, 0, 0, 0)
+    pool.fp_base = 0
+    pool.fp_map_bytes = 0
+    pool.fp_cap = 0
+    if rc < 0
+        return 0
+    end
+    return 1
+end
+
+// ── 3. Generational Handle<T> Arena (24-bit Epoch | 40-bit Index) ───────────
+struct GenArena
+    ga_vals: list
+    ga_epochs: list
+    ga_occupied: list
+    ga_freelist: list
+    ga_cap: i64
+    ga_live: i64
+end
+
+fn gen_handle_epoch(handle: i64) -> i64
+    return _kv_u64_shr(handle, 40) & 16777215
+end
+
+fn gen_handle_index(handle: i64) -> i64
+    return handle & 1099511627775
+end
+
+fn _gen_pack_handle(epoch: i64, idx: i64) -> i64
+    return ((epoch & 16777215) << 40) | (idx & 1099511627775)
+end
+
+fn gen_arena_new(cap: i64) -> GenArena
+    c = cap
+    if c < 1
+        c = 16
+    end
+    a = GenArena()
+    a.ga_vals = list()
+    a.ga_epochs = list()
+    a.ga_occupied = list()
+    a.ga_freelist = list()
+    a.ga_cap = c
+    a.ga_live = 0
+    return a
+end
+
+fn gen_insert(arena: GenArena, val: i64) -> i64
+    if arena == 0
+        return -1
+    end
+    nf = len(arena.ga_freelist)
+    if nf > 0
+        idx = arena.ga_freelist[nf - 1]
+        _fondi_list_pop(arena.ga_freelist)
+        list_set(arena.ga_vals, idx, val)
+        list_set(arena.ga_occupied, idx, 1)
+        arena.ga_live = arena.ga_live + 1
+        return _gen_pack_handle(arena.ga_epochs[idx], idx)
+    end
+    idx = len(arena.ga_vals)
+    if idx >= arena.ga_cap
+        arena.ga_cap = arena.ga_cap * 2
+    end
+    push(arena.ga_vals, val)
+    // Start epoch at 1 so valid handles are always non-zero
+    push(arena.ga_epochs, 1)
+    push(arena.ga_occupied, 1)
+    arena.ga_live = arena.ga_live + 1
+    return _gen_pack_handle(1, idx)
+end
+
+fn gen_is_valid(arena: GenArena, handle: i64) -> i64
+    if arena == 0 or handle <= 0
+        return 0
+    end
+    idx = gen_handle_index(handle)
+    ep = gen_handle_epoch(handle)
+    if ep == 0 or idx < 0 or idx >= len(arena.ga_vals)
+        return 0
+    end
+    if arena.ga_occupied[idx] != 1
+        return 0
+    end
+    if arena.ga_epochs[idx] != ep
+        return 0
+    end
+    return 1
+end
+
+fn gen_get(arena: GenArena, handle: i64) -> i64
+    if gen_is_valid(arena, handle) == 0
+        return -1
+    end
+    idx = gen_handle_index(handle)
+    return arena.ga_vals[idx]
+end
+
+fn gen_set(arena: GenArena, handle: i64, val: i64) -> i64
+    if gen_is_valid(arena, handle) == 0
+        return -1
+    end
+    idx = gen_handle_index(handle)
+    list_set(arena.ga_vals, idx, val)
+    return 1
+end
+
+fn gen_remove(arena: GenArena, handle: i64) -> i64
+    // WHY: Incrementing the slot's 24-bit epoch upon free invalidates all
+    // dangling handles referencing the slot even after the slot is reused.
+    if gen_is_valid(arena, handle) == 0
+        return -1
+    end
+    idx = gen_handle_index(handle)
+    next_ep = (arena.ga_epochs[idx] + 1) & 16777215
+    if next_ep == 0
+        next_ep = 1
+    end
+    list_set(arena.ga_epochs, idx, next_ep)
+    list_set(arena.ga_occupied, idx, 0)
+    list_set(arena.ga_vals, idx, 0)
+    push(arena.ga_freelist, idx)
+    arena.ga_live = arena.ga_live - 1
+    return 1
+end

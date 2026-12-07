@@ -355,11 +355,25 @@ fn linear_scan_compute_intervals fn_obj
             inst = bb.instructions[ii]
             if inst.is_dead == 0
                 iop = inst.op
-                // Mark ALL call-emitting ops (OP_CALL=19, OP_SYSCALL=36, OP_ADD_DYN, OP_CMP_DYN, OP_DIV, OP_MOD)
-                // so caller-saved registers are never left live across user calls, syscalls, or runtime helpers!
+                // Mark call-emitting ops (OP_CALL=19, OP_SYSCALL=36, OP_ADD_DYN, OP_CMP_DYN, variable OP_DIV/OP_MOD)
+                // Exempt positive integer constant OP_DIV/OP_MOD (call-free magic multiply / shifts in ssa_lowerer),
+                // freeing caller-saved r10/r11 across constant div/mod loops!
                 is_call_op = 0
-                if iop == 19 or iop == OP_CALL or iop == OP_SYSCALL or iop == OP_ADD_DYN or iop == OP_CMP_DYN or iop == OP_DIV or iop == OP_MOD
+                if iop == 19 or iop == OP_CALL or iop == OP_SYSCALL or iop == OP_ADD_DYN or iop == OP_CMP_DYN
                     is_call_op = 1
+                elif iop == OP_DIV or iop == OP_MOD
+                    is_const_div = 0
+                    if inst.operands != 0 and inst.operands.len() >= 2
+                        vb = inst.operands[1]
+                        if vb != 0 and (vb.kind == VAL_KIND_CONST or vb.val_kind == VAL_KIND_CONST) and vb.vtype != "f64" and vb.const_val >= 1 and vb.const_val <= 4611686018427387903
+                            if (inst.extra_int & INST_FLAG_UNSIGNED) == 0 or (vb.const_val & (vb.const_val - 1)) == 0
+                                is_const_div = 1
+                            end
+                        end
+                    end
+                    if is_const_div == 0
+                        is_call_op = 1
+                    end
                 end
                 if is_call_op == 1
                     push(call_positions, pos)

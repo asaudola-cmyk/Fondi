@@ -1,0 +1,430 @@
+//==============================================================================
+// FONDI 0.0.01 CMC STATIC BUDGET, CONSTANT-TIME & REVERSIBLE VERIFIER
+// File: src/compiler/semantics/cmc_verifier.fd
+// 0% C | 0% Python | Phase 4 Static Non-Interference & Physical Contract Gate
+//==============================================================================
+// WHY: Enforces `timing == const` (no secret-dependent control flow, indexing,
+// or variable-time div/mod), `alloc == 0` (`@no_alloc`), and Landauer reversible
+// lifting invariants (`@reversible` / `bij_*`) at compile time.
+
+import "utso/string"
+import "src/compiler/frontend/ast/ast_node"
+
+fn cmc_str_starts_with s prefix
+    ls = len(s)
+    lp = len(prefix)
+    if lp == 0 or ls < lp
+        return 0
+    end
+    return str_eq(str_sub(s, 0, lp), prefix)
+end
+
+fn cmc_node_has_marker decls decl_idx decl marker
+    if decl == 0
+        return 0
+    end
+    if decl.op != "" and str_eq(decl.op, marker) == 1
+        return 1
+    end
+    // Check immediately preceding AST marker/decorator ExprStmt if parser emitted `@marker`
+    if decl_idx > 0 and decls != 0
+        prev = get(decls, decl_idx - 1)
+        if prev != 0
+            pk = prev.kind
+            if str_eq(pk, "ExprStmt") == 1 or str_eq(pk, "ExpressionStmt") == 1 or str_eq(pk, "Variable") == 1
+                pn = prev.name
+                if pn == "" and prev.expr != 0
+                    pn = prev.expr.name
+                end
+                if str_eq(pn, marker) == 1
+                    return 1
+                end
+            end
+        end
+    end
+    return 0
+end
+
+fn cmc_expr_is_tainted expr tainted
+    if expr == 0
+        return 0
+    end
+    ek = expr.kind
+    if str_eq(ek, "Variable") == 1 or str_eq(ek, "Ident") == 1 or str_eq(ek, "IDENT") == 1 or str_eq(ek, "Identifier") == 1
+        vn = expr.name
+        if vn == ""
+            vn = expr.target
+        end
+        if vn != "" and has_key(tainted, vn) == 1
+            return 1
+        end
+        return 0
+    end
+    if str_eq(ek, "BinaryOp") == 1 or str_eq(ek, "Binary") == 1 or str_eq(ek, "BinaryExpr") == 1
+        if cmc_expr_is_tainted(expr.left, tainted) == 1
+            return 1
+        end
+        if cmc_expr_is_tainted(expr.right, tainted) == 1
+            return 1
+        end
+        return 0
+    end
+    if str_eq(ek, "UnaryOp") == 1 or str_eq(ek, "Unary") == 1
+        return cmc_expr_is_tainted(expr.expr, tainted)
+    end
+    if str_eq(ek, "Index") == 1 or str_eq(ek, "IndexExpr") == 1
+        if cmc_expr_is_tainted(expr.left, tainted) == 1
+            return 1
+        end
+        if cmc_expr_is_tainted(expr.index, tainted) == 1
+            return 1
+        end
+        if expr.expr != 0 and cmc_expr_is_tainted(expr.expr, tainted) == 1
+            return 1
+        end
+        return 0
+    end
+    if str_eq(ek, "Call") == 1 or str_eq(ek, "CallExpr") == 1
+        cargs = expr.args
+        if cargs == 0 or cargs.len() == 0
+            cargs = expr.params
+        end
+        if cargs != 0
+            ai = 0
+            while ai < cargs.len()
+                if cmc_expr_is_tainted(get(cargs, ai), tainted) == 1
+                    return 1
+                end
+                ai = ai + 1
+            end
+        end
+    end
+    if expr.left != 0 and cmc_expr_is_tainted(expr.left, tainted) == 1
+        return 1
+    end
+    if expr.right != 0 and cmc_expr_is_tainted(expr.right, tainted) == 1
+        return 1
+    end
+    if expr.expr != 0 and cmc_expr_is_tainted(expr.expr, tainted) == 1
+        return 1
+    end
+    return 0
+end
+
+fn cmc_expr_mentions_var expr vname
+    if expr == 0 or vname == ""
+        return 0
+    end
+    ek = expr.kind
+    if str_eq(ek, "Variable") == 1 or str_eq(ek, "Ident") == 1 or str_eq(ek, "IDENT") == 1 or str_eq(ek, "Identifier") == 1
+        vn = expr.name
+        if vn == ""
+            vn = expr.target
+        end
+        if str_eq(vn, vname) == 1
+            return 1
+        end
+        return 0
+    end
+    if cmc_expr_mentions_var(expr.left, vname) == 1
+        return 1
+    end
+    if cmc_expr_mentions_var(expr.right, vname) == 1
+        return 1
+    end
+    if cmc_expr_mentions_var(expr.expr, vname) == 1
+        return 1
+    end
+    if cmc_expr_mentions_var(expr.value, vname) == 1
+        return 1
+    end
+    if cmc_expr_mentions_var(expr.index, vname) == 1
+        return 1
+    end
+    cargs = expr.args
+    if cargs == 0 or cargs.len() == 0
+        cargs = expr.params
+    end
+    if cargs != 0
+        ai = 0
+        while ai < cargs.len()
+            if cmc_expr_mentions_var(get(cargs, ai), vname) == 1
+                return 1
+            end
+            ai = ai + 1
+        end
+    end
+    return 0
+end
+
+fn cmc_check_expr_ct expr tainted fn_name errs
+    if expr == 0
+        return 0
+    end
+    ek = expr.kind
+    if str_eq(ek, "Index") == 1 or str_eq(ek, "IndexExpr") == 1
+        idx_n = expr.index
+        if idx_n == 0
+            idx_n = expr.right
+        end
+        if cmc_expr_is_tainted(idx_n, tainted) == 1
+            push(errs, "CMC timing==const violation in '" + fn_name + "': secret-dependent memory index lookup forbidden (cache timing leak)")
+            return 1
+        end
+    end
+    if str_eq(ek, "BinaryOp") == 1 or str_eq(ek, "Binary") == 1 or str_eq(ek, "BinaryExpr") == 1
+        if expr.op == "/" or expr.op == "%"
+            if cmc_expr_is_tainted(expr.left, tainted) == 1 or cmc_expr_is_tainted(expr.right, tainted) == 1
+                push(errs, "CMC timing==const violation in '" + fn_name + "': variable-time div/mod on Secret operand forbidden")
+                return 1
+            end
+        end
+        cmc_check_expr_ct(expr.left, tainted, fn_name, errs)
+        cmc_check_expr_ct(expr.right, tainted, fn_name, errs)
+        return 0
+    end
+    if str_eq(ek, "Call") == 1 or str_eq(ek, "CallExpr") == 1
+        cargs = expr.args
+        if cargs == 0 or cargs.len() == 0
+            cargs = expr.params
+        end
+        if cargs != 0
+            ai = 0
+            while ai < cargs.len()
+                cmc_check_expr_ct(get(cargs, ai), tainted, fn_name, errs)
+                ai = ai + 1
+            end
+        end
+        return 0
+    end
+    cmc_check_expr_ct(expr.left, tainted, fn_name, errs)
+    cmc_check_expr_ct(expr.right, tainted, fn_name, errs)
+    cmc_check_expr_ct(expr.expr, tainted, fn_name, errs)
+    return 0
+end
+
+fn cmc_check_stmts_ct stmts tainted fn_name errs
+    if stmts == 0
+        return 0
+    end
+    si = 0
+    while si < stmts.len()
+        st = get(stmts, si)
+        if st != 0
+            sk = st.kind
+            if str_eq(sk, "Assign") == 1 or str_eq(sk, "AssignOp") == 1
+                rhs = st.value
+                if rhs == 0
+                    rhs = st.expr
+                end
+                cmc_check_expr_ct(rhs, tainted, fn_name, errs)
+                if str_eq(sk, "AssignOp") == 1 and (st.op == "/=" or st.op == "%=")
+                    if st.target != "" and (has_key(tainted, st.target) == 1 or cmc_expr_is_tainted(rhs, tainted) == 1)
+                        push(errs, "CMC timing==const violation in '" + fn_name + "': secret compound division forbidden")
+                    end
+                end
+                if st.target != "" and cmc_expr_is_tainted(rhs, tainted) == 1
+                    tainted[st.target] = 1
+                end
+            elif str_eq(sk, "IfStmt") == 1 or str_eq(sk, "If") == 1 or str_eq(sk, "While") == 1 or str_eq(sk, "WhileLoop") == 1 or str_eq(sk, "MatchStmt") == 1 or str_eq(sk, "Match") == 1
+                cn = st.condition
+                if cn == 0
+                    cn = st.cond
+                end
+                if cn == 0
+                    cn = st.expr
+                end
+                cmc_check_expr_ct(cn, tainted, fn_name, errs)
+                if cmc_expr_is_tainted(cn, tainted) == 1
+                    push(errs, "CMC timing==const violation in '" + fn_name + "': secret-dependent branch/loop condition forbidden")
+                end
+                cmc_check_stmts_ct(st.then_body, tainted, fn_name, errs)
+                cmc_check_stmts_ct(st.else_body, tainted, fn_name, errs)
+                cmc_check_stmts_ct(st.body, tainted, fn_name, errs)
+            elif str_eq(sk, "Return") == 1 or str_eq(sk, "ফেরত") == 1
+                rv = st.value
+                if rv == 0
+                    rv = st.expr
+                end
+                cmc_check_expr_ct(rv, tainted, fn_name, errs)
+            elif str_eq(sk, "ExprStmt") == 1 or str_eq(sk, "ExpressionStmt") == 1 or str_eq(sk, "Call") == 1
+                ex = st.expr
+                if ex == 0
+                    ex = st
+                end
+                cmc_check_expr_ct(ex, tainted, fn_name, errs)
+            else
+                cmc_check_stmts_ct(st.body, tainted, fn_name, errs)
+                cmc_check_stmts_ct(st.then_body, tainted, fn_name, errs)
+                cmc_check_stmts_ct(st.else_body, tainted, fn_name, errs)
+            end
+        end
+        si = si + 1
+    end
+    return 0
+end
+
+fn cmc_expr_check_no_alloc expr fn_name errs
+    if expr == 0
+        return 0
+    end
+    ek = expr.kind
+    if str_eq(ek, "ArrayLit") == 1 or str_eq(ek, "MapLit") == 1 or str_eq(ek, "StructLit") == 1
+        push(errs, "CMC alloc==0 violation in '" + fn_name + "': heap literal '" + ek + "' forbidden under no-alloc budget")
+        return 1
+    end
+    if str_eq(ek, "Call") == 1 or str_eq(ek, "CallExpr") == 1
+        cn = expr.name
+        if cn == "" and expr.func != 0
+            cn = expr.func.name
+        end
+        if cn == "alloc" or cn == "malloc" or cn == "list" or cn == "dict" or cn == "push" or cn == "arr_new" or cn == "hashmap_new"
+            push(errs, "CMC alloc==0 violation in '" + fn_name + "': heap allocation call '" + cn + "' forbidden")
+            return 1
+        end
+        cargs = expr.args
+        if cargs == 0 or cargs.len() == 0
+            cargs = expr.params
+        end
+        if cargs != 0
+            ai = 0
+            while ai < cargs.len()
+                cmc_expr_check_no_alloc(get(cargs, ai), fn_name, errs)
+                ai = ai + 1
+            end
+        end
+        return 0
+    end
+    cmc_expr_check_no_alloc(expr.left, fn_name, errs)
+    cmc_expr_check_no_alloc(expr.right, fn_name, errs)
+    cmc_expr_check_no_alloc(expr.expr, fn_name, errs)
+    return 0
+end
+
+fn cmc_check_stmts_no_alloc stmts fn_name errs
+    if stmts == 0
+        return 0
+    end
+    si = 0
+    while si < stmts.len()
+        st = get(stmts, si)
+        if st != 0
+            cmc_expr_check_no_alloc(st.value, fn_name, errs)
+            cmc_expr_check_no_alloc(st.expr, fn_name, errs)
+            cmc_expr_check_no_alloc(st.condition, fn_name, errs)
+            cmc_check_stmts_no_alloc(st.body, fn_name, errs)
+            cmc_check_stmts_no_alloc(st.then_body, fn_name, errs)
+            cmc_check_stmts_no_alloc(st.else_body, fn_name, errs)
+        end
+        si = si + 1
+    end
+    return 0
+end
+
+fn cmc_check_stmts_reversible stmts assigned fn_name errs
+    // Enforce Landauer reversible lifting invariant:
+    //  1) No non-reversible destructive overwrite `y = ...` of an already live binding
+    //  2) `y += g(x)` / `y -= g(x)` / `y ^= g(x)` MUST NOT reference `y` inside RHS `g(...)`
+    if stmts == 0
+        return 0
+    end
+    si = 0
+    while si < stmts.len()
+        st = get(stmts, si)
+        if st != 0
+            sk = st.kind
+            if str_eq(sk, "Assign") == 1 and st.target != ""
+                if has_key(assigned, st.target) == 1
+                    push(errs, "CMC reversible violation in '" + fn_name + "': destructive overwrite of live binding '" + st.target + "' erases entropy (use +=/-=/^= lifting)")
+                end
+                assigned[st.target] = 1
+            elif str_eq(sk, "AssignOp") == 1 and st.target != ""
+                if st.op != "+=" and st.op != "-=" and st.op != "^="
+                    push(errs, "CMC reversible violation in '" + fn_name + "': non-bijective compound op '" + st.op + "' on '" + st.target + "'")
+                end
+                rhs = st.value
+                if rhs == 0
+                    rhs = st.expr
+                end
+                if cmc_expr_mentions_var(rhs, st.target) == 1
+                    push(errs, "CMC reversible violation in '" + fn_name + "': self-referential update '" + st.target + " " + st.op + " f(" + st.target + ")' is not algebraically invertible")
+                end
+                assigned[st.target] = 1
+            end
+        end
+        si = si + 1
+    end
+    return 0
+end
+
+fn cmc_verify_program decls
+    // Returns [ok_flag (1=pass, 0=fail), first_error_msg]
+    if decls == 0
+        return [1, ""]
+    end
+    errs = list()
+    di = 0
+    while di < decls.len()
+        d = get(decls, di)
+        if d != 0 and (d.kind == "FnDef" or d.kind == "Function" or d.kind == "কাজ")
+            fname = d.name
+            is_ct = 0
+            is_no_alloc = 0
+            is_rev = 0
+            if cmc_str_starts_with(fname, "budget_ct_") == 1 or cmc_node_has_marker(decls, di, d, "constant_time") == 1
+                is_ct = 1
+            end
+            if cmc_str_starts_with(fname, "budget_no_alloc_") == 1 or cmc_node_has_marker(decls, di, d, "no_alloc") == 1
+                is_no_alloc = 1
+            end
+            if cmc_str_starts_with(fname, "bij_") == 1 or cmc_node_has_marker(decls, di, d, "reversible") == 1
+                is_rev = 1
+            end
+
+            tainted = dict()
+            rev_live = dict()
+            if d.params != 0
+                pi = 0
+                while pi < d.params.len()
+                    pm = get(d.params, pi)
+                    if pm != 0
+                        pn = pm.param_name
+                        if pn == 0 or pn == ""
+                            pn = pm.name
+                        end
+                        pt = pm.param_type
+                        if pn != 0 and pn != ""
+                            rev_live[pn] = 1
+                            is_sec_type = 0
+                            if pt != 0 and pt != "" and cmc_str_starts_with(pt, "Secret") == 1
+                                is_sec_type = 1
+                            end
+                            if is_sec_type == 1 or cmc_str_starts_with(pn, "secret_") == 1
+                                tainted[pn] = 1
+                                if cmc_str_starts_with(fname, "ct_") == 1 or is_ct == 1
+                                    is_ct = 1
+                                end
+                            end
+                        end
+                    end
+                    pi = pi + 1
+                end
+            end
+
+            if is_ct == 1
+                cmc_check_stmts_ct(d.body, tainted, fname, errs)
+            end
+            if is_no_alloc == 1
+                cmc_check_stmts_no_alloc(d.body, fname, errs)
+            end
+            if is_rev == 1
+                cmc_check_stmts_reversible(d.body, rev_live, fname, errs)
+            end
+        end
+        di = di + 1
+    end
+    if errs.len() > 0
+        return [0, get(errs, 0)]
+    end
+    return [1, ""]
+end

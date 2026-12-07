@@ -903,6 +903,7 @@ fn print_usage
     say "\033[1;33mFlags:\033[0m"
     say "  \033[1;32m--check <file>\033[0m          Check code formatting (0 = clean, 1 = reformatting needed)"
     say "  \033[1;32m-w, --write <file>\033[0m      Format and overwrite source file in-place"
+    say "  \033[1;32m--stdout <file>\033[0m         Print formatted code directly to STDOUT"
     say "  \033[1;32m<file>\033[0m                  Print formatted code directly to STDOUT"
     say "  \033[1;32m-v, --version\033[0m           Display formatter version"
     say "  \033[1;32m-h, --help\033[0m              Display this help information\n"
@@ -930,6 +931,8 @@ fn main
             mode = 1
         elif a == "-w" or a == "--write"
             mode = 2
+        elif a == "--stdout"
+            mode = 0
         elif len(target_path) == 0
             target_path = a
         ai = ai + 1

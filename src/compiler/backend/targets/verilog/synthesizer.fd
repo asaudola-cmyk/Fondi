@@ -389,9 +389,45 @@ fn _verilog_ssa_val_expr(val) {
     return "v_" + clean
 }
 
+fn _verilog_ssa_arg_map(fn_obj) {
+    amap = dict()
+    if fn_obj == 0 or fn_obj.params == 0 { return amap }
+    pi = 0
+    while pi < fn_obj.params.len() {
+        p = fn_obj.params[pi]
+        if p != 0 {
+            amap[p.id] = "in_arg" + str(pi)
+        }
+        pi = pi + 1
+    }
+    return amap
+}
+
+fn _verilog_ssa_val_expr_ctx(val, arg_map, local_wires) {
+    if val == 0 { return "64'd0" }
+    if val.kind == 2 or val.val_kind == 2 {
+        cv = val.const_val
+        if cv < 0 {
+            return "-64'sd" + str(0 - cv)
+        }
+        return "64'd" + str(cv)
+    }
+    if (val.kind == 3 or val.val_kind == 3) and arg_map != 0 and has_key(arg_map, val.id) == 1 {
+        return arg_map[val.id]
+    }
+    if val.kind == 3 or val.val_kind == 3 {
+        return "in_arg0"
+    }
+    if local_wires != 0 and has_key(local_wires, val.id) == 1 {
+        return local_wires[val.id]
+    }
+    return _verilog_ssa_val_expr(val)
+}
+
 fn verilog_synth_compile_ssa_module(ssa_mod, file_path) {
     // WHY: Unified Dataflow-to-Verilog RTL compiler lowering optimized SSA IR functions
-    // and basic-block CFGs directly into synthesizable IEEE 1364-2001 synchronous state machines.
+    // and basic-block CFGs directly into synthesizable IEEE 1364-2001 synchronous state machines
+    // with intra-block combinational `wire` SSA forwarding (eliminating `<=` stale-register reads!).
     res = verilog_synth_result_new()
     mod_name = verilog_synth_extract_module_name(file_path)
     res.vs_module_name = mod_name
@@ -413,6 +449,39 @@ fn verilog_synth_compile_ssa_module(ssa_mod, file_path) {
         return res
     }
 
+    // Collect incoming OP_PHI (op == 20) copy edges keyed by "pred_lbl->bb_lbl" without needing ssa_lowerer.fd
+    phi_edge_copies = dict()
+    pbi = 0
+    while pbi < target_fn.blocks.len() {
+        pbb = target_fn.blocks[pbi]
+        pii = 0
+        while pii < pbb.instructions.len() {
+            pi_node = pbb.instructions[pii]
+            if pi_node != 0 and pi_node.is_dead == 0 and pi_node.op == 20 and pi_node.result != 0 {
+                pk = 0
+                while pk < pi_node.extra_list.len() and pk < pi_node.operands.len() {
+                    pr_lbl = pi_node.extra_list[pk]
+                    in_v = pi_node.operands[pk]
+                    if pr_lbl != "" and in_v != 0 {
+                        ekey = pr_lbl + "->" + pbb.label
+                        if has_key(phi_edge_copies, ekey) == 0 {
+                            phi_edge_copies[ekey] = list()
+                        }
+                        push(phi_edge_copies[ekey], [pi_node.result, in_v])
+                    }
+                    pk = pk + 1
+                }
+            }
+            pii = pii + 1
+        }
+        pbi = pbi + 1
+    }
+    arg_map = _verilog_ssa_arg_map(target_fn)
+    n_pargs = 1
+    if target_fn.params != 0 and target_fn.params.len() > 1 {
+        n_pargs = target_fn.params.len()
+    }
+
     code = "// ==============================================================================\n"
     code = code + "// FONDI UNIFIED SSA-TO-VERILOG RTL SYNTHESIS (IEEE 1364-2001)\n"
     code = code + "// Module: " + mod_name + " (lowered from SSA fn `" + target_fn.name + "`)\n"
@@ -423,7 +492,11 @@ fn verilog_synth_compile_ssa_module(ssa_mod, file_path) {
     code = code + "  input wire clk,\n"
     code = code + "  input wire rst_n,\n"
     code = code + "  input wire start,\n"
-    code = code + "  input wire [63:0] in_arg,\n"
+    pai = 0
+    while pai < n_pargs {
+        code = code + "  input wire [63:0] in_arg" + str(pai) + ",\n"
+        pai = pai + 1
+    }
     code = code + "  output reg ready,\n"
     code = code + "  output reg done,\n"
     code = code + "  output reg [63:0] result_out\n"
@@ -467,6 +540,75 @@ fn verilog_synth_compile_ssa_module(ssa_mod, file_path) {
         code = code + "  reg [63:0] " + reg_names[ri] + ";\n"
         ri = ri + 1
     }
+
+    // Emit combinational per-block intra-BB dataflow wires so dependent instructions in the same
+    // basic block read fresh intra-cycle results instead of stale `reg` flip-flop values!
+    wire_decls = ""
+    wire_assigns = ""
+    bi = 0
+    while bi < nb {
+        bb = target_fn.blocks[bi]
+        blk_wires = dict()
+        ii = 0
+        while ii < bb.instructions.len() {
+            inst = bb.instructions[ii]
+            if inst.is_dead == 0 and inst.result != 0 {
+                iop = inst.op
+                ops = inst.operands
+                rhs_w = ""
+                if iop == 4 and ops.len() >= 2 {
+                    rhs_w = _verilog_ssa_val_expr_ctx(ops[0], arg_map, blk_wires) + " + " + _verilog_ssa_val_expr_ctx(ops[1], arg_map, blk_wires)
+                } elif iop == 5 and ops.len() >= 2 {
+                    rhs_w = _verilog_ssa_val_expr_ctx(ops[0], arg_map, blk_wires) + " - " + _verilog_ssa_val_expr_ctx(ops[1], arg_map, blk_wires)
+                } elif iop == 6 and ops.len() >= 2 {
+                    rhs_w = _verilog_ssa_val_expr_ctx(ops[0], arg_map, blk_wires) + " * " + _verilog_ssa_val_expr_ctx(ops[1], arg_map, blk_wires)
+                } elif iop == 7 and ops.len() >= 2 {
+                    rhs_w = "$signed(" + _verilog_ssa_val_expr_ctx(ops[0], arg_map, blk_wires) + ") / $signed(" + _verilog_ssa_val_expr_ctx(ops[1], arg_map, blk_wires) + ")"
+                } elif iop == 8 and ops.len() >= 2 {
+                    rhs_w = "$signed(" + _verilog_ssa_val_expr_ctx(ops[0], arg_map, blk_wires) + ") % $signed(" + _verilog_ssa_val_expr_ctx(ops[1], arg_map, blk_wires) + ")"
+                } elif iop == 10 and ops.len() >= 2 {
+                    rhs_w = _verilog_ssa_val_expr_ctx(ops[0], arg_map, blk_wires) + " << " + _verilog_ssa_val_expr_ctx(ops[1], arg_map, blk_wires)
+                } elif iop == 11 and ops.len() >= 2 {
+                    rhs_w = _verilog_ssa_val_expr_ctx(ops[0], arg_map, blk_wires) + " >> " + _verilog_ssa_val_expr_ctx(ops[1], arg_map, blk_wires)
+                } elif iop == 12 and ops.len() >= 2 {
+                    rhs_w = _verilog_ssa_val_expr_ctx(ops[0], arg_map, blk_wires) + " & " + _verilog_ssa_val_expr_ctx(ops[1], arg_map, blk_wires)
+                } elif iop == 13 and ops.len() >= 2 {
+                    rhs_w = _verilog_ssa_val_expr_ctx(ops[0], arg_map, blk_wires) + " | " + _verilog_ssa_val_expr_ctx(ops[1], arg_map, blk_wires)
+                } elif iop == 14 and ops.len() >= 2 {
+                    rhs_w = _verilog_ssa_val_expr_ctx(ops[0], arg_map, blk_wires) + " ^ " + _verilog_ssa_val_expr_ctx(ops[1], arg_map, blk_wires)
+                } elif iop == 9 and ops.len() >= 1 {
+                    rhs_w = "64'd0 - " + _verilog_ssa_val_expr_ctx(ops[0], arg_map, blk_wires)
+                } elif iop == 50 and ops.len() >= 1 {
+                    rhs_w = _verilog_ssa_val_expr_ctx(ops[0], arg_map, blk_wires)
+                } elif iop == 15 and ops.len() >= 2 {
+                    a_s = _verilog_ssa_val_expr_ctx(ops[0], arg_map, blk_wires)
+                    b_s = _verilog_ssa_val_expr_ctx(ops[1], arg_map, blk_wires)
+                    pr = inst.extra_int
+                    cmp_e = a_s + " == " + b_s
+                    if pr == 2 { cmp_e = a_s + " != " + b_s
+                    } elif pr == 3 { cmp_e = "$signed(" + a_s + ") < $signed(" + b_s + ")"
+                    } elif pr == 4 { cmp_e = "$signed(" + a_s + ") <= $signed(" + b_s + ")"
+                    } elif pr == 5 { cmp_e = "$signed(" + a_s + ") > $signed(" + b_s + ")"
+                    } elif pr == 6 { cmp_e = "$signed(" + a_s + ") >= $signed(" + b_s + ")"
+                    } elif pr == 7 { cmp_e = a_s + " < " + b_s
+                    } elif pr == 8 { cmp_e = a_s + " <= " + b_s
+                    } elif pr == 9 { cmp_e = a_s + " > " + b_s
+                    } elif pr == 10 { cmp_e = a_s + " >= " + b_s }
+                    rhs_w = "(" + cmp_e + ") ? 64'd1 : 64'd0"
+                }
+                if len(rhs_w) > 0 {
+                    wn = "w_bb" + str(bi) + "_" + str(ii)
+                    wire_decls = wire_decls + "  wire [63:0] " + wn + ";\n"
+                    wire_assigns = wire_assigns + "  assign " + wn + " = " + rhs_w + ";\n"
+                    blk_wires[inst.result.id] = wn
+                }
+            }
+            ii = ii + 1
+        }
+        bi = bi + 1
+    }
+    code = code + wire_decls + wire_assigns
+
     code = code + "\n  always @(posedge clk or negedge rst_n) begin\n"
     code = code + "    if (!rst_n) begin\n"
     code = code + "      state      <= ST_IDLE;\n"
@@ -492,6 +634,7 @@ fn verilog_synth_compile_ssa_module(ssa_mod, file_path) {
     bi = 0
     while bi < nb {
         bb = target_fn.blocks[bi]
+        blk_wires = dict()
         code = code + "        ST_BB_" + str(bi) + ": begin\n"
         saw_term = 0
         ii = 0
@@ -501,60 +644,67 @@ fn verilog_synth_compile_ssa_module(ssa_mod, file_path) {
                 iop = inst.op
                 dst_s = _verilog_ssa_val_expr(inst.result)
                 ops = inst.operands
-                if iop == 4 and ops.len() >= 2 {
-                    code = code + "          " + dst_s + " <= " + _verilog_ssa_val_expr(ops[0]) + " + " + _verilog_ssa_val_expr(ops[1]) + ";\n"
-                } elif iop == 5 and ops.len() >= 2 {
-                    code = code + "          " + dst_s + " <= " + _verilog_ssa_val_expr(ops[0]) + " - " + _verilog_ssa_val_expr(ops[1]) + ";\n"
-                } elif iop == 6 and ops.len() >= 2 {
-                    code = code + "          " + dst_s + " <= " + _verilog_ssa_val_expr(ops[0]) + " * " + _verilog_ssa_val_expr(ops[1]) + ";\n"
-                } elif iop == 10 and ops.len() >= 2 {
-                    code = code + "          " + dst_s + " <= " + _verilog_ssa_val_expr(ops[0]) + " << " + _verilog_ssa_val_expr(ops[1]) + ";\n"
-                } elif iop == 11 and ops.len() >= 2 {
-                    code = code + "          " + dst_s + " <= " + _verilog_ssa_val_expr(ops[0]) + " >> " + _verilog_ssa_val_expr(ops[1]) + ";\n"
-                } elif iop == 12 and ops.len() >= 2 {
-                    code = code + "          " + dst_s + " <= " + _verilog_ssa_val_expr(ops[0]) + " & " + _verilog_ssa_val_expr(ops[1]) + ";\n"
-                } elif iop == 13 and ops.len() >= 2 {
-                    code = code + "          " + dst_s + " <= " + _verilog_ssa_val_expr(ops[0]) + " | " + _verilog_ssa_val_expr(ops[1]) + ";\n"
-                } elif iop == 14 and ops.len() >= 2 {
-                    code = code + "          " + dst_s + " <= " + _verilog_ssa_val_expr(ops[0]) + " ^ " + _verilog_ssa_val_expr(ops[1]) + ";\n"
-                } elif iop == 9 and ops.len() >= 1 {
-                    code = code + "          " + dst_s + " <= 64'd0 - " + _verilog_ssa_val_expr(ops[0]) + ";\n"
-                } elif iop == 50 and ops.len() >= 1 {
-                    code = code + "          " + dst_s + " <= " + _verilog_ssa_val_expr(ops[0]) + ";\n"
-                } elif iop == 15 and ops.len() >= 2 {
-                    a_s = _verilog_ssa_val_expr(ops[0])
-                    b_s = _verilog_ssa_val_expr(ops[1])
-                    pr = inst.extra_int
-                    cmp_e = a_s + " == " + b_s
-                    if pr == 2 { cmp_e = a_s + " != " + b_s
-                    } elif pr == 3 { cmp_e = "$signed(" + a_s + ") < $signed(" + b_s + ")"
-                    } elif pr == 4 { cmp_e = "$signed(" + a_s + ") <= $signed(" + b_s + ")"
-                    } elif pr == 5 { cmp_e = "$signed(" + a_s + ") > $signed(" + b_s + ")"
-                    } elif pr == 6 { cmp_e = "$signed(" + a_s + ") >= $signed(" + b_s + ")"
-                    } elif pr == 7 { cmp_e = a_s + " < " + b_s
-                    } elif pr == 8 { cmp_e = a_s + " <= " + b_s
-                    } elif pr == 9 { cmp_e = a_s + " > " + b_s
-                    } elif pr == 10 { cmp_e = a_s + " >= " + b_s }
-                    code = code + "          " + dst_s + " <= (" + cmp_e + ") ? 64'd1 : 64'd0;\n"
+                if inst.result != 0 and (iop == 4 or iop == 5 or iop == 6 or iop == 7 or iop == 8 or iop == 9 or iop == 10 or iop == 11 or iop == 12 or iop == 13 or iop == 14 or iop == 15 or iop == 50) {
+                    wn = "w_bb" + str(bi) + "_" + str(ii)
+                    blk_wires[inst.result.id] = wn
+                    code = code + "          " + dst_s + " <= " + wn + ";\n"
                 } elif iop == 16 and ops.len() >= 1 and inst.extra_list.len() >= 2 {
-                    c_s = _verilog_ssa_val_expr(ops[0])
+                    c_s = _verilog_ssa_val_expr_ctx(ops[0], arg_map, blk_wires)
                     t_lbl = inst.extra_list[0]
                     f_lbl = inst.extra_list[1]
                     t_st = "ST_DONE"
                     f_st = "ST_DONE"
                     if has_key(bb_idx_map, t_lbl) == 1 { t_st = "ST_BB_" + str(bb_idx_map[t_lbl] - 1) }
                     if has_key(bb_idx_map, f_lbl) == 1 { f_st = "ST_BB_" + str(bb_idx_map[f_lbl] - 1) }
-                    code = code + "          state <= (" + c_s + " != 64'd0) ? " + t_st + " : " + f_st + ";\n"
+                    tk_phi = bb.label + "->" + t_lbl
+                    fk_phi = bb.label + "->" + f_lbl
+                    if has_key(phi_edge_copies, tk_phi) == 1 or has_key(phi_edge_copies, fk_phi) == 1 {
+                        code = code + "          if (" + c_s + " != 64'd0) begin\n"
+                        if has_key(phi_edge_copies, tk_phi) == 1 {
+                            t_cps = phi_edge_copies[tk_phi]
+                            tpi = 0
+                            while tpi < t_cps.len() {
+                                cp_pair = t_cps[tpi]
+                                code = code + "            " + _verilog_ssa_val_expr(cp_pair[0]) + " <= " + _verilog_ssa_val_expr_ctx(cp_pair[1], arg_map, blk_wires) + ";\n"
+                                tpi = tpi + 1
+                            }
+                        }
+                        code = code + "            state <= " + t_st + ";\n"
+                        code = code + "          end else begin\n"
+                        if has_key(phi_edge_copies, fk_phi) == 1 {
+                            f_cps = phi_edge_copies[fk_phi]
+                            fpi = 0
+                            while fpi < f_cps.len() {
+                                cp_pair = f_cps[fpi]
+                                code = code + "            " + _verilog_ssa_val_expr(cp_pair[0]) + " <= " + _verilog_ssa_val_expr_ctx(cp_pair[1], arg_map, blk_wires) + ";\n"
+                                fpi = fpi + 1
+                            }
+                        }
+                        code = code + "            state <= " + f_st + ";\n"
+                        code = code + "          end\n"
+                    } else {
+                        code = code + "          state <= (" + c_s + " != 64'd0) ? " + t_st + " : " + f_st + ";\n"
+                    }
                     saw_term = 1
                 } elif iop == 17 {
                     j_lbl = inst.extra_str
                     j_st = "ST_DONE"
                     if has_key(bb_idx_map, j_lbl) == 1 { j_st = "ST_BB_" + str(bb_idx_map[j_lbl] - 1) }
+                    jk_phi = bb.label + "->" + j_lbl
+                    if has_key(phi_edge_copies, jk_phi) == 1 {
+                        j_cps = phi_edge_copies[jk_phi]
+                        jpi = 0
+                        while jpi < j_cps.len() {
+                            cp_pair = j_cps[jpi]
+                            code = code + "          " + _verilog_ssa_val_expr(cp_pair[0]) + " <= " + _verilog_ssa_val_expr_ctx(cp_pair[1], arg_map, blk_wires) + ";\n"
+                            jpi = jpi + 1
+                        }
+                    }
                     code = code + "          state <= " + j_st + ";\n"
                     saw_term = 1
                 } elif iop == 18 {
                     if ops.len() >= 1 {
-                        code = code + "          result_out <= " + _verilog_ssa_val_expr(ops[0]) + ";\n"
+                        code = code + "          result_out <= " + _verilog_ssa_val_expr_ctx(ops[0], arg_map, blk_wires) + ";\n"
                     }
                     code = code + "          done <= 1'b1;\n"
                     code = code + "          state <= ST_DONE;\n"

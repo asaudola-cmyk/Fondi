@@ -1705,6 +1705,16 @@ import "compiler/frontend/ast/ast_node"
       @end
       @if b_ok == 1 && b_prev != 0
         b_prev.rb_borrows_target = borrow_tgt
+        b_zd = oc_expr_zone_depth(oc, val_node)
+        @if b_zd == 0
+          bt_rb_z = oc_lookup(oc, borrow_tgt)
+          @if bt_rb_z != 0
+            b_zd = bt_rb_z.rb_zone_depth
+          @end
+        @end
+        @if b_zd > b_prev.rb_zone_depth
+          b_prev.rb_zone_depth = b_zd
+        @end
       @end
       return 1
     @end
@@ -1807,12 +1817,32 @@ import "compiler/frontend/ast/ast_node"
     @if stmt.expr != 0
       @if oc_expr_zone_depth(oc, stmt.expr) > 0
         oc_record_error(oc, ERR_ZONE_ESCAPE(), "Zone escape (Vector 1): zone-allocated value cannot escape via return", ssp)
+      @elif str_eq(stmt.expr.kind, "Variable") == 1 || str_eq(stmt.expr.kind, "IDENT") == 1 || str_eq(stmt.expr.kind, "Identifier") == 1
+        rv_n = stmt.expr.name
+        @if rv_n == "" rv_n = stmt.expr.target @end
+        rv_rb = oc_lookup(oc, rv_n)
+        @if rv_rb != 0 && rv_rb.rb_borrows_target != ""
+          bt_rv = oc_lookup(oc, rv_rb.rb_borrows_target)
+          @if bt_rv != 0 && (bt_rv.rb_zone_depth > 0 || bt_rv.rb_scope_depth >= oc.oc_fn_scope_depth)
+            oc_record_error(oc, ERR_ZONE_ESCAPE(), "Dangling borrow return: cannot return reference '&" + rv_rb.rb_borrows_target + "' from local or zone scope", ssp)
+          @end
+        @end
       @end
       oc_analyze_expr(oc, stmt.expr)
     @end
     @if stmt.value != 0
       @if oc_expr_zone_depth(oc, stmt.value) > 0
         oc_record_error(oc, ERR_ZONE_ESCAPE(), "Zone escape (Vector 1): zone-allocated value cannot escape via return", ssp)
+      @elif str_eq(stmt.value.kind, "Variable") == 1 || str_eq(stmt.value.kind, "IDENT") == 1 || str_eq(stmt.value.kind, "Identifier") == 1
+        rv_n2 = stmt.value.name
+        @if rv_n2 == "" rv_n2 = stmt.value.target @end
+        rv_rb2 = oc_lookup(oc, rv_n2)
+        @if rv_rb2 != 0 && rv_rb2.rb_borrows_target != ""
+          bt_rv2 = oc_lookup(oc, rv_rb2.rb_borrows_target)
+          @if bt_rv2 != 0 && (bt_rv2.rb_zone_depth > 0 || bt_rv2.rb_scope_depth >= oc.oc_fn_scope_depth)
+            oc_record_error(oc, ERR_ZONE_ESCAPE(), "Dangling borrow return: cannot return reference '&" + rv_rb2.rb_borrows_target + "' from local or zone scope", ssp)
+          @end
+        @end
       @end
       oc_analyze_expr(oc, stmt.value)
     @end
@@ -1980,6 +2010,16 @@ import "compiler/frontend/ast/ast_node"
     return 1
   @end
 
+  @if str_eq(k, "Block") == 1 && (stmt.then_body == 0 || stmt.then_body.len() == 0)
+    oc_enter_scope(oc)
+    @if stmt.body != 0
+      oc_analyze_stmt_list(oc, stmt.body)
+    @end
+    blk_terms = oc_block_terminates(stmt.body)
+    oc_exit_scope_mode(oc, 1 - blk_terms)
+    return 1
+  @end
+
   @if str_eq(k, "Block") == 1 || str_eq(k, "If") == 1 || str_eq(k, "IfStmt") == 1 || str_eq(k, "যদি") == 1
     @if stmt.condition != 0 oc_analyze_expr(oc, stmt.condition) @else oc_analyze_expr(oc, stmt.expr) @end
     pre_snap = oc_snapshot_states(oc)
@@ -2012,6 +2052,9 @@ import "compiler/frontend/ast/ast_node"
     @elif has_else == 1 && then_terms == 0 && else_terms == 0
       // Conservative merge: moved OR borrowed in either path stays moved/borrowed after join
       oc_merge_branch_snap(oc, then_snap)
+    @elif has_else == 0 && then_terms == 0
+      // Join 1-arm conditional with fallthrough pre-snapshot to catch partial linear moves
+      oc_merge_branch_snap(oc, pre_snap)
     @end
     return 1
   @end

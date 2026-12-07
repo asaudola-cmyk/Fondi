@@ -1,0 +1,294 @@
+//============================================================================
+// Fondi 0.0.01 CMC Library — Sutra-Delta Exact Z-Set Incremental Calculus
+// Module: utso/cmc/sutra_delta.fd
+//============================================================================
+// WHY: Implements exact DBSP Z-Set Abelian Group incremental view maintenance:
+// elements map keys to signed integer multiplicities (positive=insert,
+// negative=retract, zero=annihilated). Linear operators propagate deltas
+// directly, and bilinear equijoin obeys the exact Leibniz product rule:
+//   Delta(A join B) = (dA join B) + (A join dB) + (dA join dB).
+
+struct ZSet
+    zs_weights: dict
+    zs_keys: list
+    zs_in_keys: dict
+end
+
+fn zset_new() -> ZSet
+    zs = ZSet()
+    zs.zs_weights = dict()
+    zs.zs_keys = list()
+    zs.zs_in_keys = dict()
+    return zs
+end
+
+fn _sd_compact_keys(zs: ZSet) -> i64
+    // WHY: Keeps ordered key list bounded when keys cancel to multiplicity 0,
+    // preserving amortized O(1) updates without O(N^2) array shifting on delete.
+    kept = list()
+    new_in = dict()
+    n = len(zs.zs_keys)
+    i = 0
+    while i < n
+        k = zs.zs_keys[i]
+        if has_key(zs.zs_weights, k) == 1
+            push(kept, k)
+            new_in[k] = 1
+        end
+        i = i + 1
+    end
+    zs.zs_keys = kept
+    zs.zs_in_keys = new_in
+    return len(kept)
+end
+
+fn zset_weight(zs: ZSet, key) -> i64
+    if zs == 0
+        return 0
+    end
+    if has_key(zs.zs_weights, key) == 1
+        return zs.zs_weights[key]
+    end
+    return 0
+end
+
+fn zset_add(zs: ZSet, key, weight: i64) -> i64
+    if zs == 0
+        return 0
+    end
+    if weight == 0
+        return zset_weight(zs, key)
+    end
+    cur = 0
+    if has_key(zs.zs_weights, key) == 1
+        cur = zs.zs_weights[key]
+    end
+    nw = cur + weight
+    if nw == 0
+        del_key(zs.zs_weights, key)
+        if len(zs.zs_keys) > (len(zs.zs_weights) * 2) + 16
+            _sd_compact_keys(zs)
+        end
+        return 0
+    end
+    zs.zs_weights[key] = nw
+    if has_key(zs.zs_in_keys, key) == 0
+        zs.zs_in_keys[key] = 1
+        push(zs.zs_keys, key)
+    end
+    return nw
+end
+
+fn zset_keys(zs: ZSet) -> list
+    out = list()
+    if zs == 0
+        return out
+    end
+    n = len(zs.zs_keys)
+    i = 0
+    while i < n
+        k = zs.zs_keys[i]
+        if has_key(zs.zs_weights, k) == 1
+            push(out, k)
+        end
+        i = i + 1
+    end
+    return out
+end
+
+fn zset_support_len(zs: ZSet) -> i64
+    if zs == 0
+        return 0
+    end
+    return len(zs.zs_weights)
+end
+
+fn zset_clone(zs: ZSet) -> ZSet
+    out = zset_new()
+    if zs == 0
+        return out
+    end
+    ks = zset_keys(zs)
+    n = len(ks)
+    i = 0
+    while i < n
+        k = ks[i]
+        zset_add(out, k, zs.zs_weights[k])
+        i = i + 1
+    end
+    return out
+end
+
+fn zset_apply_delta(zs: ZSet, delta: ZSet) -> ZSet
+    if zs == 0
+        return zset_new()
+    end
+    if delta == 0
+        return zs
+    end
+    ks = zset_keys(delta)
+    n = len(ks)
+    i = 0
+    while i < n
+        k = ks[i]
+        w = delta.zs_weights[k]
+        zset_add(zs, k, w)
+        i = i + 1
+    end
+    return zs
+end
+
+fn zset_negate(zs: ZSet) -> ZSet
+    out = zset_new()
+    if zs == 0
+        return out
+    end
+    ks = zset_keys(zs)
+    n = len(ks)
+    i = 0
+    while i < n
+        k = ks[i]
+        zset_add(out, k, 0 - zs.zs_weights[k])
+        i = i + 1
+    end
+    return out
+end
+
+fn zset_equals(a: ZSet, b: ZSet) -> i64
+    if a == 0 and b == 0
+        return 1
+    end
+    if a == 0 or b == 0
+        return 0
+    end
+    if len(a.zs_weights) != len(b.zs_weights)
+        return 0
+    end
+    ks = zset_keys(a)
+    n = len(ks)
+    i = 0
+    while i < n
+        k = ks[i]
+        if zset_weight(b, k) != a.zs_weights[k]
+            return 0
+        end
+        i = i + 1
+    end
+    return 1
+end
+
+fn delta_filter_gt(zs: ZSet, delta: ZSet, threshold: i64) -> ZSet
+    // WHY: Selection sigma_(key > threshold) is linear over Z-sets, so
+    // Delta(sigma(Z)) = sigma(Delta Z) for integer keys. For string keys,
+    // evaluates multiplicity threshold crossings against base state `zs`.
+    out = zset_new()
+    if delta == 0
+        return out
+    end
+    ks = zset_keys(delta)
+    n = len(ks)
+    i = 0
+    while i < n
+        k = ks[i]
+        dw = delta.zs_weights[k]
+        if is_str(k) == 0
+            if k > threshold
+                zset_add(out, k, dw)
+            end
+        else
+            old_w = zset_weight(zs, k)
+            new_w = old_w + dw
+            if old_w <= threshold and new_w > threshold
+                zset_add(out, k, new_w)
+            elif old_w > threshold and new_w <= threshold
+                zset_add(out, k, 0 - old_w)
+            elif old_w > threshold and new_w > threshold
+                zset_add(out, k, dw)
+            end
+        end
+        i = i + 1
+    end
+    return out
+end
+
+fn zset_sum(zs: ZSet) -> i64
+    if zs == 0
+        return 0
+    end
+    acc = 0
+    ks = zset_keys(zs)
+    n = len(ks)
+    i = 0
+    while i < n
+        k = ks[i]
+        w = zs.zs_weights[k]
+        if is_str(k) == 0
+            acc = acc + (k * w)
+        else
+            acc = acc + w
+        end
+        i = i + 1
+    end
+    return acc
+end
+
+fn delta_sum(zs: ZSet, delta: ZSet, prev_sum: i64) -> i64
+    if delta == 0
+        return prev_sum
+    end
+    acc = prev_sum
+    ks = zset_keys(delta)
+    n = len(ks)
+    i = 0
+    while i < n
+        k = ks[i]
+        w = delta.zs_weights[k]
+        if is_str(k) == 0
+            acc = acc + (k * w)
+        else
+            acc = acc + w
+        end
+        i = i + 1
+    end
+    return acc
+end
+
+fn zset_equijoin(a: ZSet, b: ZSet) -> ZSet
+    out = zset_new()
+    if a == 0 or b == 0
+        return out
+    end
+    // Iterate over smaller active support for optimal join cost
+    iter_a = a
+    other = b
+    if len(b.zs_weights) < len(a.zs_weights)
+        iter_a = b
+        other = a
+    end
+    ks = zset_keys(iter_a)
+    n = len(ks)
+    i = 0
+    while i < n
+        k = ks[i]
+        wb = zset_weight(other, k)
+        if wb != 0
+            wa = iter_a.zs_weights[k]
+            zset_add(out, k, wa * wb)
+        end
+        i = i + 1
+    end
+    return out
+end
+
+fn delta_equijoin(a: ZSet, da: ZSet, b: ZSet, db: ZSet) -> ZSet
+    // WHY: Exact Leibniz bilinear rule over Z-set ring:
+    //   Delta(A join B) = (dA join B) + (A join dB) + (dA join dB).
+    t1 = zset_equijoin(da, b)
+    t2 = zset_equijoin(a, db)
+    t3 = zset_equijoin(da, db)
+    out = zset_new()
+    zset_apply_delta(out, t1)
+    zset_apply_delta(out, t2)
+    zset_apply_delta(out, t3)
+    return out
+end

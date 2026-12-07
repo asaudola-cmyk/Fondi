@@ -77,25 +77,37 @@ fn gpu_spirv_runner_load_words runner words_list
     end
 
     // 6. Decode Instruction Stream starting at word 5
+    has_ret = 0
+    has_fn_end = 0
     cursor = 5
     while cursor < wlen
         w = words_list[cursor]
         word_count = w / 65536
         opcode = w % 65536
 
-        if word_count <= 0
-            break
+        if word_count <= 0 or cursor + word_count > wlen
+            runner.gsr_validation_status = "FAIL: Truncated SPIR-V instruction word count at cursor=" + str(cursor)
+            return 0
         end
 
         push(runner.gsr_opcodes_found, opcode)
         runner.gsr_num_instructions = runner.gsr_num_instructions + 1
 
-        // OpEntryPoint == 15
+        // OpEntryPoint == 15, OpReturn == 253, OpFunctionEnd == 56
         if opcode == 15
             runner.gsr_has_compute_entry = 1
+        elif opcode == 253
+            has_ret = 1
+        elif opcode == 56
+            has_fn_end = 1
         end
 
         cursor = cursor + word_count
+    end
+
+    if runner.gsr_has_compute_entry == 0 or has_ret == 0
+        runner.gsr_validation_status = "FAIL: SPIR-V stream missing OpEntryPoint(15) or OpReturn(253)"
+        return 0
     end
 
     runner.gsr_is_valid_spirv = 1

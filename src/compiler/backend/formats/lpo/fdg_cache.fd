@@ -527,6 +527,7 @@ fn fdg_serialize_ast node out_b refs_seen refs_list inc_lines
     fdg_buf_write_str(out_b, node.ret_type)
     fdg_buf_write_u64_le(out_b, node.val)
     fdg_buf_write_u64_le(out_b, node.tag)
+    fdg_buf_write_u64_le(out_b, node.proof_flags)
     if inc_lines == 1 and node.span != 0
         fdg_buf_write_u64_le(out_b, node.span.span_start_line)
     end
@@ -620,9 +621,38 @@ fn fdg_serialize_ast node out_b refs_seen refs_list inc_lines
             end
             ebi = ebi + 1
         end
-    elif (k == "MapLit" or k == "MatchStmt") and node.elements != 0
-        // Mark map/match raw structural count conservatively
+    elif k == "MapLit" and node.elements != 0
+        // Serialize every map entry deeply to prevent stale Merkle cache hits
         fdg_buf_write_u64_le(out_b, node.elements.len())
+        mmi = 0
+        while mmi < node.elements.len()
+            mm_el = get(node.elements, mmi)
+            fdg_serialize_ast(mm_el, out_b, refs_seen, refs_list, inc_lines)
+            mmi = mmi + 1
+        end
+    elif k == "MatchStmt" and node.elements != 0
+        // MatchStmt.elements holds ASTMatchArm structs (arm_pattern: ASTNode, arm_body: array)
+        fdg_buf_write_u64_le(out_b, node.elements.len())
+        mai = 0
+        while mai < node.elements.len()
+            m_arm = get(node.elements, mai)
+            if m_arm != 0
+                fdg_serialize_ast(m_arm.arm_pattern, out_b, refs_seen, refs_list, inc_lines)
+                if m_arm.arm_body != 0
+                    fdg_buf_write_u64_le(out_b, m_arm.arm_body.len())
+                    mbi = 0
+                    while mbi < m_arm.arm_body.len()
+                        fdg_serialize_ast(get(m_arm.arm_body, mbi), out_b, refs_seen, refs_list, inc_lines)
+                        mbi = mbi + 1
+                    end
+                else
+                    fdg_buf_write_u64_le(out_b, 0)
+                end
+            else
+                buf_write_byte(out_b, 0)
+            end
+            mai = mai + 1
+        end
     end
     return 0
 
@@ -666,7 +696,12 @@ fn fdg_fn_merkle_key target_arch opt_level mode_flags decl sch mod_const_map mod
                 flds = get(sch.sch_struct_fields, s_idx)
                 fi = 0
                 while fi < flds.len()
-                    fdg_buf_write_str(mb, get(flds, fi))
+                    fnm_k = get(flds, fi)
+                    fdg_buf_write_str(mb, fnm_k)
+                    ft_key = rname + "::" + fnm_k
+                    if sch.sch_field_type_map != 0 and has_key(sch.sch_field_type_map, ft_key) == 1
+                        fdg_buf_write_str(mb, ":" + sch.sch_field_type_map[ft_key])
+                    end
                     fi = fi + 1
                 end
             end

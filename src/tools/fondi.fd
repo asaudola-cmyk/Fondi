@@ -10,6 +10,7 @@
 include "utso/io"
 include "utso/memory"
 include "utso/crypto"
+include "src/compiler/semantics/rule_prover.fd"
 
 fn print_fondi_banner
     say "Fondi Programming Language 0.0.01 (ফন্দি ০.০.০১)"
@@ -706,27 +707,136 @@ fn handle_init proj_name is_new
     return 0
 end
 
+fn spawn_exec_capture cmd_path args_list out_log_path
+    nargs = len(args_list)
+    argv_bytes = (nargs + 2) * 8
+    if argv_bytes < 64 argv_bytes = 64 end
+    argv = syscall(9, 0, argv_bytes, 3, 34, -1, 0)
+    mem_word_write(argv, 0, cmd_path)
+    idx = 1
+    ai = 0
+    while ai < nargs
+        cur_a = get(args_list, ai)
+        if len(cur_a) > 0
+            mem_word_write(argv, idx * 8, cur_a)
+            idx = idx + 1
+        end
+        ai = ai + 1
+    end
+    mem_word_write(argv, idx * 8, 0)
+
+    env = syscall(9, 0, 128, 3, 34, -1, 0)
+    e_idx = 0
+    u_home = fondi_get_env("HOME")
+    if len(u_home) > 0
+        home_env = "HOME=" + u_home
+        mem_word_write(env, e_idx * 8, home_env)
+        e_idx = e_idx + 1
+        path_env = "PATH=" + u_home + "/.local/bin:/usr/local/bin:/usr/bin:/bin"
+    else
+        path_env = "PATH=/usr/local/bin:/usr/bin:/bin"
+    end
+    mem_word_write(env, e_idx * 8, path_env)
+    e_idx = e_idx + 1
+    l_root = fondi_get_env("FONDI_ROOT")
+    if len(l_root) == 0 l_root = fondi_tool_get_root() end
+    if len(l_root) > 0
+        lr_env = "FONDI_ROOT=" + l_root
+        mem_word_write(env, e_idx * 8, lr_env)
+        e_idx = e_idx + 1
+    end
+    mem_word_write(env, e_idx * 8, 0)
+
+    st = syscall(9, 0, 8, 3, 34, -1, 0)
+    mem_word_write(st, 0, 0)
+    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0
+        lfd = syscall(2, out_log_path, 577, 420, 0, 0, 0)
+        if lfd >= 0
+            syscall(33, lfd, 1, 0, 0, 0, 0)
+            syscall(33, lfd, 2, 0, 0, 0, 0)
+            syscall(3, lfd, 0, 0, 0, 0, 0)
+        end
+        syscall(59, cmd_path, argv, env, 0, 0, 0)
+        syscall(231, 127, 0, 0, 0, 0, 0)
+    end
+    syscall(61, pid, st, 0, 0, 0, 0)
+    raw_status = mem_word_read(st, 0)
+    sig_num = raw_status % 128
+    if sig_num != 0
+        exit_code = 128 + sig_num
+    else
+        exit_code = (raw_status / 256) % 256
+    end
+    syscall(11, argv, argv_bytes, 0, 0, 0, 0)
+    syscall(11, env, 128, 0, 0, 0, 0)
+    syscall(11, st, 8, 0, 0, 0, 0)
+    return exit_code
+end
+
 fn handle_check file_path extra_flags
     if len(file_path) == 0
-        say "error: source file required: fondi check <file.fd>"
+        say "error: source file required: fondi check <file.fd> [--verify-ssa-diff]"
         return 1
     end
+    do_ssa_diff = 0
+    pass_flags = list()
+    if extra_flags != 0
+        ei = 0
+        while ei < len(extra_flags)
+            ef = get(extra_flags, ei)
+            if ef == "--verify-ssa-diff"
+                do_ssa_diff = 1
+            else
+                push(pass_flags, ef)
+            end
+            ei = ei + 1
+        end
+    end
     cur_pid = syscall(39, 0, 0, 0, 0, 0, 0)
+    c_bin = resolve_compiler_bin()
+    if do_ssa_diff == 1
+        ssa_bin = "/tmp/fondi_sdiff_ssa_" + str(cur_pid)
+        leg_bin = "/tmp/fondi_sdiff_leg_" + str(cur_pid)
+        ssa_log = "/tmp/fondi_sdiff_ssa_" + str(cur_pid) + ".log"
+        leg_log = "/tmp/fondi_sdiff_leg_" + str(cur_pid) + ".log"
+        c_ssa = [file_path, "-O2", "--ssa-codegen", "-o", ssa_bin]
+        c_leg = [file_path, "-O2", "--no-ssa-codegen", "-o", leg_bin]
+        rc1 = spawn_exec_list(c_bin, c_ssa)
+        rc2 = spawn_exec_list(c_bin, c_leg)
+        if rc1 != 0 or rc2 != 0
+            syscall(87, ssa_bin, 0, 0, 0, 0, 0)
+            syscall(87, leg_bin, 0, 0, 0, 0, 0)
+            say "error: --verify-ssa-diff compilation failed"
+            return 1
+        end
+        ec1 = spawn_exec_capture(ssa_bin, list(), ssa_log)
+        ec2 = spawn_exec_capture(leg_bin, list(), leg_log)
+        out1 = file_read(ssa_log)
+        out2 = file_read(leg_log)
+        syscall(87, ssa_bin, 0, 0, 0, 0, 0)
+        syscall(87, leg_bin, 0, 0, 0, 0, 0)
+        syscall(87, ssa_log, 0, 0, 0, 0, 0)
+        syscall(87, leg_log, 0, 0, 0, 0, 0)
+        if ec1 != ec2 or out1 != out2
+            say "error: --verify-ssa-diff DIVERGENCE! ssa_exit=" + str(ec1) + " legacy_exit=" + str(ec2)
+            return 1
+        end
+        say "\033[1;32m[ok]\033[0m Shadow Differential Verifier (--verify-ssa-diff) MATCHED (exit=" + str(ec1) + ", stdout=" + str(len(out1)) + "B): " + file_path
+        return 0
+    end
     tmp_obj = "/tmp/fondi_chk_" + str(cur_pid) + ".o"
     syscall(87, tmp_obj, 0, 0, 0, 0, 0)
-    c_bin = resolve_compiler_bin()
     c_args = list()
     push(c_args, file_path)
     push(c_args, "--kavach")
     push(c_args, "--emit=obj")
     push(c_args, "-o")
     push(c_args, tmp_obj)
-    if extra_flags != 0
-        ei = 0
-        while ei < len(extra_flags)
-            push(c_args, get(extra_flags, ei))
-            ei = ei + 1
-        end
+    ei2 = 0
+    while ei2 < len(pass_flags)
+        push(c_args, get(pass_flags, ei2))
+        ei2 = ei2 + 1
     end
     rc = spawn_exec_list(c_bin, c_args)
     syscall(87, tmp_obj, 0, 0, 0, 0, 0)
@@ -738,8 +848,17 @@ end
 
 fn handle_prove file_path
     if len(file_path) == 0
-        say "error: source file required: fondi prove <file.fd|.fd>"
+        say "error: source file or '--rules' required: fondi prove <file.fd|--rules>"
         return 1
+    end
+    if file_path == "--rules"
+        cnt_p = rule_prover_verify_all()
+        if cnt_p <= 0
+            say "error: pure-Fondi E-Graph / CMC rule verification failed!"
+            return 1
+        end
+        say "\033[1;32m[Q.E.D.]\033[0m pure-Fondi equivalence prover verified " + str(cnt_p) + " algebraic/Morton/GF(2^8) rule families (0% Z3/Python)"
+        return 0
     end
     cur_pid = syscall(39, 0, 0, 0, 0, 0, 0)
     tmp_obj = "/tmp/fondi_prv_" + str(cur_pid) + ".o"

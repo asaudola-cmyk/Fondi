@@ -66,15 +66,92 @@ fn pass_unroll_single_loop fn_obj lp
 
     if header_bb == 0 or latch_bb == 0 or preheader_bb == 0 or exit_bb == 0
         return 0
+    end
+
+    // Reject multi-branch loops (e.g., internal `if/else` or inner subloops) because straight-line unrolling
+    // without CFG duplication would flatten conditional paths unconditionally.
+    lblocks = loop_get_blocks(lp)
+    non_pre_cnt = 0
+    cbi = 0
+    while cbi < len(lblocks)
+        cbl = get(lblocks, cbi)
+        if cbl != preheader_lbl
+            non_pre_cnt = non_pre_cnt + 1
+            cbb = ir_function_find_block(fn_obj, cbl)
+            if cbb == 0
+                return 0
+            end
+            cii = 0
+            while cii < len(cbb.instructions)
+                cinst = get(cbb.instructions, cii)
+                if cinst.op == OP_BR and cbl != latch_lbl and cbl != header_lbl
+                    return 0
+                end
+                if cinst.op == OP_PHI and cbl != header_lbl
+                    return 0
+                end
+                cii = cii + 1
+            end
+        end
+        cbi = cbi + 1
+    end
+    if non_pre_cnt > 2
+        return 0
+    end
+
+    // Collect every header OP_PHI and its (preheader_val, latch_val) pair so loop-carried
+    // accumulators remain 100% SSA-exact across every unrolled iteration!
+    phi_nodes = list()
+    phi_pre_vals = list()
+    phi_lat_vals = list()
+    phi_ind_latch = 0
+    hpi = 0
+    while hpi < len(header_bb.instructions)
+        hp = get(header_bb.instructions, hpi)
+        if hp.op == OP_PHI and hp.result != 0
+            pre_v = 0
+            lat_v = 0
+            pki = 0
+            while pki < len(hp.extra_list) and pki < len(hp.operands)
+                plbl = get(hp.extra_list, pki)
+                popv = get(hp.operands, pki)
+                if plbl == latch_lbl
+                    lat_v = popv
+                elif loop_contains_block(lp, plbl) == 0
+                    pre_v = popv
+                end
+                pki = pki + 1
+            end
+            if hp.result == lp.loop_ind_var
+                phi_ind_latch = lat_v
+            else
+                push(phi_nodes, hp.result)
+                push(phi_pre_vals, pre_v)
+                push(phi_lat_vals, lat_v)
+            end
+        end
+        hpi = hpi + 1
+    end
 
     // Create unrolled block
     unrolled_bb = ir_function_create_block(fn_obj, "unrolled_loop")
 
     ind_var = loop_get_ind_var(lp)
+    ind_step_ssa = lp.loop_ind_step_ssa
+    if ind_step_ssa == 0
+        ind_step_ssa = phi_ind_latch
+    end
     step_k = lp.loop_ind_step_val
     curr_ind_val = lp.loop_ind_init_val
 
     vmap = value_map_new()
+    pi_init = 0
+    while pi_init < len(phi_nodes)
+        if get(phi_pre_vals, pi_init) != 0
+            value_map_set(vmap, get(phi_nodes, pi_init), get(phi_pre_vals, pi_init))
+        end
+        pi_init = pi_init + 1
+    end
 
     // Unroll trip_k iterations
     iter = 0
@@ -83,50 +160,83 @@ fn pass_unroll_single_loop fn_obj lp
         const_i = ssa_value_new_const(curr_ind_val, "i64")
         if ind_var != 0
             value_map_set(vmap, ind_var, const_i)
+        end
 
-        // Clone non-control instructions from loop blocks
+        // Clone non-control instructions from loop blocks (header first, then latch)
+        pass_order = [header_lbl]
+        if latch_lbl != header_lbl
+            push(pass_order, latch_lbl)
+        end
         bi = 0
-        while bi < len(loop_get_blocks(lp))
-            b_lbl = get(loop_get_blocks(lp), bi)
-            if b_lbl != preheader_lbl
-                bb = ir_function_find_block(fn_obj, b_lbl)
-                if bb != 0
-                    ii = 0
-                    while ii < len(bb.instructions)
-                        inst = get(bb.instructions, ii)
-                        // Skip Phis, loop branches, jumps, and induction variable increments
-                        if inst.op != OP_PHI and inst.op != OP_BR and inst.op != OP_JMP
-                            // Skip induction step instruction
-                            is_ind_step = 0
-                            if ind_var != 0 and len(inst.operands) == 2
-                                if get(inst.operands, 0) == ind_var and (inst.op == OP_ADD or inst.op == OP_SUB)
-                                    is_ind_step = 1
+        while bi < len(pass_order)
+            b_lbl = get(pass_order, bi)
+            bb = ir_function_find_block(fn_obj, b_lbl)
+            if bb != 0
+                ii = 0
+                while ii < len(bb.instructions)
+                    inst = get(bb.instructions, ii)
+                    // Skip Phis, loop branches, jumps, and the EXACT induction step instruction
+                    if inst.op != OP_PHI and inst.op != OP_BR and inst.op != OP_JMP
+                        is_ind_step = 0
+                        if ind_step_ssa != 0 and inst.result == ind_step_ssa
+                            is_ind_step = 1
+                        end
 
-                            if is_ind_step == 0
-                                // Create cloned instruction
-                                cloned_res = 0
-                                if inst.result != 0
-                                    cloned_res = fn_obj.new_val(inst.result.vtype)
-                                    value_map_set(vmap, inst.result, cloned_res)
+                        if is_ind_step == 0
+                            // Create cloned instruction
+                            cloned_res = 0
+                            if inst.result != 0
+                                cloned_res = fn_obj.new_val(inst.result.vtype)
+                                value_map_set(vmap, inst.result, cloned_res)
+                            end
 
-                                cloned_inst = ssa_instr_new(1, inst.op, cloned_res, unrolled_bb)
-                                cloned_inst.extra_int = inst.extra_int
-                                cloned_inst.extra_str = inst.extra_str
+                            cloned_inst = ssa_instr_new(1, inst.op, cloned_res, unrolled_bb)
+                            cloned_inst.extra_int = inst.extra_int
+                            cloned_inst.extra_str = inst.extra_str
 
-                                oi = 0
-                                while oi < len(inst.operands)
-                                    opnd = get(inst.operands, oi)
-                                    mapped_opnd = value_map_get(vmap, opnd)
-                                    push(cloned_inst.operands, mapped_opnd)
-                                    ssa_value_add_use(mapped_opnd, cloned_inst)
-                                    oi = oi + 1
+                            oi = 0
+                            while oi < len(inst.operands)
+                                opnd = get(inst.operands, oi)
+                                mapped_opnd = value_map_get(vmap, opnd)
+                                push(cloned_inst.operands, mapped_opnd)
+                                ssa_value_add_use(mapped_opnd, cloned_inst)
+                                oi = oi + 1
+                            end
 
-                                push(unrolled_bb.instructions, cloned_inst)
-                        ii = ii + 1
+                            push(unrolled_bb.instructions, cloned_inst)
+                        end
+                    end
+                    ii = ii + 1
+                end
+            end
             bi = bi + 1
+        end
+
+        // Snapshot next-iteration values for all non-ind header PHIs simultaneously
+        next_phi_vals = list()
+        pi_up = 0
+        while pi_up < len(phi_nodes)
+            lv = get(phi_lat_vals, pi_up)
+            if lv != 0
+                push(next_phi_vals, value_map_get(vmap, lv))
+            else
+                push(next_phi_vals, get(phi_nodes, pi_up))
+            end
+            pi_up = pi_up + 1
+        end
+        pi_up = 0
+        while pi_up < len(phi_nodes)
+            value_map_set(vmap, get(phi_nodes, pi_up), get(next_phi_vals, pi_up))
+            pi_up = pi_up + 1
+        end
 
         curr_ind_val = curr_ind_val + step_k
         iter = iter + 1
+    end
+
+    if ind_var != 0
+        value_map_set(vmap, ind_var, ssa_value_new_const(curr_ind_val, "i64"))
+    end
 
     // Terminate unrolled block with jump to exit
     unrolled_jmp = ir_build_jmp(1, exit_lbl)
@@ -171,6 +281,33 @@ fn pass_unroll_single_loop fn_obj lp
             if del_bb != 0
                 ir_function_remove_block(fn_obj, del_bb)
         del_i = del_i + 1
+
+    // Remap any remaining post-loop uses of header PHIs or ind_var in surviving blocks
+    sbi = 0
+    while sbi < len(fn_obj.blocks)
+        s_bb = get(fn_obj.blocks, sbi)
+        if s_bb != 0 and s_bb != preheader_bb and s_bb != unrolled_bb
+            sii = 0
+            while sii < len(s_bb.instructions)
+                s_inst = get(s_bb.instructions, sii)
+                if s_inst != 0 and s_inst.is_dead == 0 and s_inst.op != OP_PHI
+                    soi = 0
+                    while soi < len(s_inst.operands)
+                        old_so = get(s_inst.operands, soi)
+                        new_so = value_map_get(vmap, old_so)
+                        if new_so != old_so
+                            list_set(s_inst.operands, soi, new_so)
+                            ssa_value_remove_use(old_so, s_inst)
+                            ssa_value_add_use(new_so, s_inst)
+                        end
+                        soi = soi + 1
+                    end
+                end
+                sii = sii + 1
+            end
+        end
+        sbi = sbi + 1
+    end
 
     cfg_rebuild_edges(fn_obj)
     return 1

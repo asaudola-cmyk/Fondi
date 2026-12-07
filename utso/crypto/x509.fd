@@ -159,50 +159,56 @@ import "utso/crypto/rsa"
   // Step 3: Parse Serial Number (INTEGER)
   serial_elem = x509_read_tlv(cert_bytes, cur_ptr)
   serial_str = ""
-  @if serial_elem.tag == ASN1_TAG_INTEGER()
+  @if serial_elem.is_valid == 1 && serial_elem.tag == ASN1_TAG_INTEGER()
     serial_str = x509_bytes_to_hex(cert_bytes, serial_elem.val_start, serial_elem.length)
     cur_ptr = serial_elem.next_offset
   @end
 
   // Step 4: Parse Signature Algorithm (SEQUENCE containing OID)
   sig_algo_elem = x509_read_tlv(cert_bytes, cur_ptr)
-  sig_oid = "1.2.840.113549.1.1.11" // sha256WithRSAEncryption default
-  @if sig_algo_elem.tag == ASN1_TAG_SEQUENCE()
+  sig_oid = ""
+  @if sig_algo_elem.is_valid == 1 && sig_algo_elem.tag == ASN1_TAG_SEQUENCE()
+    sig_alg_info = _x509_parse_alg_id(cert_bytes, sig_algo_elem)
+    sig_oid = sig_alg_info[0]
     cur_ptr = sig_algo_elem.next_offset
   @end
 
-  // Step 5: Skip Issuer (SEQUENCE)
+  // Step 5: Parse Issuer (SEQUENCE -> RDN SET -> AttributeTypeAndValue -> CN OID 2.5.4.3)
   issuer_elem = x509_read_tlv(cert_bytes, cur_ptr)
-  issuer_name = "Fondi-Root-CA"
-  @if issuer_elem.tag == ASN1_TAG_SEQUENCE()
+  issuer_name = ""
+  @if issuer_elem.is_valid == 1 && issuer_elem.tag == ASN1_TAG_SEQUENCE()
+    issuer_name = _x509_extract_cn(cert_bytes, issuer_elem)
     cur_ptr = issuer_elem.next_offset
   @end
 
   // Step 6: Skip Validity (SEQUENCE of two UTC/Generalized Time elements)
   validity_elem = x509_read_tlv(cert_bytes, cur_ptr)
-  @if validity_elem.tag == ASN1_TAG_SEQUENCE()
+  @if validity_elem.is_valid == 1 && validity_elem.tag == ASN1_TAG_SEQUENCE()
     cur_ptr = validity_elem.next_offset
   @end
 
-  // Step 7: Skip Subject (SEQUENCE)
+  // Step 7: Parse Subject (SEQUENCE -> RDN SET -> AttributeTypeAndValue -> CN OID 2.5.4.3)
   subject_elem = x509_read_tlv(cert_bytes, cur_ptr)
-  subject_name = "localhost.fondi"
-  @if subject_elem.tag == ASN1_TAG_SEQUENCE()
+  subject_name = ""
+  @if subject_elem.is_valid == 1 && subject_elem.tag == ASN1_TAG_SEQUENCE()
+    subject_name = _x509_extract_cn(cert_bytes, subject_elem)
     cur_ptr = subject_elem.next_offset
   @end
 
   // Step 8: SubjectPublicKeyInfo (SEQUENCE)
   spki_elem = x509_read_tlv(cert_bytes, cur_ptr)
   pubkey_str = ""
-  @if spki_elem.tag == ASN1_TAG_SEQUENCE()
+  @if spki_elem.is_valid == 1 && spki_elem.tag == ASN1_TAG_SEQUENCE()
     // Inside SPKI: AlgorithmIdentifier (SEQUENCE), then SubjectPublicKey (BIT STRING)
     spki_algo = x509_read_tlv(cert_bytes, spki_elem.val_start)
-    spki_pub = x509_read_tlv(cert_bytes, spki_algo.next_offset)
-    @if spki_pub.tag == ASN1_TAG_BIT_STRING()
-      // Skip unused bits counter byte (first byte of BIT STRING value)
-      pk_offset = spki_pub.val_start + 1
-      pk_len = spki_pub.length - 1
-      pubkey_str = x509_bytes_to_hex(cert_bytes, pk_offset, pk_len)
+    @if spki_algo.is_valid == 1
+      spki_pub = x509_read_tlv(cert_bytes, spki_algo.next_offset)
+      @if spki_pub.is_valid == 1 && spki_pub.tag == ASN1_TAG_BIT_STRING() && spki_pub.length >= 1
+        // Skip unused bits counter byte (first byte of BIT STRING value)
+        pk_offset = spki_pub.val_start + 1
+        pk_len = spki_pub.length - 1
+        pubkey_str = x509_bytes_to_hex(cert_bytes, pk_offset, pk_len)
+      @end
     @end
   @end
 

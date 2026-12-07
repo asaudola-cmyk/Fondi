@@ -61,42 +61,72 @@ import "utso/core/string"
 @end
 
 @fn aes_xtime(a)
-  val_and = a & 128
-  @if val_and != 0
-    t1 = a * 2
-    t2 = t1 ^ 27
-    return t2 & 255
-  @end
-  t1 = a * 2
-  return t1 & 255
+  @! WHY: Branchless GF(2^8) doubling mod x^8 + x^4 + x^3 + x + 1 (0x11b) via arithmetic mask.
+  aa = a & 255
+  hi = (aa >> 7) & 1
+  mask = (0 - hi) & 255
+  return ((aa << 1) ^ (27 & mask)) & 255
 @end
 
 @fn aes_gmul(a, b)
+  @! WHY: Constant-time GF(2^8) Russian peasant multiplication with zero secret-dependent branches.
   p = 0
   aa = a & 255
   bb = b & 255
   i = 0
   @while i < 8
     bit_low = bb & 1
-    @if bit_low != 0
-      p = p ^ aa
-    @end
-    hi = aa & 128
-    aa = ((aa * 2)) & 255
-    @if hi != 0
-      aa = aa ^ 27
-    @end
-    bb = (bb / 2)
+    mask_p = (0 - bit_low) & 255
+    p = p ^ (aa & mask_p)
+    hi = (aa >> 7) & 1
+    mask_hi = (0 - hi) & 255
+    aa = ((aa << 1) ^ (27 & mask_hi)) & 255
+    bb = bb >> 1
     i = i + 1
   @end
   return p & 255
+@end
+
+@fn aes_gf_inv(x)
+  @! WHY: Computes x^254 = x^(-1) in GF(2^8) with fixed 11-mul addition chain (0^(-1) = 0).
+  xx = x & 255
+  x2 = aes_gmul(xx, xx)
+  x3 = aes_gmul(x2, xx)
+  x6 = aes_gmul(x3, x3)
+  x12 = aes_gmul(x6, x6)
+  x15 = aes_gmul(x12, x3)
+  x30 = aes_gmul(x15, x15)
+  x60 = aes_gmul(x30, x30)
+  x120 = aes_gmul(x60, x60)
+  x240 = aes_gmul(x120, x120)
+  x252 = aes_gmul(x240, x12)
+  return aes_gmul(x252, x2)
+@end
+
+@fn aes_sbox_ct(b)
+  @! WHY: Algebraic FIPS-197 S-box over GF(2^8) (zero secret-indexed table lookups).
+  s = aes_gf_inv(b)
+  rot1 = ((s << 1) | (s >> 7)) & 255
+  rot2 = ((s << 2) | (s >> 6)) & 255
+  rot3 = ((s << 3) | (s >> 5)) & 255
+  rot4 = ((s << 4) | (s >> 4)) & 255
+  return (s ^ rot1 ^ rot2 ^ rot3 ^ rot4 ^ 99) & 255
+@end
+
+@fn aes_inv_sbox_ct(b)
+  @! WHY: Algebraic FIPS-197 Inverse S-box over GF(2^8) (zero secret-indexed table lookups).
+  y = b & 255
+  r1 = ((y << 1) | (y >> 7)) & 255
+  r3 = ((y << 3) | (y >> 5)) & 255
+  r6 = ((y << 6) | (y >> 2)) & 255
+  inv_aff = (r1 ^ r3 ^ r6 ^ 5) & 255
+  return aes_gf_inv(inv_aff)
 @end
 
 @! ----------------------------------------------------------------------------
 @! 3. Rijndael Key Schedule Expansion (FIPS 197 §5.2)
 @! ----------------------------------------------------------------------------
 @fn aes_key_expansion(key, nk, nr)
-  sbox = aes_sbox()
   rcon = aes_rcon()
   w = []
   i = 0
@@ -122,19 +152,19 @@ import "utso/core/string"
       t2 = t3
       t3 = tmp
 
-      t0 = sbox[t0]
-      t1 = sbox[t1]
-      t2 = sbox[t2]
-      t3 = sbox[t3]
+      t0 = aes_sbox_ct(t0)
+      t1 = aes_sbox_ct(t1)
+      t2 = aes_sbox_ct(t2)
+      t3 = aes_sbox_ct(t3)
 
       idx_r = word_idx / nk
       r_val = rcon[idx_r]
       t0 = t0 ^ r_val
     @elif nk > 6 && mod_nk == 4
-      t0 = sbox[t0]
-      t1 = sbox[t1]
-      t2 = sbox[t2]
-      t3 = sbox[t3]
+      t0 = aes_sbox_ct(t0)
+      t1 = aes_sbox_ct(t1)
+      t2 = aes_sbox_ct(t2)
+      t3 = aes_sbox_ct(t3)
     @end
 
     p_base = (word_idx - nk) * 4
@@ -176,7 +206,7 @@ import "utso/core/string"
   res = []
   i = 0
   @while i < 16
-    val_s = sbox[state[i]] & 255
+    val_s = aes_sbox_ct(state[i])
     res = res.push(val_s)
     i = i + 1
   @end
@@ -187,7 +217,7 @@ import "utso/core/string"
   res = []
   i = 0
   @while i < 16
-    val_s = inv_sbox[state[i]] & 255
+    val_s = aes_inv_sbox_ct(state[i])
     res = res.push(val_s)
     i = i + 1
   @end
@@ -268,39 +298,37 @@ import "utso/core/string"
 @! 5. Single-Block Encryption & Decryption (16-Byte Blocks)
 @! ----------------------------------------------------------------------------
 @fn aes_encrypt_block(state, round_keys, nr)
-  sbox = aes_sbox()
   state = aes_add_round_key(state, round_keys, 0)
 
   round = 1
   @while round < nr
-    state = aes_sub_bytes(state, sbox)
+    state = aes_sub_bytes(state, 0)
     state = aes_shift_rows(state)
     state = aes_mix_columns(state)
     state = aes_add_round_key(state, round_keys, round)
     round = round + 1
   @end
 
-  state = aes_sub_bytes(state, sbox)
+  state = aes_sub_bytes(state, 0)
   state = aes_shift_rows(state)
   state = aes_add_round_key(state, round_keys, nr)
   return state
 @end
 
 @fn aes_decrypt_block(state, round_keys, nr)
-  inv_sbox = aes_inv_sbox()
   state = aes_add_round_key(state, round_keys, nr)
 
   round = nr - 1
   @while round > 0
     state = aes_inv_shift_rows(state)
-    state = aes_inv_sub_bytes(state, inv_sbox)
+    state = aes_inv_sub_bytes(state, 0)
     state = aes_add_round_key(state, round_keys, round)
     state = aes_inv_mix_columns(state)
     round = round - 1
   @end
 
   state = aes_inv_shift_rows(state)
-  state = aes_inv_sub_bytes(state, inv_sbox)
+  state = aes_inv_sub_bytes(state, 0)
   state = aes_add_round_key(state, round_keys, 0)
   return state
 @end

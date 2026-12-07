@@ -323,6 +323,8 @@ fn cli_resolve_target_spec t_arg cur_arch cur_fmt
         return [TARGET_ID_RISCV64(), cur_fmt, 1]
     elif t_arg == "verilog" or t_arg == "hdl"
         return [TARGET_ID_VERILOG(), FORMAT_VERILOG(), 1]
+    elif t_arg == "gpu" or t_arg == "spirv" or t_arg == "vulkan"
+        return [TARGET_ID_GPU(), FORMAT_SPIRV(), 1]
     elif t_arg == "multiboot2-bare" or t_arg == "baremetal" or t_arg == "qemu-kernel"
         return [TARGET_ID_X86_64(), FORMAT_MULTIBOOT2_BARE(), 1]
     elif t_arg == "unikernel" or t_arg == "multiboot2"
@@ -640,6 +642,8 @@ fn main
             out_file = in_file + ".wasm"
         elif target_arch == TARGET_ID_VERILOG() or emit_format == FORMAT_VERILOG()
             out_file = in_file + ".v"
+        elif target_arch == TARGET_ID_GPU() or emit_format == FORMAT_SPIRV()
+            out_file = in_file + ".spv"
         else
             out_file = in_file + ".bin"
         end

@@ -106,9 +106,21 @@ fn main()
   push(fibers_all, f_io)
   assert_eq(get(f_io, 1), FIBER_READY, "Initial fiber state is FIBER_READY (0)")
 
-  // Register non-blocking read operation
+  // Register non-blocking read/write operations on a real /tmp/ file descriptor
+  tmp_io_path = "/tmp/fondi_test_fiber_uring_io.bin"
+  tmp_fd = syscall(2, tmp_io_path, 578, 420, 0, 0, 0)
+  assert_true(tmp_fd >= 0, "Opened real temp file for kernel io_uring async I/O")
   buf = malloc(128)
-  r_res = fiber_uring_async_read(ctx, 301, 0, buf, 64, 0)
+  bi = 0
+  while bi < 64
+    mem_byte_write(buf, bi, 65 + (bi % 26))
+    bi = bi + 1
+  end
+  // Pre-seed 64 bytes so concurrent offset-0 read & write both complete with 64 bytes
+  seed_wr = syscall(18, tmp_fd, buf, 64, 0, 0, 0)
+  assert_eq(seed_wr, 64, "Seeded 64 bytes into temp file")
+
+  r_res = fiber_uring_async_read(ctx, 301, tmp_fd, buf, 64, 0)
   assert_eq(r_res, 1, "Async read operation prepared successfully")
   assert_eq(get(f_io, 1), FIBER_WAITING, "Fiber 301 suspended to FIBER_WAITING in list")
   
@@ -119,11 +131,10 @@ fn main()
   assert_eq(desc_state, FIBER_WAITING, "Silicon descriptor memory holds FIBER_WAITING (2)")
 
   // Register non-blocking write operation
-  w_res = fiber_uring_async_write(ctx, 301, 1, buf, 64, 0)
+  w_res = fiber_uring_async_write(ctx, 301, tmp_fd, buf, 64, 0)
   assert_eq(w_res, 1, "Async write operation prepared successfully")
   assert_eq(get(f_io, 1), FIBER_WAITING, "Fiber 301 maintains FIBER_WAITING in list")
   assert_eq(mem_read(desc_io, 8), FIBER_WAITING, "Silicon descriptor maintains FIBER_WAITING (2)")
-  free(buf, 128)
 
   // ── Test 5: CQE Event Reaping, Fiber Wakeup & Result Propagation ────────────
   // WHY: Validates the full async lifecycle: kernel/userland ring buffer submission,
@@ -131,6 +142,9 @@ fn main()
   say("[5/6] Testing CQE completion reaping and fiber wakeup cycle...")
   // Fiber 301 is waiting for I/O completion. Running the loop will submit and reap CQE.
   c_reap = fiber_uring_run_loop(ctx, 50)
+  free(buf, 128)
+  syscall(3, tmp_fd, 0, 0, 0, 0, 0)
+  syscall(87, tmp_io_path, 0, 0, 0, 0, 0)
   assert_eq(c_reap, 1, "Woken fiber 301 resumed and executed to FIBER_DEAD")
   assert_eq(get(f_io, 1), FIBER_DEAD, "Fiber 301 transitioned to FIBER_DEAD (3)")
   assert_eq(mem_read(desc_io, 8), FIBER_DEAD, "Silicon descriptor updated to FIBER_DEAD (3)")

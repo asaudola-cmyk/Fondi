@@ -160,38 +160,32 @@ g_tls13_disable_sys = 0
 
   i = 0
   @while i < 128
-    byte_idx = i / 8
-    bit_idx = 7 - (i % 8)
-    p = fondi_pow2(bit_idx)
-    d = x[byte_idx] / p
-    bit_set = d & 1
+    byte_idx = i >> 3
+    bit_idx = 7 - (i & 7)
+    bit_set = ((x[byte_idx] & 255) >> bit_idx) & 1
+    mask_z = (0 - bit_set) & 255
 
-    @if bit_set == 1
-      k = 0
-      @while k < 16
-        z_val = z[k] ^ v[k]
-        z = list_set(z, k, z_val)
-        k = k + 1
-      @end
+    k = 0
+    @while k < 16
+      z_val = z[k] ^ (v[k] & mask_z)
+      z = list_set(z, k, z_val)
+      k = k + 1
     @end
 
     lsb = v[15] & 1
     k = 15
     @while k > 0
-      d1 = (v[k] / 2) & 127
-      b_low = v[k-1] & 1
-      m1 = b_low * 128
+      d1 = (v[k] >> 1) & 127
+      b_low = v[k - 1] & 1
+      m1 = b_low << 7
       new_v = d1 | m1
       v = list_set(v, k, new_v)
       k = k - 1
     @end
-    v0_val = (v[0] / 2) & 127
-    v = list_set(v, 0, v0_val)
-
-    @if lsb == 1
-      v0_red = v[0] ^ 225
-      v = list_set(v, 0, v0_red)
-    @end
+    v0_val = (v[0] >> 1) & 127
+    mask_r = (0 - lsb) & 255
+    v0_red = v0_val ^ (225 & mask_r)
+    v = list_set(v, 0, v0_red)
     i = i + 1
   @end
 

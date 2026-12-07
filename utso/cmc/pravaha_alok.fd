@@ -1,0 +1,371 @@
+//============================================================================
+// Fondi 0.0.01 CMC Library — Light-Cone Semilattices & KalaSim Simulator
+// Module: utso/cmc/pravaha_alok.fd
+//============================================================================
+// WHY: Provides algebraic verification of ACI (Associative, Commutative,
+// Idempotent) join-semilattices, a 64-byte cacheline-padded lock-free
+// MaxLatticeSharded accumulator (zero false sharing across cores), and the
+// deterministic `--sim-seed` KalaSim discrete-event simulator.
+
+fn LATTICE_MAX() -> i64     return 0 end
+fn LATTICE_MIN() -> i64     return 1 end
+fn LATTICE_BIT_OR() -> i64  return 2 end
+fn LATTICE_BIT_AND() -> i64 return 3 end
+
+fn _pa_u64_shr(x: i64, k: i64) -> i64
+    if k <= 0
+        return x
+    end
+    if k >= 64
+        return 0
+    end
+    v = (x >> 1) & 9223372036854775807
+    if k == 1
+        return v
+    end
+    return v >> (k - 1)
+end
+
+fn _pa_page_align(n: i64) -> i64
+    if n <= 0
+        return 4096
+    end
+    rem = n % 4096
+    if rem == 0
+        return n
+    end
+    return n + (4096 - rem)
+end
+
+// ── 1. Join-Semilattice ACI Law Verifier ────────────────────────────────────
+fn lattice_merge(a: i64, b: i64, merge_kind: i64) -> i64
+    if merge_kind == 0
+        if a > b
+            return a
+        end
+        return b
+    elif merge_kind == 1
+        if a < b
+            return a
+        end
+        return b
+    elif merge_kind == 2
+        return a | b
+    elif merge_kind == 3
+        return a & b
+    end
+    return 0
+end
+
+fn lattice_verify_laws(a: i64, b: i64, c: i64, merge_kind: i64) -> i64
+    if merge_kind < 0 or merge_kind > 3
+        return 0
+    end
+    // Commutativity: m(x, y) == m(y, x)
+    if lattice_merge(a, b, merge_kind) != lattice_merge(b, a, merge_kind)
+        return 0
+    end
+    if lattice_merge(b, c, merge_kind) != lattice_merge(c, b, merge_kind)
+        return 0
+    end
+    if lattice_merge(a, c, merge_kind) != lattice_merge(c, a, merge_kind)
+        return 0
+    end
+    // Associativity: m(m(a, b), c) == m(a, m(b, c))
+    lhs = lattice_merge(lattice_merge(a, b, merge_kind), c, merge_kind)
+    rhs = lattice_merge(a, lattice_merge(b, c, merge_kind), merge_kind)
+    if lhs != rhs
+        return 0
+    end
+    // Idempotence: m(x, x) == x
+    if lattice_merge(a, a, merge_kind) != a
+        return 0
+    end
+    if lattice_merge(b, b, merge_kind) != b
+        return 0
+    end
+    if lattice_merge(c, c, merge_kind) != c
+        return 0
+    end
+    return 1
+end
+
+// ── 2. 64B Cacheline-Padded Lock-Free MaxLatticeSharded ─────────────────────
+struct MaxLatticeSharded
+    mls_raw: i64
+    mls_base: i64
+    mls_map_bytes: i64
+    mls_n_shards: i64
+end
+
+fn max_lat_new(n_shards: i64) -> MaxLatticeSharded uses [Silicon]
+    // WHY: Allocates 64-byte stride per shard on a 64B-aligned mmap page so
+    // concurrent cores updating distinct shards never suffer L1 false sharing.
+    n = n_shards
+    if n < 1
+        n = 1
+    end
+    map_bytes = _pa_page_align((n * 64) + 64)
+    raw = syscall(9, 0, map_bytes, 3, 34, -1, 0)
+    lat = MaxLatticeSharded()
+    lat.mls_raw = 0
+    lat.mls_base = 0
+    lat.mls_map_bytes = 0
+    lat.mls_n_shards = 0
+    if raw <= 0
+        return lat
+    end
+    base = (raw + 63) & (0 - 64)
+    min_i64 = 0 - 9223372036854775807 - 1
+    i = 0
+    while i < n
+        off = i * 64
+        mem_word_write(base, off, min_i64)
+        mem_word_write(base, off + 8, 0)
+        i = i + 1
+    end
+    cpu_fence()
+    lat.mls_raw = raw
+    lat.mls_base = base
+    lat.mls_map_bytes = map_bytes
+    lat.mls_n_shards = n
+    return lat
+end
+
+fn max_lat_update(lat: MaxLatticeSharded, shard: i64, val: i64) -> i64 uses [Silicon]
+    if lat == 0 or lat.mls_base <= 0
+        return 0
+    end
+    if shard < 0 or shard >= lat.mls_n_shards
+        return 0
+    end
+    p = lat.mls_base + (shard * 64)
+    atomic_cas(p + 8, 0, 1)
+    while 1 == 1
+        cur = mem_word_read(p, 0)
+        if cur >= val
+            break
+        end
+        if atomic_cas(p, cur, val) == 1
+            break
+        end
+    end
+    return 1
+end
+
+fn max_lat_merge_all(lat: MaxLatticeSharded) -> i64 uses [Silicon]
+    if lat == 0 or lat.mls_base <= 0 or lat.mls_n_shards <= 0
+        return 0
+    end
+    cpu_fence()
+    any = 0
+    best = 0 - 9223372036854775807 - 1
+    i = 0
+    while i < lat.mls_n_shards
+        off = i * 64
+        if mem_word_read(lat.mls_base, off + 8) != 0
+            v = mem_word_read(lat.mls_base, off)
+            if any == 0 or v > best
+                best = v
+                any = 1
+            end
+        end
+        i = i + 1
+    end
+    if any == 0
+        return 0
+    end
+    return best
+end
+
+fn max_lat_destroy(lat: MaxLatticeSharded) -> i64 uses [Silicon]
+    if lat == 0 or lat.mls_raw <= 0
+        return 0
+    end
+    rc = syscall(11, lat.mls_raw, lat.mls_map_bytes, 0, 0, 0, 0)
+    lat.mls_raw = 0
+    lat.mls_base = 0
+    lat.mls_map_bytes = 0
+    lat.mls_n_shards = 0
+    if rc < 0
+        return 0
+    end
+    return 1
+end
+
+// ── 3. Deterministic `--sim-seed` KalaSim Discrete-Event Simulator ──────────
+struct KalaEvent
+    ke_time_ns: i64
+    ke_seq: i64
+    ke_kind: i64
+    ke_payload: i64
+end
+
+struct KalaSim
+    ksim_seed: i64
+    ksim_rng: i64
+    ksim_now_ns: i64
+    ksim_next_seq: i64
+    ksim_heap: list
+    ksim_handler: i64
+    ksim_processed: i64
+    ksim_trace_hash: i64
+end
+
+fn _ksim_ev_lt(a: KalaEvent, b: KalaEvent) -> i64
+    if a.ke_time_ns < b.ke_time_ns
+        return 1
+    end
+    if a.ke_time_ns > b.ke_time_ns
+        return 0
+    end
+    if a.ke_seq < b.ke_seq
+        return 1
+    end
+    return 0
+end
+
+fn _ksim_mix64(h: i64, x: i64) -> i64
+    // Deterministic 64-bit SplitMix/FNV-1a step masked to 63 bits
+    z = (h ^ x) & 9223372036854775807
+    z = (z * 1099511628211) & 9223372036854775807
+    z = (z ^ _pa_u64_shr(z, 30)) & 9223372036854775807
+    return z
+end
+
+fn kalasim_new(seed: i64) -> KalaSim
+    s = KalaSim()
+    eff = seed
+    if eff == 0
+        eff = 2463534242
+    end
+    s.ksim_seed = eff
+    s.ksim_rng = eff
+    s.ksim_now_ns = 0
+    s.ksim_next_seq = 0
+    s.ksim_heap = list()
+    s.ksim_handler = 0
+    s.ksim_processed = 0
+    s.ksim_trace_hash = 1469598103934665603
+    return s
+end
+
+fn kalasim_set_handler(sim: KalaSim, handler_fn) -> i64
+    if sim == 0
+        return 0
+    end
+    sim.ksim_handler = handler_fn
+    return 1
+end
+
+fn kalasim_rand_u64(sim: KalaSim) -> i64
+    if sim == 0
+        return 0
+    end
+    x = sim.ksim_rng
+    if x == 0
+        x = 88172645463325252
+    end
+    // xorshift64* (Marsaglia / Vigna)
+    x = x ^ _pa_u64_shr(x, 12)
+    x = x ^ (x << 25)
+    x = x ^ _pa_u64_shr(x, 27)
+    sim.ksim_rng = x
+    return (x * 2685821657736338717) & 9223372036854775807
+end
+
+fn kalasim_schedule(sim: KalaSim, delay_ns: i64, kind: i64, payload: i64) -> i64
+    if sim == 0
+        return -1
+    end
+    d = delay_ns
+    if d < 0
+        d = 0
+    end
+    ev = KalaEvent()
+    ev.ke_time_ns = sim.ksim_now_ns + d
+    seq = sim.ksim_next_seq
+    ev.ke_seq = seq
+    ev.ke_kind = kind
+    ev.ke_payload = payload
+    sim.ksim_next_seq = seq + 1
+
+    push(sim.ksim_heap, ev)
+    idx = len(sim.ksim_heap) - 1
+    while idx > 0
+        par = (idx - 1) / 2
+        if _ksim_ev_lt(sim.ksim_heap[idx], sim.ksim_heap[par]) == 1
+            tmp = sim.ksim_heap[par]
+            list_set(sim.ksim_heap, par, sim.ksim_heap[idx])
+            list_set(sim.ksim_heap, idx, tmp)
+            idx = par
+        else
+            break
+        end
+    end
+    return seq
+end
+
+fn _ksim_pop_min(heap: list) -> KalaEvent
+    top = heap[0]
+    n = len(heap)
+    last = heap[n - 1]
+    _fondi_list_pop(heap)
+    n_after = n - 1
+    if n_after > 0
+        list_set(heap, 0, last)
+        idx = 0
+        while 1 == 1
+            l = (idx * 2) + 1
+            r = l + 1
+            best = idx
+            if l < n_after and _ksim_ev_lt(heap[l], heap[best]) == 1
+                best = l
+            end
+            if r < n_after and _ksim_ev_lt(heap[r], heap[best]) == 1
+                best = r
+            end
+            if best == idx
+                break
+            end
+            tmp = heap[idx]
+            list_set(heap, idx, heap[best])
+            list_set(heap, best, tmp)
+            idx = best
+        end
+    end
+    return top
+end
+
+fn kalasim_step(sim: KalaSim) -> i64
+    if sim == 0 or len(sim.ksim_heap) == 0
+        return -1
+    end
+    ev = _ksim_pop_min(sim.ksim_heap)
+    sim.ksim_now_ns = ev.ke_time_ns
+    r = kalasim_rand_u64(sim)
+
+    h = sim.ksim_trace_hash
+    h = _ksim_mix64(h, ev.ke_time_ns)
+    h = _ksim_mix64(h, ev.ke_seq)
+    h = _ksim_mix64(h, ev.ke_kind)
+    h = _ksim_mix64(h, ev.ke_payload)
+    h = _ksim_mix64(h, r)
+    sim.ksim_trace_hash = h
+    sim.ksim_processed = sim.ksim_processed + 1
+
+    if sim.ksim_handler != 0
+        cb = sim.ksim_handler
+        cb(sim, ev)
+    end
+    return ev.ke_seq
+end
+
+fn kalasim_run_all(sim: KalaSim) -> i64
+    if sim == 0
+        return 0
+    end
+    while kalasim_step(sim) >= 0
+    end
+    return sim.ksim_trace_hash
+end

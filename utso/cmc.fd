@@ -1,0 +1,14 @@
+#![loose]
+//============================================================================
+// Fondi 0.0.01 CMC Library — Umbrella Gateway Module
+// Module: utso/cmc.fd
+//============================================================================
+// WHY: Single-import gateway exposing all 6 CMC modules (Sutra-Delta,
+// Samamukhi, Kshetra-Vayu, Stambha-Manifold, Pravaha-Alok, Kavach-Pramana).
+
+include "utso/cmc/sutra_delta.fd"
+include "utso/cmc/samamukhi.fd"
+include "utso/cmc/kshetra_vayu.fd"
+include "utso/cmc/stambha_manifold.fd"
+include "utso/cmc/pravaha_alok.fd"
+include "utso/cmc/kavach_pramana.fd"

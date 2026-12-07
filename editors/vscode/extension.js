@@ -101,8 +101,22 @@ class FondiLspClient {
     this.process = undefined;
     this.nextId = 1;
     this.pendingRequests = new Map();
+    this.notificationHandlers = new Map();
+    this.onReadyCallbacks = [];
     this.buffer = Buffer.alloc(0);
     this.isReady = false;
+  }
+
+  onNotification(method, handler) {
+    this.notificationHandlers.set(method, handler);
+  }
+
+  onReady(cb) {
+    if (this.isReady) {
+      cb();
+    } else {
+      this.onReadyCallbacks.push(cb);
+    }
   }
 
   start() {
@@ -138,14 +152,23 @@ class FondiLspClient {
         rootUri: `file://${this.workspaceRoot}`,
         capabilities: {
           textDocument: {
+            synchronization: { didSave: true, dynamicRegistration: true },
             hover: { dynamicRegistration: true },
             completion: { dynamicRegistration: true },
-            formatting: { dynamicRegistration: true }
+            formatting: { dynamicRegistration: true },
+            definition: { dynamicRegistration: true },
+            references: { dynamicRegistration: true },
+            documentSymbol: { dynamicRegistration: true },
+            publishDiagnostics: { relatedInformation: true }
           }
         }
       }).then(() => {
         this.isReady = true;
         this.sendNotification('initialized', {});
+        for (const cb of this.onReadyCallbacks) {
+          try { cb(); } catch (e) {}
+        }
+        this.onReadyCallbacks = [];
         console.log(`[FondiLsp] Server initialized (${path.basename(this.lspPath)}).`);
       }).catch((err) => {
         console.error('[FondiLsp] Initialization failed:', err);
@@ -225,7 +248,7 @@ class FondiLspClient {
 
       try {
         const json = JSON.parse(bodyText);
-        if (json.id && this.pendingRequests.has(json.id)) {
+        if (json.id !== undefined && json.id !== null && this.pendingRequests.has(json.id)) {
           const { resolve, reject } = this.pendingRequests.get(json.id);
           this.pendingRequests.delete(json.id);
           if (json.error) {
@@ -233,6 +256,9 @@ class FondiLspClient {
           } else {
             resolve(json.result);
           }
+        } else if (json.method && this.notificationHandlers.has(json.method)) {
+          const handler = this.notificationHandlers.get(json.method);
+          handler(json.params);
         }
       } catch (err) {
         console.error('[FondiLsp] Failed to parse JSON-RPC response:', err);
@@ -310,8 +336,73 @@ function activate(context) {
   diagnosticCollection = vscode.languages.createDiagnosticCollection('fondi');
   context.subscriptions.push(diagnosticCollection);
 
+  function toVscodeRange(r) {
+    if (!r || !r.start || !r.end) return new vscode.Range(0, 0, 0, 0);
+    return new vscode.Range(
+      r.start.line || 0,
+      r.start.character || 0,
+      r.end.line || 0,
+      r.end.character || 0
+    );
+  }
+
+  function mapLspSeverity(sev) {
+    if (sev === 2) return vscode.DiagnosticSeverity.Warning;
+    if (sev === 3) return vscode.DiagnosticSeverity.Information;
+    if (sev === 4) return vscode.DiagnosticSeverity.Hint;
+    return vscode.DiagnosticSeverity.Error;
+  }
+
+  function sendDidOpen(document) {
+    if (!lspClient || !lspClient.isReady || !isFondiDoc(document)) return;
+    lspClient.sendNotification('textDocument/didOpen', {
+      textDocument: {
+        uri: document.uri.toString(),
+        languageId: document.languageId,
+        version: document.version,
+        text: document.getText()
+      }
+    });
+  }
+
+  function sendDidChange(document) {
+    if (!lspClient || !lspClient.isReady || !isFondiDoc(document)) return;
+    lspClient.sendNotification('textDocument/didChange', {
+      textDocument: {
+        uri: document.uri.toString(),
+        version: document.version
+      },
+      contentChanges: [{ text: document.getText() }]
+    });
+  }
+
+  function sendDidClose(document) {
+    if (!lspClient || !lspClient.isReady || !isFondiDoc(document)) return;
+    lspClient.sendNotification('textDocument/didClose', {
+      textDocument: { uri: document.uri.toString() }
+    });
+  }
+
+  function wireLspClient(client) {
+    client.onNotification('textDocument/publishDiagnostics', (params) => {
+      if (!params || !params.uri) return;
+      const uri = vscode.Uri.parse(params.uri);
+      const list = Array.isArray(params.diagnostics) ? params.diagnostics : [];
+      const diags = list.map((d) => {
+        const diag = new vscode.Diagnostic(toVscodeRange(d.range), d.message || '', mapLspSeverity(d.severity));
+        if (d.source) diag.source = d.source;
+        return diag;
+      });
+      diagnosticCollection.set(uri, diags);
+    });
+    client.onReady(() => {
+      vscode.workspace.textDocuments.forEach(sendDidOpen);
+    });
+  }
+
   if (lspEnabled) {
     lspClient = new FondiLspClient(resolveLspBinary(workspaceRoot), workspaceRoot);
+    wireLspClient(lspClient);
     lspClient.start();
   }
 
@@ -454,7 +545,92 @@ function activate(context) {
     })
   );
 
-  // 4. Real-time Syntax Diagnostic Linter
+  // 3b. Go-to-Definition Provider
+  context.subscriptions.push(
+    vscode.languages.registerDefinitionProvider(SUPPORTED_LANGUAGES, {
+      async provideDefinition(document, position) {
+        if (!lspClient || !lspClient.isReady) return undefined;
+        try {
+          const res = await lspClient.sendRequest('textDocument/definition', {
+            textDocument: { uri: document.uri.toString() },
+            position: { line: position.line, character: position.character }
+          });
+          if (!res) return undefined;
+          if (Array.isArray(res)) {
+            return res
+              .filter((loc) => loc && loc.uri && loc.range)
+              .map((loc) => new vscode.Location(vscode.Uri.parse(loc.uri), toVscodeRange(loc.range)));
+          }
+          if (res.uri && res.range) {
+            return new vscode.Location(vscode.Uri.parse(res.uri), toVscodeRange(res.range));
+          }
+        } catch (e) {}
+        return undefined;
+      }
+    })
+  );
+
+  // 3c. Find-All-References Provider
+  context.subscriptions.push(
+    vscode.languages.registerReferenceProvider(SUPPORTED_LANGUAGES, {
+      async provideReferences(document, position, refCtx) {
+        if (!lspClient || !lspClient.isReady) return [];
+        try {
+          const res = await lspClient.sendRequest('textDocument/references', {
+            textDocument: { uri: document.uri.toString() },
+            position: { line: position.line, character: position.character },
+            context: { includeDeclaration: refCtx ? Boolean(refCtx.includeDeclaration) : true }
+          });
+          if (!Array.isArray(res)) return [];
+          return res
+            .filter((loc) => loc && loc.uri && loc.range)
+            .map((loc) => new vscode.Location(vscode.Uri.parse(loc.uri), toVscodeRange(loc.range)));
+        } catch (e) {}
+        return [];
+      }
+    })
+  );
+
+  // 3d. Document Symbol Outline Provider
+  context.subscriptions.push(
+    vscode.languages.registerDocumentSymbolProvider(SUPPORTED_LANGUAGES, {
+      async provideDocumentSymbols(document) {
+        if (lspClient && lspClient.isReady) {
+          try {
+            const res = await lspClient.sendRequest('textDocument/documentSymbol', {
+              textDocument: { uri: document.uri.toString() }
+            });
+            if (Array.isArray(res)) {
+              return res.map((sym) => {
+                const fullRange = toVscodeRange(sym.range);
+                const selRange = sym.selectionRange ? toVscodeRange(sym.selectionRange) : fullRange;
+                const kind = typeof sym.kind === 'number' ? sym.kind : vscode.SymbolKind.Function;
+                return new vscode.DocumentSymbol(sym.name || '', sym.detail || '', kind, fullRange, selRange);
+              });
+            }
+          } catch (e) {}
+        }
+        const symbols = [];
+        const lines = document.getText().split('\n');
+        const declRe = /^\s*(?:pub\s+)?(?:async\s+)?(?:@?fn|কাজ|@?struct|গঠন|কাঠামো|enum|trait|table|সারণি)\s+([a-zA-Z_\u0980-\u09FF][a-zA-Z0-9_\u0980-\u09FF]*)/;
+        for (let i = 0; i < lines.length; i++) {
+          const m = lines[i].match(declRe);
+          if (m) {
+            const name = m[1];
+            const col = lines[i].indexOf(name);
+            const fullRange = new vscode.Range(i, 0, i, lines[i].length);
+            const selRange = new vscode.Range(i, col, i, col + name.length);
+            const isStruct = /(?:struct|গঠন|কাঠামো|table|সারণি)/.test(lines[i]);
+            const kind = isStruct ? vscode.SymbolKind.Struct : vscode.SymbolKind.Function;
+            symbols.push(new vscode.DocumentSymbol(name, '', kind, fullRange, selRange));
+          }
+        }
+        return symbols;
+      }
+    })
+  );
+
+  // 4. Real-time Syntax Diagnostic Linter & LSP Document Sync
   function validateDocument(document) {
     if (!isFondiDoc(document)) return;
     const diagnostics = [];
@@ -487,10 +663,40 @@ function activate(context) {
     diagnosticCollection.set(document.uri, diagnostics);
   }
 
-  context.subscriptions.push(vscode.workspace.onDidOpenTextDocument(validateDocument));
-  context.subscriptions.push(vscode.workspace.onDidChangeTextDocument(e => validateDocument(e.document)));
-  context.subscriptions.push(vscode.workspace.onDidCloseTextDocument(doc => diagnosticCollection.delete(doc.uri)));
-  vscode.workspace.textDocuments.forEach(validateDocument);
+  context.subscriptions.push(
+    vscode.workspace.onDidOpenTextDocument((doc) => {
+      if (!isFondiDoc(doc)) return;
+      if (lspClient && lspClient.isReady) {
+        sendDidOpen(doc);
+      } else {
+        validateDocument(doc);
+      }
+    })
+  );
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeTextDocument((e) => {
+      if (!isFondiDoc(e.document)) return;
+      if (lspClient && lspClient.isReady) {
+        sendDidChange(e.document);
+      } else {
+        validateDocument(e.document);
+      }
+    })
+  );
+  context.subscriptions.push(
+    vscode.workspace.onDidCloseTextDocument((doc) => {
+      sendDidClose(doc);
+      diagnosticCollection.delete(doc.uri);
+    })
+  );
+  vscode.workspace.textDocuments.forEach((doc) => {
+    if (!isFondiDoc(doc)) return;
+    if (lspClient && lspClient.isReady) {
+      sendDidOpen(doc);
+    } else {
+      validateDocument(doc);
+    }
+  });
 
   // 5. Command Handlers (fondi-lsp / fondi-fmt / fondic)
   function getTerminal() {
@@ -502,6 +708,7 @@ function activate(context) {
       if (lspClient) lspClient.stop();
       const targetLsp = resolveLspBinary(workspaceRoot);
       lspClient = new FondiLspClient(targetLsp, workspaceRoot);
+      wireLspClient(lspClient);
       const ok = lspClient.start();
       vscode.window.showInformationMessage(
         ok ? `Language Server restarted (${path.basename(targetLsp)}).` : 'Using built-in Fondi language engine.'

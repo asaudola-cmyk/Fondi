@@ -19,7 +19,7 @@ fn gc_intervals_interfere a b
     if a.start_pos < b.end_pos and b.start_pos < a.end_pos
         return 1
     end
-    if a.start_pos == a.end_pos and a.start_pos == b.start_pos
+    if (a.start_pos == a.end_pos and b.start_pos <= a.start_pos and a.start_pos <= b.end_pos) or (b.start_pos == b.end_pos and a.start_pos <= b.start_pos and b.start_pos <= a.end_pos)
         return 1
     end
     return 0

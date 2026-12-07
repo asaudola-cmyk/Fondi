@@ -1,0 +1,252 @@
+//============================================================================
+// Fondi 0.0.01 CMC Library — Landauer Reversible Computing & O(1) Autodiff
+// Module: utso/cmc/samamukhi.fd
+//============================================================================
+// WHY: Provides exact Q32.32 fixed-point arithmetic over the Z / 2^64 Z
+// modular ring (bit-exact invertible addition/subtraction), a 3-round bijective
+// Feistel wire codec, a zero-history reversible leapfrog stepper, and an
+// O(1)-activation-memory reversible neural coupling autodiff engine.
+
+fn _sm_u64_shr(x: i64, k: i64) -> i64
+    if k <= 0
+        return x
+    end
+    if k >= 64
+        return 0
+    end
+    // Clear sign bit after 1-bit arithmetic shift so remaining shifts are zero-filled
+    v = (x >> 1) & 9223372036854775807
+    if k == 1
+        return v
+    end
+    return v >> (k - 1)
+end
+
+// ── Exact Q32.32 Fixed-Point Modular Ring (Z / 2^64 Z) ─────────────────────
+fn q32_32_from_i64(x: i64) -> i64
+    return x << 32
+end
+
+fn q32_32_to_i64(q: i64) -> i64
+    return q >> 32
+end
+
+fn q32_32_add(a: i64, b: i64) -> i64
+    return a + b
+end
+
+fn q32_32_sub(a: i64, b: i64) -> i64
+    return a - b
+end
+
+fn q32_32_mul(a: i64, b: i64) -> i64
+    // WHY: Splits signed Q32.32 operands into (hi_i32 << 32) + lo_u32 so the
+    // middle 64 bits ((a * b) >> 32) mod 2^64 are computed without 128-bit loss.
+    a_hi = a >> 32
+    a_lo = a & 4294967295
+    b_hi = b >> 32
+    b_lo = b & 4294967295
+    lo_lo = _sm_u64_shr(a_lo * b_lo, 32)
+    return ((a_hi * b_hi) << 32) + (a_hi * b_lo) + (a_lo * b_hi) + lo_lo
+end
+
+// ── Reversible 3-Round Feistel / Lifting Wire Codec ─────────────────────────
+fn _sm_feistel_f(x: i64, key: i64) -> i64
+    z = (x ^ key) + (x << 7) + _sm_u64_shr(x, 11)
+    z = z ^ _sm_u64_shr(z, 29)
+    z = z * (2685821657736338717)
+    return z ^ _sm_u64_shr(z, 31)
+end
+
+fn rev_codec_encode(h0: i64, len1: i64) -> list
+    // Keys fit in positive i64 while providing high-diffusion avalanche
+    k1 = 7046029254386353131
+    k2 = 4564642126500111801
+    k3 = 1480248315726877163
+    a = h0
+    b = len1 ^ _sm_feistel_f(a, k1)
+    a = a + _sm_feistel_f(b, k2)
+    b = b ^ _sm_feistel_f(a, k3)
+    return [a, b]
+end
+
+fn rev_codec_decode(w0: i64, w1: i64) -> list
+    k1 = 7046029254386353131
+    k2 = 4564642126500111801
+    k3 = 1480248315726877163
+    b = w1 ^ _sm_feistel_f(w0, k3)
+    a = w0 - _sm_feistel_f(b, k2)
+    len1 = b ^ _sm_feistel_f(a, k1)
+    return [a, len1]
+end
+
+// ── Zero-History Reversible KalaStepper (history_bytes == 0) ────────────────
+struct KalaStepper
+    ks_x: i64
+    ks_v: i64
+    ks_dt: i64
+    ks_k: i64
+    ks_step: i64
+    ks_history_bytes: i64
+end
+
+fn kala_stepper_new(x0: i64, v0: i64, dt_q: i64, k_q: i64) -> KalaStepper
+    st = KalaStepper()
+    st.ks_x = x0
+    st.ks_v = v0
+    st.ks_dt = dt_q
+    st.ks_k = k_q
+    st.ks_step = 0
+    st.ks_history_bytes = 0
+    return st
+end
+
+fn kala_step_forward(st: KalaStepper) -> i64
+    if st == 0
+        return -1
+    end
+    // Symplectic lifting step over Z/2^64 Z: bit-exact reversible with 0 history
+    dv = q32_32_mul(st.ks_k, st.ks_x)
+    v_next = q32_32_sub(st.ks_v, dv)
+    dx = q32_32_mul(st.ks_dt, v_next)
+    x_next = q32_32_add(st.ks_x, dx)
+    st.ks_v = v_next
+    st.ks_x = x_next
+    st.ks_step = st.ks_step + 1
+    return st.ks_step
+end
+
+fn kala_step_back(st: KalaStepper) -> i64
+    if st == 0
+        return -1
+    end
+    // Exact arithmetic inverse of kala_step_forward
+    dx = q32_32_mul(st.ks_dt, st.ks_v)
+    x_prev = q32_32_sub(st.ks_x, dx)
+    dv = q32_32_mul(st.ks_k, x_prev)
+    v_prev = q32_32_add(st.ks_v, dv)
+    st.ks_x = x_prev
+    st.ks_v = v_prev
+    st.ks_step = st.ks_step - 1
+    return st.ks_step
+end
+
+// ── O(1)-Activation-Memory Reversible Neural Coupling & Autodiff ────────────
+struct RevGradResult
+    rgr_loss: i64
+    rgr_dx1: i64
+    rgr_dx2: i64
+    rgr_dw: list
+    rgr_rx1: i64
+    rgr_rx2: i64
+    rgr_peak_act_slots: i64
+    rgr_peak_act_bytes: i64
+end
+
+fn _sm_leaky_relu_q(z: i64) -> i64
+    if z > 0
+        return z
+    end
+    // Exact 0.25 slope via arithmetic right shift by 2
+    return z >> 2
+end
+
+fn _sm_leaky_relu_grad_q(z: i64) -> i64
+    if z > 0
+        // 1.0 in Q32.32
+        return 4294967296
+    end
+    // 0.25 in Q32.32
+    return 1073741824
+end
+
+fn rev_nn_forward_state(x1: i64, x2: i64, weights: list) -> list
+    // WHY: Evaluates L reversible coupling layers using only 2 scalar state
+    // registers (O(1) memory) so no hidden activation tape is ever stored.
+    s1 = x1
+    s2 = x2
+    nl = len(weights)
+    l = 0
+    while l < nl
+        w = weights[l]
+        p = q32_32_mul(w, s2)
+        f = _sm_leaky_relu_q(p)
+        y1 = q32_32_add(s1, f)
+        q = q32_32_mul(w, y1)
+        g = _sm_leaky_relu_q(q)
+        y2 = q32_32_add(s2, g)
+        s1 = y1
+        s2 = y2
+        l = l + 1
+    end
+    return [s1, s2]
+end
+
+fn rev_nn_grad_o1_mem(x1: i64, x2: i64, weights: list, target1: i64, target2: i64) -> RevGradResult
+    // WHY: Computes exact reverse-mode d_loss/d_w and d_loss/d_x by inverting
+    // hidden activations in-place from output back to input with O(1) peak
+    // activation buffers (2 scalars = 16 bytes) regardless of layer depth L.
+    nl = len(weights)
+    out = rev_nn_forward_state(x1, x2, weights)
+    s1 = out[0]
+    s2 = out[1]
+
+    e1 = q32_32_sub(s1, target1)
+    e2 = q32_32_sub(s2, target2)
+    loss = (q32_32_mul(e1, e1) + q32_32_mul(e2, e2)) >> 1
+
+    // Incoming output adjoints for L = 0.5 * ((y1 - t1)^2 + (y2 - t2)^2)
+    g1 = e1
+    g2 = e2
+
+    dw = list()
+    zi = 0
+    while zi < nl
+        push(dw, 0)
+        zi = zi + 1
+    end
+
+    l = nl - 1
+    while l >= 0
+        w = weights[l]
+        // 1. Invert y2 = x2 + G(y1, w) -> recover x2
+        q = q32_32_mul(w, s1)
+        g = _sm_leaky_relu_q(q)
+        prev_x2 = q32_32_sub(s2, g)
+
+        // 2. Invert y1 = x1 + F(x2, w) -> recover x1
+        p = q32_32_mul(w, prev_x2)
+        f = _sm_leaky_relu_q(p)
+        prev_x1 = q32_32_sub(s1, f)
+
+        // 3. Adjoint through G(y1=s1, w)
+        dq = q32_32_mul(g2, _sm_leaky_relu_grad_q(q))
+        dy1 = q32_32_add(g1, q32_32_mul(dq, w))
+        dw_g = q32_32_mul(dq, s1)
+
+        // 4. Adjoint through F(x2=prev_x2, w)
+        dp = q32_32_mul(dy1, _sm_leaky_relu_grad_q(p))
+        dx2 = q32_32_add(g2, q32_32_mul(dp, w))
+        dw_f = q32_32_mul(dp, prev_x2)
+
+        list_set(dw, l, q32_32_add(dw_g, dw_f))
+
+        // Step state & adjoints backward in-place (O(1) activation buffer)
+        s1 = prev_x1
+        s2 = prev_x2
+        g1 = dy1
+        g2 = dx2
+        l = l - 1
+    end
+
+    res = RevGradResult()
+    res.rgr_loss = loss
+    res.rgr_dx1 = g1
+    res.rgr_dx2 = g2
+    res.rgr_dw = dw
+    res.rgr_rx1 = s1
+    res.rgr_rx2 = s2
+    res.rgr_peak_act_slots = 2
+    res.rgr_peak_act_bytes = 16
+    return res
+end

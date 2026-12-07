@@ -1,0 +1,523 @@
+//============================================================================
+// Fondi 0.0.01 CMC Library — Entropy Packing, BitWeaving, Morton/Hilbert & vEB
+// Module: utso/cmc/stambha_manifold.fd
+//============================================================================
+// WHY: Implements Shannon entropy bit-packed columns (`b = ceil_log2(span)`),
+// strip-mined overflow-free summation, 64-row vertical BitWeaving/V scans,
+// 6-step ALU dilated Morton & Hilbert 2D space-filling curves, and pointer-free
+// cache-oblivious van Emde Boas (vEB) static search trees.
+
+fn _stb_u64_shr(x: i64, k: i64) -> i64
+    if k <= 0
+        return x
+    end
+    if k >= 64
+        return 0
+    end
+    v = (x >> 1) & 9223372036854775807
+    if k == 1
+        return v
+    end
+    return v >> (k - 1)
+end
+
+fn _stb_popcount64(x: i64) -> i64
+    // WHY: Branchless 64-bit SWAR population count using unsigned shifts so bit 63
+    // (negative signed i64) counts accurately with zero loops.
+    m1 = 6148914691236517205
+    m2 = 3689348814741910323
+    m4 = 1085102592571150095
+    h01 = 72340172838076673
+    v = x - (_stb_u64_shr(x, 1) & m1)
+    v = (v & m2) + (_stb_u64_shr(v, 2) & m2)
+    v = (v + _stb_u64_shr(v, 4)) & m4
+    return _stb_u64_shr(v * h01, 56) & 127
+end
+
+fn _stb_bit_width(span: i64) -> i64
+    if span <= 1
+        return 1
+    end
+    b = 0
+    p = 1
+    while p < span and b < 62
+        p = p * 2
+        b = b + 1
+    end
+    if b < 1
+        return 1
+    end
+    return b
+end
+
+fn _stb_mask_bits(b: i64) -> i64
+    if b <= 0
+        return 0
+    end
+    if b >= 63
+        return 9223372036854775807
+    end
+    return (1 << b) - 1
+end
+
+// ── 1. Shannon Entropy Bit-Packed Column & 64-Row BitWeaving/V ──────────────
+struct EntropyCol
+    ec_min_v: i64
+    ec_max_v: i64
+    ec_bits: i64
+    ec_cap: i64
+    ec_len: i64
+    ec_words: list
+    ec_planes: list
+    ec_valid_masks: list
+end
+
+fn ecol_new(min_v: i64, max_v: i64, cap: i64) -> EntropyCol
+    lo = min_v
+    hi = max_v
+    if hi < lo
+        hi = lo
+    end
+    span = (hi - lo) + 1
+    b = _stb_bit_width(span)
+    c = cap
+    if c < 1
+        c = 64
+    end
+    nwords = ((c * b) + 63) / 64
+    if nwords < 1
+        nwords = 1
+    end
+    nsegs = (c + 63) / 64
+    words = list()
+    i = 0
+    while i < nwords
+        push(words, 0)
+        i = i + 1
+    end
+    planes = list()
+    nplanes = nsegs * b
+    i = 0
+    while i < nplanes
+        push(planes, 0)
+        i = i + 1
+    end
+    vmasks = list()
+    i = 0
+    while i < nsegs
+        push(vmasks, 0)
+        i = i + 1
+    end
+
+    col = EntropyCol()
+    col.ec_min_v = lo
+    col.ec_max_v = hi
+    col.ec_bits = b
+    col.ec_cap = c
+    col.ec_len = 0
+    col.ec_words = words
+    col.ec_planes = planes
+    col.ec_valid_masks = vmasks
+    return col
+end
+
+fn ecol_set(col: EntropyCol, idx: i64, val: i64) -> i64
+    if col == 0 or idx < 0 or idx >= col.ec_cap
+        return -1
+    end
+    v = val
+    if v < col.ec_min_v
+        v = col.ec_min_v
+    end
+    if v > col.ec_max_v
+        v = col.ec_max_v
+    end
+    delta = v - col.ec_min_v
+    b = col.ec_bits
+    mask = _stb_mask_bits(b)
+    dv = delta & mask
+
+    // 1. Pack tightly into horizontal 64-bit word stream
+    bit_pos = idx * b
+    w_idx = bit_pos / 64
+    bit_off = bit_pos % 64
+    low_bits = 64 - bit_off
+    if b <= low_bits
+        clr = (-1) ^ (mask << bit_off)
+        w = (col.ec_words[w_idx] & clr) | (dv << bit_off)
+        list_set(col.ec_words, w_idx, w)
+    else
+        lo_mask = _stb_mask_bits(low_bits)
+        clr0 = (-1) ^ (lo_mask << bit_off)
+        w0 = (col.ec_words[w_idx] & clr0) | ((dv & lo_mask) << bit_off)
+        list_set(col.ec_words, w_idx, w0)
+
+        hi_bits = b - low_bits
+        hi_mask = _stb_mask_bits(hi_bits)
+        clr1 = (-1) ^ hi_mask
+        w1 = (col.ec_words[w_idx + 1] & clr1) | (_stb_u64_shr(dv, low_bits) & hi_mask)
+        list_set(col.ec_words, w_idx + 1, w1)
+    end
+
+    // 2. Maintain 64-row vertical BitWeaving/V planes & valid mask
+    seg = idx / 64
+    row_bit = 1 << (idx % 64)
+    list_set(col.ec_valid_masks, seg, col.ec_valid_masks[seg] | row_bit)
+    pbase = seg * b
+    j = 0
+    while j < b
+        cur_p = col.ec_planes[pbase + j]
+        if ((_stb_u64_shr(dv, j)) & 1) == 1
+            list_set(col.ec_planes, pbase + j, cur_p | row_bit)
+        else
+            list_set(col.ec_planes, pbase + j, cur_p & ((-1) ^ row_bit))
+        end
+        j = j + 1
+    end
+
+    if idx + 1 > col.ec_len
+        col.ec_len = idx + 1
+    end
+    return 1
+end
+
+fn ecol_get(col: EntropyCol, idx: i64) -> i64
+    if col == 0 or idx < 0 or idx >= col.ec_cap
+        return 0
+    end
+    b = col.ec_bits
+    mask = _stb_mask_bits(b)
+    bit_pos = idx * b
+    w_idx = bit_pos / 64
+    bit_off = bit_pos % 64
+    low_bits = 64 - bit_off
+    dv = 0
+    if b <= low_bits
+        dv = _stb_u64_shr(col.ec_words[w_idx], bit_off) & mask
+    else
+        lo_mask = _stb_mask_bits(low_bits)
+        lo_part = _stb_u64_shr(col.ec_words[w_idx], bit_off) & lo_mask
+        hi_bits = b - low_bits
+        hi_mask = _stb_mask_bits(hi_bits)
+        hi_part = col.ec_words[w_idx + 1] & hi_mask
+        dv = lo_part | (hi_part << low_bits)
+    end
+    return col.ec_min_v + dv
+end
+
+fn ecol_sum_strip_mined(col: EntropyCol) -> i64
+    // WHY: Hierarchical strip-mined reduction accumulates 64-element L1 strips
+    // across 4 independent accumulators before folding min_v once per strip,
+    // maximizing ILP and preventing intermediate overflow on narrow columns.
+    if col == 0 or col.ec_len <= 0
+        return 0
+    end
+    n = col.ec_len
+    b = col.ec_bits
+    mask = _stb_mask_bits(b)
+    min_v = col.ec_min_v
+    total = 0
+    strip_start = 0
+    while strip_start < n
+        strip_end = strip_start + 64
+        if strip_end > n
+            strip_end = n
+        end
+        a0 = 0
+        a1 = 0
+        a2 = 0
+        a3 = 0
+        idx = strip_start
+        while idx + 3 < strip_end
+            // Decode 4 elements per unrolled SWAR iteration
+            bp0 = idx * b
+            w0 = bp0 / 64
+            o0 = bp0 % 64
+            d0 = 0
+            if b <= (64 - o0)
+                d0 = _stb_u64_shr(col.ec_words[w0], o0) & mask
+            else
+                lb0 = 64 - o0
+                d0 = (_stb_u64_shr(col.ec_words[w0], o0) & _stb_mask_bits(lb0)) | ((col.ec_words[w0 + 1] & _stb_mask_bits(b - lb0)) << lb0)
+            end
+
+            bp1 = (idx + 1) * b
+            w1 = bp1 / 64
+            o1 = bp1 % 64
+            d1 = 0
+            if b <= (64 - o1)
+                d1 = _stb_u64_shr(col.ec_words[w1], o1) & mask
+            else
+                lb1 = 64 - o1
+                d1 = (_stb_u64_shr(col.ec_words[w1], o1) & _stb_mask_bits(lb1)) | ((col.ec_words[w1 + 1] & _stb_mask_bits(b - lb1)) << lb1)
+            end
+
+            bp2 = (idx + 2) * b
+            w2 = bp2 / 64
+            o2 = bp2 % 64
+            d2 = 0
+            if b <= (64 - o2)
+                d2 = _stb_u64_shr(col.ec_words[w2], o2) & mask
+            else
+                lb2 = 64 - o2
+                d2 = (_stb_u64_shr(col.ec_words[w2], o2) & _stb_mask_bits(lb2)) | ((col.ec_words[w2 + 1] & _stb_mask_bits(b - lb2)) << lb2)
+            end
+
+            bp3 = (idx + 3) * b
+            w3 = bp3 / 64
+            o3 = bp3 % 64
+            d3 = 0
+            if b <= (64 - o3)
+                d3 = _stb_u64_shr(col.ec_words[w3], o3) & mask
+            else
+                lb3 = 64 - o3
+                d3 = (_stb_u64_shr(col.ec_words[w3], o3) & _stb_mask_bits(lb3)) | ((col.ec_words[w3 + 1] & _stb_mask_bits(b - lb3)) << lb3)
+            end
+
+            a0 = a0 + d0
+            a1 = a1 + d1
+            a2 = a2 + d2
+            a3 = a3 + d3
+            idx = idx + 4
+        end
+        while idx < strip_end
+            a0 = a0 + (ecol_get(col, idx) - min_v)
+            idx = idx + 1
+        end
+        strip_len = strip_end - strip_start
+        total = total + a0 + a1 + a2 + a3 + (strip_len * min_v)
+        strip_start = strip_end
+    end
+    return total
+end
+
+fn ecol_count_ge_bitweave(col: EntropyCol, threshold: i64) -> i64
+    // WHY: 64-row vertical BitWeaving/V comparison evaluates 64 rows per word
+    // from MSB to LSB with early tie-break exit and SWAR popcount.
+    if col == 0 or col.ec_len <= 0
+        return 0
+    end
+    nsegs = len(col.ec_valid_masks)
+    if threshold <= col.ec_min_v
+        all_cnt = 0
+        si = 0
+        while si < nsegs
+            all_cnt = all_cnt + _stb_popcount64(col.ec_valid_masks[si])
+            si = si + 1
+        end
+        return all_cnt
+    end
+    if threshold > col.ec_max_v
+        return 0
+    end
+
+    t = threshold - col.ec_min_v
+    b = col.ec_bits
+    hits = 0
+    seg = 0
+    while seg < nsegs
+        m_eq = col.ec_valid_masks[seg]
+        if m_eq != 0
+            m_gt = 0
+            pbase = seg * b
+            j = b - 1
+            while j >= 0 and m_eq != 0
+                p = col.ec_planes[pbase + j]
+                t_bit = _stb_u64_shr(t, j) & 1
+                if t_bit == 1
+                    m_eq = m_eq & p
+                else
+                    m_gt = m_gt | (m_eq & p)
+                    m_eq = m_eq & ((-1) ^ p)
+                end
+                j = j - 1
+            end
+            hits = hits + _stb_popcount64(m_gt | m_eq)
+        end
+        seg = seg + 1
+    end
+    return hits
+end
+
+// ── 2. Portable 6-Step ALU Dilated Morton 2D & Hilbert 2D Encoders ──────────
+fn _stb_part1by1(n: i64) -> i64
+    // 6-step bit dilation: 32-bit coordinate -> even bits of 64-bit integer
+    v = n & 4294967295
+    v = (v | (v << 16)) & 281470681808895
+    v = (v | (v << 8))  & 71777214294589695
+    v = (v | (v << 4))  & 1085102592571150095
+    v = (v | (v << 2))  & 3689348814741910323
+    v = (v | (v << 1))  & 6148914691236517205
+    return v
+end
+
+fn _stb_compact1by1(n: i64) -> i64
+    // Exact 6-step inverse bit-contraction: even bits -> 32-bit coordinate
+    v = n & 6148914691236517205
+    v = (v ^ _stb_u64_shr(v, 1))  & 3689348814741910323
+    v = (v ^ _stb_u64_shr(v, 2))  & 1085102592571150095
+    v = (v ^ _stb_u64_shr(v, 4))  & 71777214294589695
+    v = (v ^ _stb_u64_shr(v, 8))  & 281470681808895
+    v = (v ^ _stb_u64_shr(v, 16)) & 4294967295
+    return v
+end
+
+fn morton2d_encode(x: i64, y: i64) -> i64
+    return _stb_part1by1(x) | (_stb_part1by1(y) << 1)
+end
+
+fn morton2d_decode_x(m: i64) -> i64
+    return _stb_compact1by1(m)
+end
+
+fn morton2d_decode_y(m: i64) -> i64
+    return _stb_compact1by1(_stb_u64_shr(m, 1))
+end
+
+fn hilbert2d_encode(n_pow2: i64, x: i64, y: i64) -> i64
+    if n_pow2 <= 0 or (n_pow2 & (n_pow2 - 1)) != 0
+        return -1
+    end
+    if x < 0 or x >= n_pow2 or y < 0 or y >= n_pow2
+        return -1
+    end
+    d = 0
+    px = x
+    py = y
+    s = n_pow2 / 2
+    while s > 0
+        rx = 0
+        if (px & s) != 0
+            rx = 1
+        end
+        ry = 0
+        if (py & s) != 0
+            ry = 1
+        end
+        d = d + (s * s * ((3 * rx) ^ ry))
+        if ry == 0
+            if rx == 1
+                px = (n_pow2 - 1) - px
+                py = (n_pow2 - 1) - py
+            end
+            tmp = px
+            px = py
+            py = tmp
+        end
+        s = s / 2
+    end
+    return d
+end
+
+// ── 3. Pointer-Free Cache-Oblivious van Emde Boas Static BST ────────────────
+struct VebTree
+    vt_nodes: list
+    vt_len: i64
+    vt_height: i64
+end
+
+fn _veb_build_rec(arr: list, lo: i64, h: i64, out: list) -> i64
+    if h <= 0
+        return 0
+    end
+    if h == 1
+        push(out, arr[lo])
+        return 1
+    end
+    h_top = h / 2
+    h_bot = h - h_top
+    top_size = (1 << h_top) - 1
+    bot_size = (1 << h_bot) - 1
+    stride = bot_size + 1
+
+    // Collect the top subtree's splitters in sorted order
+    top_arr = list()
+    i = 0
+    while i < top_size
+        push(top_arr, arr[lo + (i * stride) + bot_size])
+        i = i + 1
+    end
+    _veb_build_rec(top_arr, 0, h_top, out)
+
+    // Emit each bottom subtree contiguously in recursive vEB layout
+    n_bot = 1 << h_top
+    k = 0
+    while k < n_bot
+        sub_lo = lo + (k * stride)
+        _veb_build_rec(arr, sub_lo, h_bot, out)
+        k = k + 1
+    end
+    return 1
+end
+
+fn veb_build(sorted_arr: list) -> VebTree
+    t = VebTree()
+    t.vt_nodes = list()
+    n = len(sorted_arr)
+    t.vt_len = n
+    t.vt_height = 0
+    if n <= 0
+        return t
+    end
+    h = 1
+    cap = 1
+    while cap < n
+        h = h + 1
+        cap = (1 << h) - 1
+    end
+    // Pad right tail with the maximum element so the BST remains sorted and
+    // duplicate right-leaf probes never produce false positives.
+    padded = list()
+    i = 0
+    while i < n
+        push(padded, sorted_arr[i])
+        i = i + 1
+    end
+    last_v = sorted_arr[n - 1]
+    while i < cap
+        push(padded, last_v)
+        i = i + 1
+    end
+    _veb_build_rec(padded, 0, h, t.vt_nodes)
+    t.vt_height = h
+    return t
+end
+
+fn _veb_search_branch(nodes: list, base: i64, h: i64, key: i64) -> i64
+    // Returns -1 on exact hit, or 0..(2^h - 1) exit branch index on miss.
+    if h == 1
+        v = nodes[base]
+        if key == v
+            return -1
+        end
+        if key < v
+            return 0
+        end
+        return 1
+    end
+    h_top = h / 2
+    h_bot = h - h_top
+    top_size = (1 << h_top) - 1
+    bot_size = (1 << h_bot) - 1
+    b_top = _veb_search_branch(nodes, base, h_top, key)
+    if b_top < 0
+        return -1
+    end
+    next_base = base + top_size + (b_top * bot_size)
+    b_bot = _veb_search_branch(nodes, next_base, h_bot, key)
+    if b_bot < 0
+        return -1
+    end
+    return (b_top << h_bot) | b_bot
+end
+
+fn veb_contains(tree: VebTree, key: i64) -> i64
+    if tree == 0 or tree.vt_len <= 0 or tree.vt_height <= 0
+        return 0
+    end
+    rc = _veb_search_branch(tree.vt_nodes, 0, tree.vt_height, key)
+    if rc < 0
+        return 1
+    end
+    return 0
+end

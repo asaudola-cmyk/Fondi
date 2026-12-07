@@ -259,7 +259,7 @@ fn ssa_is_unsigned_int_type tname
 end
 
 fn ssa_normalize_type tname
-    if tname == 0 or tname == "" or tname == "int" or tname == "i64" or tname == "bool" or tname == "any" or tname == "void"
+    if tname == 0 or tname == "" or tname == "int" or tname == "i64" or tname == "isize" or tname == "bool" or tname == "any" or tname == "void"
         return "i64"
     end
     if ssa_is_narrow_int_type(tname) == 1
@@ -268,7 +268,13 @@ fn ssa_normalize_type tname
     if tname == "array" or tname == "list" or tname == "dict" or tname == "map" or tname == "ptr"
         return "i64"
     end
-    if tname == "float" or tname == "f64"
+    if len(tname) >= 1 and char_at(tname, 0) == "*"
+        return "i64"
+    end
+    if (len(tname) > 5 and str_sub(tname, 0, 5) == "list<") or (len(tname) > 6 and str_sub(tname, 0, 6) == "array<") or (len(tname) > 5 and str_sub(tname, 0, 5) == "dict<") or (len(tname) > 4 and str_sub(tname, 0, 4) == "map<") or (len(tname) > 7 and str_sub(tname, 0, 7) == "Handle<") or (len(tname) > 7 and str_sub(tname, 0, 7) == "Secret<")
+        return "i64"
+    end
+    if tname == "float" or tname == "f64" or tname == "f32"
         return "f64"
     end
     if tname == "string" or tname == "str"

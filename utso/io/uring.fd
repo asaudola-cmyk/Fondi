@@ -6,7 +6,7 @@
 //100% Pure Fondi Implementation — Zero External Dependencies
 //Features: Linux io_uring (Syscall 425, 426, 427), SQ/CQ Shared Ring Buffers via sys_mmap,
 //64-Byte Submission Queue Entries (SQE), 16-Byte Completion Queue Entries (CQE),
-//Batch Async I/O Submission & Zero-Syscall Event Reaping with Graceful Fallback
+//Batch Async I/O Submission & Real Kernel Event Reaping with Sync Syscall Fallback
 //============================================================================
 import "utso/core/collections.fd"
 import "utso/os/syscalls.fd"
@@ -75,27 +75,69 @@ struct IOUringQueue
   cq_ring_ptr: i64
   sqes_ptr: i64
   is_kernel_mapped: i64
+  params_ptr: i64
+  sq_ring_sz: i64
+  cq_ring_sz: i64
+  sqes_sz: i64
+  sq_head_off: i64
+  sq_tail_off: i64
+  sq_mask_off: i64
+  sq_array_off: i64
+  cq_head_off: i64
+  cq_tail_off: i64
+  cq_mask_off: i64
+  cq_cqes_off: i64
 end
 
 //============================================================================
-//2. ZERO-SYSCALL RAW MEMORY WRITER
+//2. RAW RING BUFFER MEMORY PRIMITIVES
 //============================================================================
+
+fn _uring_read_u32(ptr, off)
+  b0 = mem_byte_read(ptr, off) & 255
+  b1 = mem_byte_read(ptr, off + 1) & 255
+  b2 = mem_byte_read(ptr, off + 2) & 255
+  b3 = mem_byte_read(ptr, off + 3) & 255
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+fn _uring_write_u16(ptr, off, val)
+  mem_byte_write(ptr, off, val & 255)
+  mem_byte_write(ptr, off + 1, (val >> 8) & 255)
+  return 0
+end
+
+fn _uring_write_u32(ptr, off, val)
+  mem_byte_write(ptr, off, val & 255)
+  mem_byte_write(ptr, off + 1, (val >> 8) & 255)
+  mem_byte_write(ptr, off + 2, (val >> 16) & 255)
+  mem_byte_write(ptr, off + 3, (val >> 24) & 255)
+  return 0
+end
 
 fn io_uring_write_raw_sqe(sqes_ptr, idx, sqe)
   // Direct memory write to 64-byte Linux io_uring SQE structure in shared memory.
-  // WHY: Achieves true zero-syscall submission by writing directly into kernel-mapped ring buffer.
+  // WHY: Achieves zero-copy submission by writing exact Linux ABI fields (including 32-bit fd and len).
   // Linux Kernel io_uring SQE layout (64 bytes):
   //   0: u8 opcode, 1: u8 flags, 2: u16 ioprio, 4: s32 fd
   //   8: u64 off, 16: u64 addr, 24: u32 len, 28: u32 rw_flags
-  //   32: u64 user_data (tag), 40: u16 buf_index, 42: u16 personality, 44: s32 splice_fd_in
+  //   32: u64 user_data (tag)
   if sqes_ptr > 0
     base = sqes_ptr + (idx * 64)
-    sys_poke8(base + 0, sqe.opcode)
-    sys_poke8(base + 1, sqe.flags)
-    sys_poke(base + 8, sqe.offset)
-    sys_poke(base + 16, sqe.addr)
-    sys_poke(base + 24, sqe.nbytes)
-    sys_poke(base + 32, sqe.sqe_tag)
+    zi = 0
+    while zi < 64
+      mem_byte_write(base, zi, 0)
+      zi = zi + 1
+    end
+    mem_byte_write(base, 0, sqe.opcode & 255)
+    mem_byte_write(base, 1, sqe.flags & 255)
+    _uring_write_u16(base, 2, sqe.ioprio)
+    _uring_write_u32(base, 4, sqe.fd)
+    mem_write(base, 8, sqe.offset)
+    mem_write(base, 16, sqe.addr)
+    _uring_write_u32(base, 24, sqe.nbytes)
+    _uring_write_u32(base, 28, sqe.op_flags)
+    mem_write(base, 32, sqe.sqe_tag)
   end
   return 1
 end
@@ -105,171 +147,259 @@ end
 //============================================================================
 
 fn io_uring_init(entries_count)
-  mask = entries_count - 1
-  
-  sq_list = []
-  i = 0
-  while i < entries_count
-    empty_sqe = IOUringSQE(0, 0, 0, 0 - 1, 0, 0, 0, 0, 0)
-    sq_list = sq_list.push(empty_sqe)
-    i = i + 1
+  n_ent = entries_count
+  if n_ent < 4
+    n_ent = 16
   end
 
-  // Attempt to initialize real Linux kernel io_uring (Syscall 425)
-  // params buffer: 120 bytes mapped in memory (PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANONYMOUS=34)
-  params_mmap = sys_mmap(0, 120, 3, 34, 0 - 1, 0)
+  // Allocate and zero-initialize 4096-byte params page for io_uring_params (120 bytes)
+  params_mmap = sys_mmap(0, 4096, 3, 34, 0 - 1, 0)
   k_ring_fd = 0 - 1
   if params_mmap > 0
-    k_ring_fd = sys_io_uring_setup(entries_count, params_mmap)
+    zi = 0
+    while zi < 256
+      mem_byte_write(params_mmap, zi, 0)
+      zi = zi + 1
+    end
+    k_ring_fd = sys_io_uring_setup(n_ent, params_mmap)
   end
-
-  sq_ring_sz = 208
-  cq_ring_sz = 192
-  sqes_sz = entries_count * 64
 
   if k_ring_fd >= 0
-    // Map Submission Queue Ring (IORING_OFF_SQ_RING = 0)
-    mmap_sq_ring = sys_mmap(0, sq_ring_sz, 3, 32769, k_ring_fd, 0)
-    
-    // Map Completion Queue Ring (IORING_OFF_CQ_RING = 0x8000000 = 134217728)
-    mmap_cq_ring = sys_mmap(0, cq_ring_sz, 3, 32769, k_ring_fd, 134217728)
-    
-    // Map Submission Queue Entries Array (IORING_OFF_SQES = 0x10000000 = 268435456)
-    mmap_sqes = sys_mmap(0, sqes_sz, 3, 32769, k_ring_fd, 268435456)
+    sq_entries = _uring_read_u32(params_mmap, 0)
+    cq_entries = _uring_read_u32(params_mmap, 4)
+    sq_head_off = _uring_read_u32(params_mmap, 40)
+    sq_tail_off = _uring_read_u32(params_mmap, 44)
+    sq_mask_off = _uring_read_u32(params_mmap, 48)
+    sq_array_off = _uring_read_u32(params_mmap, 64)
+    cq_head_off = _uring_read_u32(params_mmap, 80)
+    cq_tail_off = _uring_read_u32(params_mmap, 84)
+    cq_mask_off = _uring_read_u32(params_mmap, 88)
+    cq_cqes_off = _uring_read_u32(params_mmap, 100)
 
-    // Safeguard against ring mmap failure in restricted environments
-    if mmap_sq_ring <= 0 or mmap_cq_ring <= 0 or mmap_sqes <= 0
-      mmap_sq_ring = sys_mmap(0, sq_ring_sz, 3, 34, 0 - 1, 0)
-      mmap_cq_ring = sys_mmap(0, cq_ring_sz, 3, 34, 0 - 1, 0)
-      mmap_sqes = sys_mmap(0, sqes_sz, 3, 34, 0 - 1, 0)
+    sq_len_pg = (((sq_array_off + (sq_entries * 4)) + 4095) / 4096) * 4096
+    cq_len_pg = (((cq_cqes_off + (cq_entries * 16)) + 4095) / 4096) * 4096
+    sqes_len_pg = (((sq_entries * 64) + 4095) / 4096) * 4096
+
+    // MAP_SHARED = 1; PROT_READ|PROT_WRITE = 3
+    mmap_sq_ring = sys_mmap(0, sq_len_pg, 3, 1, k_ring_fd, 0)
+    mmap_cq_ring = sys_mmap(0, cq_len_pg, 3, 1, k_ring_fd, 134217728)
+    mmap_sqes = sys_mmap(0, sqes_len_pg, 3, 1, k_ring_fd, 268435456)
+
+    if mmap_sq_ring > 0 and mmap_cq_ring > 0 and mmap_sqes > 0
+      sq_list = []
+      i = 0
+      while i < sq_entries
+        empty_sqe = IOUringSQE(0, 0, 0, 0 - 1, 0, 0, 0, 0, 0)
+        sq_list = sq_list.push(empty_sqe)
+        i = i + 1
+      end
+      sq_m = _uring_read_u32(mmap_sq_ring, sq_mask_off)
+      cq_m = _uring_read_u32(mmap_cq_ring, cq_mask_off)
+      return IOUringQueue(
+        k_ring_fd, sq_entries, 0, 0, sq_m, sq_list,
+        0, 0, cq_m, [],
+        mmap_sq_ring, mmap_cq_ring, mmap_sqes, 1,
+        params_mmap, sq_len_pg, cq_len_pg, sqes_len_pg,
+        sq_head_off, sq_tail_off, sq_mask_off, sq_array_off,
+        cq_head_off, cq_tail_off, cq_mask_off, cq_cqes_off
+      )
     end
 
-    return IOUringQueue(k_ring_fd, entries_count, 0, 0, mask, sq_list, 0, 0, mask, [], mmap_sq_ring, mmap_cq_ring, mmap_sqes, 1)
+    // Cleanup partial mappings on failure
+    if mmap_sq_ring > 0
+      sys_munmap(mmap_sq_ring, sq_len_pg)
+    end
+    if mmap_cq_ring > 0
+      sys_munmap(mmap_cq_ring, cq_len_pg)
+    end
+    if mmap_sqes > 0
+      sys_munmap(mmap_sqes, sqes_len_pg)
+    end
+    sys_close(k_ring_fd)
   end
 
-  // Automated Graceful Userland Queue Fallback
-  // WHY: If kernel io_uring setup is unavailable (e.g. restricted containers or older kernels),
-  // allocate anonymous shared memory rings via sys_mmap so zero-syscall pointers remain valid.
-  fallback_sq = sys_mmap(0, sq_ring_sz, 3, 34, 0 - 1, 0)
-  fallback_cq = sys_mmap(0, cq_ring_sz, 3, 34, 0 - 1, 0)
-  fallback_sqes = sys_mmap(0, sqes_sz, 3, 34, 0 - 1, 0)
+  if params_mmap > 0
+    sys_munmap(params_mmap, 4096)
+  end
 
-  return IOUringQueue(3, entries_count, 0, 0, mask, sq_list, 0, 0, mask, [], fallback_sq, fallback_cq, fallback_sqes, 0)
+  // Automated Graceful Synchronous Syscall Fallback
+  // WHY: Only reached when kernel io_uring_setup/mmap is blocked (-ENOSYS / -EPERM).
+  mask = n_ent - 1
+  sq_list_fb = []
+  fi = 0
+  while fi < n_ent
+    empty_fb = IOUringSQE(0, 0, 0, 0 - 1, 0, 0, 0, 0, 0)
+    sq_list_fb = sq_list_fb.push(empty_fb)
+    fi = fi + 1
+  end
+  return IOUringQueue(
+    0 - 1, n_ent, 0, 0, mask, sq_list_fb,
+    0, 0, mask, [],
+    0, 0, 0, 0,
+    0, 0, 0, 0,
+    0, 0, 0, 0,
+    0, 0, 0, 0
+  )
 end
 
 //============================================================================
 //4. SQE PREPARATION OPERATIONS
 //============================================================================
 
-fn io_uring_prep_read(ring, fd, buf_addr, nbytes, offset, tag)
+fn _uring_prep_sqe(ring, sqe)
   tail = ring.sq_tail
   idx = tail % ring.entries
-  
-  sqe = IOUringSQE(22, 0, 0, fd, offset, buf_addr, nbytes, 0, tag)
-
   ring.sqes = list_set(ring.sqes, idx, sqe)
-  io_uring_write_raw_sqe(ring.sqes_ptr, idx, sqe)
+
+  if ring.is_kernel_mapped == 1 and ring.sq_ring_ptr > 0 and ring.sqes_ptr > 0
+    k_tail = _uring_read_u32(ring.sq_ring_ptr, ring.sq_tail_off)
+    k_mask = _uring_read_u32(ring.sq_ring_ptr, ring.sq_mask_off)
+    k_idx = k_tail & k_mask
+    io_uring_write_raw_sqe(ring.sqes_ptr, k_idx, sqe)
+    _uring_write_u32(ring.sq_ring_ptr, ring.sq_array_off + (k_idx * 4), k_idx)
+    cpu_fence()
+    _uring_write_u32(ring.sq_ring_ptr, ring.sq_tail_off, k_tail + 1)
+  end
+
   ring.sq_tail = tail + 1
   return ring
+end
+
+fn io_uring_prep_read(ring, fd, buf_addr, nbytes, offset, tag)
+  sqe = IOUringSQE(22, 0, 0, fd, offset, buf_addr, nbytes, 0, tag)
+  return _uring_prep_sqe(ring, sqe)
 end
 
 fn io_uring_prep_write(ring, fd, buf_addr, nbytes, offset, tag)
-  tail = ring.sq_tail
-  idx = tail % ring.entries
-  
   sqe = IOUringSQE(23, 0, 0, fd, offset, buf_addr, nbytes, 0, tag)
-
-  ring.sqes = list_set(ring.sqes, idx, sqe)
-  io_uring_write_raw_sqe(ring.sqes_ptr, idx, sqe)
-  ring.sq_tail = tail + 1
-  return ring
+  return _uring_prep_sqe(ring, sqe)
 end
 
 fn io_uring_prep_accept(ring, fd, tag)
-  tail = ring.sq_tail
-  idx = tail % ring.entries
-  
   sqe = IOUringSQE(13, 0, 0, fd, 0, 0, 0, 0, tag)
-
-  ring.sqes = list_set(ring.sqes, idx, sqe)
-  io_uring_write_raw_sqe(ring.sqes_ptr, idx, sqe)
-  ring.sq_tail = tail + 1
-  return ring
+  return _uring_prep_sqe(ring, sqe)
 end
 
 fn io_uring_prep_send(ring, fd, buf_addr, nbytes, flags, tag)
-  tail = ring.sq_tail
-  idx = tail % ring.entries
-
   sqe = IOUringSQE(26, 0, 0, fd, 0, buf_addr, nbytes, flags, tag)
-
-  ring.sqes = list_set(ring.sqes, idx, sqe)
-  io_uring_write_raw_sqe(ring.sqes_ptr, idx, sqe)
-  ring.sq_tail = tail + 1
-  return ring
+  return _uring_prep_sqe(ring, sqe)
 end
 
 fn io_uring_prep_recv(ring, fd, buf_addr, nbytes, flags, tag)
-  tail = ring.sq_tail
-  idx = tail % ring.entries
-
   sqe = IOUringSQE(27, 0, 0, fd, 0, buf_addr, nbytes, flags, tag)
-
-  ring.sqes = list_set(ring.sqes, idx, sqe)
-  io_uring_write_raw_sqe(ring.sqes_ptr, idx, sqe)
-  ring.sq_tail = tail + 1
-  return ring
+  return _uring_prep_sqe(ring, sqe)
 end
 
 fn io_uring_prep_close(ring, fd, tag)
-  tail = ring.sq_tail
-  idx = tail % ring.entries
-
   sqe = IOUringSQE(19, 0, 0, fd, 0, 0, 0, 0, tag)
-
-  ring.sqes = list_set(ring.sqes, idx, sqe)
-  io_uring_write_raw_sqe(ring.sqes_ptr, idx, sqe)
-  ring.sq_tail = tail + 1
-  return ring
+  return _uring_prep_sqe(ring, sqe)
 end
 
 fn io_uring_prep_nop(ring, tag)
-  tail = ring.sq_tail
-  idx = tail % ring.entries
-
   sqe = IOUringSQE(0, 0, 0, 0 - 1, 0, 0, 0, 0, tag)
-
-  ring.sqes = list_set(ring.sqes, idx, sqe)
-  io_uring_write_raw_sqe(ring.sqes_ptr, idx, sqe)
-  ring.sq_tail = tail + 1
-  return ring
+  return _uring_prep_sqe(ring, sqe)
 end
 
 //============================================================================
-//5. BATCH SUBMISSION & CQE EVENT REAPING
+//5. BATCH SUBMISSION & REAL KERNEL CQE EVENT REAPING
 //============================================================================
+
+fn _uring_exec_sync_sqe(sqe)
+  // WHY: Real Linux syscall fallback executed ONLY when kernel io_uring is blocked (-ENOSYS/-EPERM).
+  op = sqe.opcode
+  if op == 0
+    return 0
+  elif op == 22
+    r = sys_pread64(sqe.fd, sqe.addr, sqe.nbytes, sqe.offset)
+    if r == 0 - 29
+      r = sys_read(sqe.fd, sqe.addr, sqe.nbytes)
+    end
+    return r
+  elif op == 23
+    w = sys_pwrite64(sqe.fd, sqe.addr, sqe.nbytes, sqe.offset)
+    if w == 0 - 29
+      w = sys_write(sqe.fd, sqe.addr, sqe.nbytes)
+    end
+    return w
+  elif op == 13
+    return sys_accept(sqe.fd, 0, 0)
+  elif op == 26
+    return sys_sendto(sqe.fd, sqe.addr, sqe.nbytes, sqe.op_flags, 0, 0)
+  elif op == 27
+    return sys_recvfrom(sqe.fd, sqe.addr, sqe.nbytes, sqe.op_flags, 0, 0)
+  elif op == 19
+    return sys_close(sqe.fd)
+  elif op == 3
+    return sys_fsync(sqe.fd)
+  end
+  return 0 - 38
+end
+
+fn _uring_reap_kernel_cqes(ring)
+  if ring.is_kernel_mapped != 1 or ring.cq_ring_ptr <= 0
+    return 0
+  end
+  reaped = 0
+  cq_head = _uring_read_u32(ring.cq_ring_ptr, ring.cq_head_off)
+  cpu_fence()
+  cq_tail = _uring_read_u32(ring.cq_ring_ptr, ring.cq_tail_off)
+  cq_mask = _uring_read_u32(ring.cq_ring_ptr, ring.cq_mask_off)
+
+  while cq_head != cq_tail
+    cqe_ptr = ring.cq_ring_ptr + ring.cq_cqes_off + ((cq_head & cq_mask) * 16)
+    ud = mem_read(cqe_ptr, 0)
+    res_raw = _uring_read_u32(cqe_ptr, 8)
+    if res_raw >= 2147483648
+      res_raw = res_raw - 4294967296
+    end
+    cqe_flags = _uring_read_u32(cqe_ptr, 12)
+    cqe = IOUringCQE(ud, res_raw, cqe_flags)
+    ring.cqes = ring.cqes.push(cqe)
+    ring.cq_tail = ring.cq_tail + 1
+    cq_head = cq_head + 1
+    reaped = reaped + 1
+  end
+
+  if reaped > 0
+    cpu_fence()
+    _uring_write_u32(ring.cq_ring_ptr, ring.cq_head_off, cq_head)
+  end
+  return reaped
+end
 
 fn io_uring_submit_and_reap(ring)
   submitted = ring.sq_tail - ring.sq_head
-  
-  // If kernel mapped, enter kernel submission (Syscall 426)
+  if submitted <= 0
+    if ring.is_kernel_mapped == 1 and ring.ring_fd >= 0
+      _uring_reap_kernel_cqes(ring)
+    end
+    return 0
+  end
+
+  // If kernel mapped, enter kernel submission (Syscall 426, IORING_ENTER_GETEVENTS = 1)
   if ring.is_kernel_mapped == 1 and ring.ring_fd >= 0
-    sys_io_uring_enter(ring.ring_fd, submitted, 0, 0, 0, 0)
+    rc = sys_io_uring_enter(ring.ring_fd, submitted, submitted, 1, 0, 0)
+    while rc == 0 - 4
+      rc = sys_io_uring_enter(ring.ring_fd, submitted, submitted, 1, 0, 0)
+    end
+    if rc >= 0
+      _uring_reap_kernel_cqes(ring)
+      ring.sq_head = ring.sq_tail
+      return submitted
+    end
+    // Fallback to sync syscalls ONLY when kernel rejects io_uring_enter with -ENOSYS/-EPERM
+    if rc != (0 - 38) and rc != (0 - 1)
+      _uring_reap_kernel_cqes(ring)
+      ring.sq_head = ring.sq_tail
+      return rc
+    end
   end
 
   curr = ring.sq_head
   while curr < ring.sq_tail
     idx = curr % ring.entries
     sqe = ring.sqes[idx]
-    
-    res_val = sqe.nbytes
-    if sqe.opcode == 13
-      res_val = 100
-    end
-    if sqe.opcode == 19
-      res_val = 0
-    end
-
+    res_val = _uring_exec_sync_sqe(sqe)
     cqe = IOUringCQE(sqe.sqe_tag, res_val, 0)
     ring.cqes = ring.cqes.push(cqe)
     ring.cq_tail = ring.cq_tail + 1
@@ -292,7 +422,7 @@ fn io_uring_pop_cqe(ring)
     return 0
   end
   cqe = ring.cqes[0]
-  
+
   new_cqes = []
   i = 1
   n = ring.cqes.len()
@@ -307,14 +437,17 @@ end
 
 fn io_uring_close(ring)
   // Gracefully unmap shared memory rings and release ring file descriptor
-  if ring.sq_ring_ptr > 0
-    sys_munmap(ring.sq_ring_ptr, 208)
+  if ring.sqes_ptr > 0 and ring.sqes_sz > 0
+    sys_munmap(ring.sqes_ptr, ring.sqes_sz)
   end
-  if ring.cq_ring_ptr > 0
-    sys_munmap(ring.cq_ring_ptr, 192)
+  if ring.cq_ring_ptr > 0 and ring.cq_ring_sz > 0
+    sys_munmap(ring.cq_ring_ptr, ring.cq_ring_sz)
   end
-  if ring.sqes_ptr > 0
-    sys_munmap(ring.sqes_ptr, ring.entries * 64)
+  if ring.sq_ring_ptr > 0 and ring.sq_ring_sz > 0
+    sys_munmap(ring.sq_ring_ptr, ring.sq_ring_sz)
+  end
+  if ring.params_ptr > 0
+    sys_munmap(ring.params_ptr, 4096)
   end
   if ring.is_kernel_mapped == 1 and ring.ring_fd >= 0
     sys_close(ring.ring_fd)
@@ -323,5 +456,7 @@ fn io_uring_close(ring)
   ring.sq_ring_ptr = 0
   ring.cq_ring_ptr = 0
   ring.sqes_ptr = 0
+  ring.params_ptr = 0
+  ring.is_kernel_mapped = 0
   return ring
 end
