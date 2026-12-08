@@ -19,12 +19,14 @@ struct KavachChecker
   kv_error_count
   kv_first_msg
   kv_utso_ranges
+  kv_strict_no_ambient
 
 fn kavach_checker_new
   kv = KavachChecker()
   kv.kv_error_count = 0
   kv.kv_first_msg = ""
   kv.kv_utso_ranges = 0
+  kv.kv_strict_no_ambient = 0
   return kv
 
 fn kavach_record_error kv fn_name call_name
@@ -723,6 +725,11 @@ fn kavach_check_caps_node kv fn_name caller_caps node fn_caps_map fn_enforced_ma
         cn = node.func.name
       end
     end
+    if kv.kv_strict_no_ambient == 1 and (cn == "RootCap" or cn == "root_cap_new" or cn == "__cmc_mint_root_cap")
+      if fn_name != "root_cap_new" and fn_name != "cap_fs_subpath" and fn_name != "cap_net_host" and fn_name != "__cmc_mint_root_cap"
+        kavach_record_cap_error(kv, fn_name, "RootCap", cn + " (forged RootCap disallowed under --no-ambient)")
+      end
+    end
     bcap = kavach_builtin_required_cap(cn)
     if bcap != "" and kavach_caps_contains(caller_caps, bcap) == 0
       kavach_record_cap_error(kv, fn_name, bcap, cn)
@@ -794,11 +801,16 @@ fn kavach_check_caps_node kv fn_name caller_caps node fn_caps_map fn_enforced_ma
   return 0
 end
 
-fn kavach_verify_capabilities ast_decls utso_ranges is_fd_strict
+fn kavach_verify_capabilities_ex ast_decls utso_ranges is_fd_strict no_ambient allow_bridge
   // WHY: Enforces transitive least-privilege capability checks (`CalleeCaps ⊆ CallerCaps`) for
-  // functions declaring `uses [...]` and for all user functions in strict `.fd` modules.
+  // functions declaring `uses [...]`, strict `.fd` modules, and `--no-ambient` unforgeable RootCap mode.
   kv = kavach_checker_new()
   kv.kv_utso_ranges = utso_ranges
+  strict_no_amb = 0
+  if no_ambient == 1 and allow_bridge == 0
+    strict_no_amb = 1
+  end
+  kv.kv_strict_no_ambient = strict_no_amb
   if ast_decls == 0 return kv end
 
   fn_caps_map = dict()
@@ -810,13 +822,24 @@ fn kavach_verify_capabilities ast_decls utso_ranges is_fd_strict
       if d.op == "has_uses" or d.op == "extern"
         fn_caps_map[d.name] = d.elements
         fn_enforced_map[d.name] = 1
-      elif is_fd_strict == 1 and kavach_node_in_utso(d, utso_ranges) == 0
+      elif (is_fd_strict == 1 or strict_no_amb == 1) and kavach_node_in_utso(d, utso_ranges) == 0
         if d.name == "main" or d.name == "মূল"
-          fn_caps_map[d.name] = ["Io"]
+          has_root_cap_param = 0
+          if d.params != 0 and d.params.len() >= 1 and d.params[0] != 0 and d.params[0].param_type == "RootCap"
+            has_root_cap_param = 1
+          end
+          if strict_no_amb == 1 and has_root_cap_param == 0
+            // --no-ambient: deny implicit ambient Io unless main receives runtime-minted RootCap or declares uses [...]
+            fn_caps_map[d.name] = list()
+          else
+            fn_caps_map[d.name] = ["Io"]
+          end
         else
           fn_caps_map[d.name] = list()
         end
-        fn_enforced_map[d.name] = 1
+        if d.name != "root_cap_new" and d.name != "cap_fs_subpath" and d.name != "cap_net_host" and d.name != "cap_verify_fs" and d.name != "cap_verify_net" and d.name != "__cmc_mint_root_cap"
+          fn_enforced_map[d.name] = 1
+        end
       end
     end
     di = di + 1
@@ -838,4 +861,8 @@ fn kavach_verify_capabilities ast_decls utso_ranges is_fd_strict
     di = di + 1
   end
   return kv
+end
+
+fn kavach_verify_capabilities ast_decls utso_ranges is_fd_strict
+  return kavach_verify_capabilities_ex(ast_decls, utso_ranges, is_fd_strict, 0, 0)
 end

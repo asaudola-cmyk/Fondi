@@ -614,9 +614,8 @@ fn sutra_sort_strs lst
     return 0
 end
 
-fn sutra_graph_add_node g name src_text deps_list
+fn sutra_graph_add_node_hashed g name body_h deps_list
     if g == 0 return "" end
-    body_h = sutra_alpha_normalize_and_hash(src_text)
     deps_copy = list()
     if deps_list != 0
         di = 0
@@ -639,9 +638,18 @@ fn sutra_graph_add_node g name src_text deps_list
     return sutra_graph_recompute_hash(g, name, dict())
 end
 
-fn sutra_graph_recompute_hash g name visiting
+fn sutra_graph_add_node g name src_text deps_list
+    if g == 0 return "" end
+    body_h = sutra_alpha_normalize_and_hash(src_text)
+    return sutra_graph_add_node_hashed(g, name, body_h, deps_list)
+end
+
+fn sutra_graph_recompute_hash_memo g name visiting memo
     if g == 0 or has_key(g.sg_nodes, name) == 0
         return ""
+    end
+    if memo != 0 and has_key(memo, name) == 1
+        return memo[name]
     end
     nd = g.sg_nodes[name]
     if has_key(visiting, name) == 1
@@ -652,21 +660,28 @@ fn sutra_graph_recompute_hash g name visiting
     di = 0
     while di < len(nd.sn_deps)
         dep = get(nd.sn_deps, di)
-        dh = sutra_graph_recompute_hash(g, dep, visiting)
+        dh = sutra_graph_recompute_hash_memo(g, dep, visiting, memo)
         acc = acc + "|" + dep + ":" + dh
         di = di + 1
     end
     del_key(visiting, name)
     mh = sutra_sha256_hex(acc)
     nd.sn_merkle_hash = mh
+    if memo != 0
+        memo[name] = mh
+    end
     return mh
+end
+
+fn sutra_graph_recompute_hash g name visiting
+    return sutra_graph_recompute_hash_memo(g, name, visiting, dict())
 end
 
 fn sutra_graph_node_hash g name
     if g == 0 or has_key(g.sg_nodes, name) == 0
         return ""
     end
-    return sutra_graph_recompute_hash(g, name, dict())
+    return sutra_graph_recompute_hash_memo(g, name, dict(), dict())
 end
 
 //── 4. Persistent .sutra/ Binary Store ────────────────────────────────────────
@@ -952,4 +967,170 @@ fn sutra_store_commit dir key_hex bin_path meta_str
     ok = sutra_write_ptr_atomic(tmp_c, epath, cp, total_sz, 420)
     buf_free(c_buf)
     return ok
+end
+
+//── 5. Per-Module .sutra/meta/files.idx Stat-Indexed Merkle DAG Builder ────────
+
+fn sutra_stat_sig path
+    // WHY: Reads Linux x86_64 struct stat fields (ino@8, size@48, mtime_sec@88, mtime_nsec@96)
+    // via PAL sys_stat so same-second or atomic-rename edits are never falsely hit.
+    if path == 0 or len(path) == 0 return "" end
+    sb = buf_new(160)
+    sp = buf_ptr(sb)
+    rc = sys_stat(path, sp)
+    if rc != 0
+        buf_free(sb)
+        return ""
+    end
+    ino = mem_read(sp, 8)
+    sz = mem_read(sp, 48)
+    mt_s = mem_read(sp, 88)
+    mt_ns = mem_read(sp, 96)
+    buf_free(sb)
+    return str(ino) + ":" + str(sz) + ":" + str(mt_s) + ":" + str(mt_ns)
+end
+
+fn sutra_files_idx_load dir
+    // Returns [paths_list, map_dict] mapping canonical module path -> "stat_sig|alpha_hex".
+    paths_out = list()
+    map_out = dict()
+    if dir == 0 or len(dir) == 0 return [paths_out, map_out] end
+    ipath = dir + "/meta/files.idx"
+    if file_exists(ipath) == 0 return [paths_out, map_out] end
+    fd = sys_open(ipath, 0, 0)
+    if fd < 0 return [paths_out, map_out] end
+    fsz = sys_lseek(fd, 0, 2)
+    sys_lseek(fd, 0, 0)
+    if fsz <= 0 or fsz > 16777216
+        sys_close(fd)
+        return [paths_out, map_out]
+    end
+    rb = sutra_read_fd_buf(fd, fsz)
+    sys_close(fd)
+    if rb == 0 return [paths_out, map_out] end
+    raw = buf_to_str(rb)
+    buf_free(rb)
+    n = len(raw)
+    i = 0
+    ls = 0
+    while i <= n
+        if i == n or (mem_byte_read(raw, i) & 255) == 10
+            if i > ls
+                line = str_sub(raw, ls, i)
+                // Format: path|stat_sig|alpha_hex (alpha_hex is last 64 chars)
+                ll = len(line)
+                if ll > 66
+                    // Find '|' separators
+                    p1 = 0 - 1
+                    p2 = 0 - 1
+                    k = 0
+                    while k < ll
+                        if (mem_byte_read(line, k) & 255) == 124
+                            if p1 < 0 p1 = k
+                            elif p2 < 0 p2 = k
+                            end
+                        end
+                        k = k + 1
+                    end
+                    if p1 > 0 and p2 > p1 + 1 and (ll - p2 - 1) == 64
+                        mpath = str_sub(line, 0, p1)
+                        val = str_sub(line, p1 + 1, ll)
+                        if has_key(map_out, mpath) == 0
+                            push(paths_out, mpath)
+                        end
+                        map_out[mpath] = val
+                    end
+                end
+            end
+            ls = i + 1
+        end
+        i = i + 1
+    end
+    return [paths_out, map_out]
+end
+
+fn sutra_files_idx_save dir paths_list map_dict
+    if dir == 0 or len(dir) == 0 return 0 end
+    sutra_store_init(dir)
+    ipath = dir + "/meta/files.idx"
+    pid = sys_getpid()
+    tpath = ipath + ".tmp." + str(pid)
+    ob = buf_new(4096)
+    i = 0
+    while i < len(paths_list)
+        mp = get(paths_list, i)
+        if has_key(map_dict, mp) == 1
+            rec = mp + "|" + map_dict[mp] + "\n"
+            buf_write_str(ob, rec)
+        end
+        i = i + 1
+    end
+    ok = sutra_write_ptr_atomic(tpath, ipath, buf_ptr(ob), buf_len(ob), 420)
+    buf_free(ob)
+    return ok
+end
+
+fn sutra_graph_hash_with_files_idx sutra_dir root_path mod_paths mod_srcs mod_deps
+    // WHY: Alpha-normalizes every module individually (removing whole-program 262KB truncation),
+    // caches each module's (stat_sig -> alpha_hex) in `<sutra_dir>/meta/files.idx`, and builds
+    // the full `SutraGraph` Merkle DAG so comment/local-rename edits hit L1 in milliseconds.
+    if len(root_path) == 0 or mod_paths == 0 or len(mod_paths) == 0
+        return ""
+    end
+    idx_pair = sutra_files_idx_load(sutra_dir)
+    idx_paths = idx_pair[0]
+    idx_map = idx_pair[1]
+    dirty = 0
+
+    sg = sutra_graph_new()
+    mi = 0
+    mc = len(mod_paths)
+    // First pass: insert nodes without recursive recompute (then compute root at end)
+    while mi < mc
+        mp = get(mod_paths, mi)
+        ms = get(mod_srcs, mi)
+        md = get(mod_deps, mi)
+        sig = sutra_stat_sig(mp)
+        alpha_h = ""
+        if len(sig) > 0 and has_key(idx_map, mp) == 1
+            cached = idx_map[mp]
+            expected_prefix = sig + "|"
+            if len(cached) == len(expected_prefix) + 64 and str_sub(cached, 0, len(expected_prefix)) == expected_prefix
+                alpha_h = str_sub(cached, len(expected_prefix), len(cached))
+            end
+        end
+        if len(alpha_h) != 64
+            alpha_h = sutra_alpha_normalize_and_hash(ms)
+            if len(sig) > 0 and len(alpha_h) == 64
+                if has_key(idx_map, mp) == 0
+                    push(idx_paths, mp)
+                end
+                idx_map[mp] = sig + "|" + alpha_h
+                dirty = 1
+            end
+        end
+        deps_copy = list()
+        if md != 0
+            di = 0
+            while di < len(md)
+                push(deps_copy, get(md, di))
+                di = di + 1
+            end
+        end
+        sutra_sort_strs(deps_copy)
+        nd = SutraNode()
+        nd.sn_name = mp
+        nd.sn_body_hash = alpha_h
+        nd.sn_deps = deps_copy
+        nd.sn_merkle_hash = alpha_h
+        if has_key(sg.sg_nodes, mp) == 0
+            push(sg.sg_order, mp)
+        end
+        sg.sg_nodes[mp] = nd
+        mi = mi + 1
+    end
+    if dirty == 1 and len(sutra_dir) > 0
+        sutra_files_idx_save(sutra_dir, idx_paths, idx_map)
+    end
+    return sutra_graph_node_hash(sg, root_path)
 end

@@ -12,6 +12,7 @@
 //   Verilog files (compatible with Yosys, Vivado, Quartus, and Verilator) purely in Fondi.
 //==============================================================================
 
+include "utso/syscalls"
 include "src/compiler/frontend/lexer/token_kind.fd"
 
 struct VerilogSynthResult
@@ -234,12 +235,12 @@ fn verilog_synth_compile_program tokens file_path
     return res
 
 fn verilog_emit_file verilog_code out_path
-    // WHY: Persists emitted Verilog code directly to destination file path via native syscalls.
-    fd = syscall(2, out_path, 577, 420, 0, 0, 0)
+    // WHY: Persists emitted Verilog code directly to destination file path via PAL sys_* wrappers.
+    fd = sys_open(out_path, 577, 420)
     if fd < 0 return 0 - 1
     c_len = len(verilog_code)
-    syscall(1, fd, verilog_code, c_len, 0, 0, 0)
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    sys_write(fd, verilog_code, c_len)
+    sys_close(fd)
     return c_len
 
 //── Synthesizable Hardware ALU Emitter ─────────────────────────────────────────

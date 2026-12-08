@@ -24,9 +24,7 @@ fn x86_synth_emit_arena_helpers s
     // Returns current _heap_ptr watermark in %rax.
     // ──────────────────────────────────────────────────────────────────────────
     mark_off = s.synth_code.len()
-    x86_synth_register_helper_fn(s, "_fondi_arena_mark", mark_off)
-    x86_synth_register_helper_fn(s, "arena_mark", mark_off)
-    x86_synth_register_helper_fn(s, "অ্যারেনা_চিহ্ন", mark_off)
+    x86_synth_register_helper_fn(s, "_fondi_arena_mark_global", mark_off)
 
     mark_bytes = [
         85,                                            // 0: push rbp
@@ -57,11 +55,7 @@ fn x86_synth_emit_arena_helpers s
     // Inputs: %rdi = target watermark. Output: %rax = 0 on success, -1 on invalid bounds.
     // ──────────────────────────────────────────────────────────────────────────
     reset_off = s.synth_code.len()
-    x86_synth_register_helper_fn(s, "_fondi_arena_reset", reset_off)
-    x86_synth_register_helper_fn(s, "arena_reset", reset_off)
-    x86_synth_register_helper_fn(s, "arena_rollback", reset_off)
-    x86_synth_register_helper_fn(s, "_fondi_arena_rollback", reset_off)
-    x86_synth_register_helper_fn(s, "অ্যারেনা_রিসেট", reset_off)
+    x86_synth_register_helper_fn(s, "_fondi_arena_reset_global", reset_off)
 
     // WHY: Unlinks rolled-back blocks >= saved_mark from slab freelists, _gc_head, and
     // _large_freelist, saturating-subtracts rolled-back bytes from _gc_alloc_since so transient
@@ -115,6 +109,174 @@ fn x86_synth_emit_arena_helpers s
         195                                            // 32: ret
     ]
     x86_synth_emit_bytes(s, size_bytes)
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // 5. Lock-Free Per-Thread TLS Kshetra Zone (ThreadSlot[+32..+63])
+    //    Zero spinlocks & zero atomics once multithreaded (_gc_active_threads > 0);
+    //    falls back to global arena with zero overhead when single-threaded.
+    // ──────────────────────────────────────────────────────────────────────────
+
+    // 5a. _fondi_tls_get_or_init_zone() -> ThreadSlot* or 0 (lazy 4 MiB SYS_mmap)
+    tls_slot_off = s.synth_code.len()
+    x86_synth_register_helper_fn(s, "_fondi_tls_get_or_init_zone", tls_slot_off)
+    x86_synth_emit_bytes(s, [85, 72, 137, 229, 83, 65, 84, 65, 85, 65, 86, 65, 87, 72, 131, 236, 8])
+    x86_synth_emit_call_helper(s, "_fondi_slab_buckets_ptr")
+    x86_synth_emit_bytes(s, [73, 137, 198, 65, 131, 190, 192, 1, 0, 0, 0, 15, 142])
+    p_tz_1 = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [77, 139, 190, 184, 1, 0, 0, 77, 133, 255, 15, 132])
+    p_tz_2 = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [184, 186, 0, 0, 0, 15, 5, 73, 137, 196, 49, 201])
+    tz_loop = s.synth_code.len()
+    x86_synth_emit_bytes(s, [72, 129, 249, 0, 16, 0, 0, 15, 131])
+    p_tz_3 = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [72, 137, 200, 72, 193, 224, 6, 73, 141, 28, 7, 72, 131, 59, 0, 15, 132])
+    p_tz_n1 = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [76, 57, 99, 8, 15, 132])
+    p_tz_found = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    tz_next = s.synth_code.len()
+    x86_synth_patch_u32(s, p_tz_n1, tz_next - (p_tz_n1 + 4))
+    x86_synth_emit_bytes(s, [72, 255, 193, 233])
+    p_tz_back = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_patch_u32(s, p_tz_back, tz_loop - (p_tz_back + 4))
+    tz_found = s.synth_code.len()
+    x86_synth_patch_u32(s, p_tz_found, tz_found - (p_tz_found + 4))
+    x86_synth_emit_bytes(s, [72, 139, 67, 32, 72, 133, 192, 15, 133])
+    p_tz_ok = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [49, 255, 190, 0, 0, 64, 0, 186, 3, 0, 0, 0, 65, 186, 34, 0, 0, 0, 73, 199, 192, 255, 255, 255, 255, 69, 49, 201, 184, 9, 0, 0, 0, 15, 5, 72, 61, 0, 240, 255, 255, 15, 135])
+    p_tz_4 = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [72, 133, 192, 15, 132])
+    p_tz_5 = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [72, 137, 67, 32, 72, 137, 67, 40, 72, 141, 144, 0, 0, 64, 0, 72, 137, 83, 48, 72, 199, 67, 56, 0, 0, 0, 0])
+    tz_ok = s.synth_code.len()
+    x86_synth_patch_u32(s, p_tz_ok, tz_ok - (p_tz_ok + 4))
+    x86_synth_emit_bytes(s, [72, 137, 216, 72, 131, 196, 8, 65, 95, 65, 94, 65, 93, 65, 92, 91, 93, 195])
+    tz_zero = s.synth_code.len()
+    x86_synth_patch_u32(s, p_tz_1, tz_zero - (p_tz_1 + 4))
+    x86_synth_patch_u32(s, p_tz_2, tz_zero - (p_tz_2 + 4))
+    x86_synth_patch_u32(s, p_tz_3, tz_zero - (p_tz_3 + 4))
+    x86_synth_patch_u32(s, p_tz_4, tz_zero - (p_tz_4 + 4))
+    x86_synth_patch_u32(s, p_tz_5, tz_zero - (p_tz_5 + 4))
+    x86_synth_emit_bytes(s, [49, 192, 72, 131, 196, 8, 65, 95, 65, 94, 65, 93, 65, 92, 91, 93, 195])
+
+    // 5b. _fondi_tls_zone_cleanup(slot=%rdi) — unmaps [slot+32], preserves rdx & r12..r15
+    tz_clean_off = s.synth_code.len()
+    x86_synth_register_helper_fn(s, "_fondi_tls_zone_cleanup", tz_clean_off)
+    x86_synth_emit_bytes(s, [72, 133, 255, 15, 132])
+    p_tc_1 = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [76, 139, 71, 32, 77, 133, 192, 15, 132])
+    p_tc_2 = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [49, 192, 72, 137, 71, 32, 72, 137, 71, 40, 72, 137, 71, 48, 72, 137, 71, 56, 76, 137, 199, 190, 0, 0, 64, 0, 184, 11, 0, 0, 0, 15, 5])
+    tc_done = s.synth_code.len()
+    x86_synth_patch_u32(s, p_tc_1, tc_done - (p_tc_1 + 4))
+    x86_synth_patch_u32(s, p_tc_2, tc_done - (p_tc_2 + 4))
+    x86_synth_emit_bytes(s, [49, 192, 195])
+
+    // 5c. _fondi_arena_mark() -> TLS zone ptr (0-lock) or global _heap_ptr fallback
+    tmark_off = s.synth_code.len()
+    x86_synth_register_helper_fn(s, "_fondi_arena_mark", tmark_off)
+    x86_synth_register_helper_fn(s, "arena_mark", tmark_off)
+    x86_synth_register_helper_fn(s, "অ্যারেনা_চিহ্ন", tmark_off)
+    x86_synth_emit_bytes(s, [85, 72, 137, 229])
+    x86_synth_emit_call_helper(s, "_fondi_tls_get_or_init_zone")
+    x86_synth_emit_bytes(s, [72, 133, 192, 15, 132])
+    p_tm_glob = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [72, 255, 64, 56, 72, 139, 64, 40, 93, 195])
+    tm_glob = s.synth_code.len()
+    x86_synth_patch_u32(s, p_tm_glob, tm_glob - (p_tm_glob + 4))
+    x86_synth_emit_bytes(s, [93])
+    x86_synth_emit_byte(s, 233)
+    p_tm_tail = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    tm_rel = X86CallReloc()
+    tm_rel.cr_patch_offset = p_tm_tail
+    tm_rel.cr_call_site_end = p_tm_tail + 4
+    tm_rel.cr_target_name = "_fondi_arena_mark_global"
+    push(s.synth_call_relocs, tm_rel)
+
+    // 5d. _fondi_arena_reset(saved_mark=%rdi) -> 0-lock TLS zone rollback or global fallback
+    treset_off = s.synth_code.len()
+    x86_synth_register_helper_fn(s, "_fondi_arena_reset", treset_off)
+    x86_synth_register_helper_fn(s, "arena_reset", treset_off)
+    x86_synth_register_helper_fn(s, "arena_rollback", treset_off)
+    x86_synth_register_helper_fn(s, "_fondi_arena_rollback", treset_off)
+    x86_synth_register_helper_fn(s, "অ্যারেনা_রিসেট", treset_off)
+    x86_synth_emit_bytes(s, [85, 72, 137, 229, 87, 72, 131, 236, 8])
+    x86_synth_emit_call_helper(s, "_fondi_tls_get_or_init_zone")
+    x86_synth_emit_bytes(s, [72, 131, 196, 8, 95, 72, 133, 192, 15, 132])
+    p_tr_glob = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [72, 59, 120, 32, 15, 130])
+    p_tr_bad1 = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [72, 139, 72, 40, 72, 57, 207, 15, 135])
+    p_tr_bad2 = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [73, 137, 192, 72, 137, 250, 72, 41, 249, 15, 132])
+    p_tr_skipz = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [252, 49, 192, 243, 170])
+    tr_skipz = s.synth_code.len()
+    x86_synth_patch_u32(s, p_tr_skipz, tr_skipz - (p_tr_skipz + 4))
+    x86_synth_emit_bytes(s, [73, 137, 80, 40, 73, 131, 120, 56, 0, 15, 142])
+    p_tr_ok = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [73, 255, 72, 56])
+    tr_ok = s.synth_code.len()
+    x86_synth_patch_u32(s, p_tr_ok, tr_ok - (p_tr_ok + 4))
+    x86_synth_emit_bytes(s, [49, 192, 93, 195])
+    tr_bad = s.synth_code.len()
+    x86_synth_patch_u32(s, p_tr_bad1, tr_bad - (p_tr_bad1 + 4))
+    x86_synth_patch_u32(s, p_tr_bad2, tr_bad - (p_tr_bad2 + 4))
+    x86_synth_emit_bytes(s, [72, 199, 192, 255, 255, 255, 255, 93, 195])
+    tr_glob = s.synth_code.len()
+    x86_synth_patch_u32(s, p_tr_glob, tr_glob - (p_tr_glob + 4))
+    x86_synth_emit_bytes(s, [93, 233])
+    p_tr_tail = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    tr_rel = X86CallReloc()
+    tr_rel.cr_patch_offset = p_tr_tail
+    tr_rel.cr_call_site_end = p_tr_tail + 4
+    tr_rel.cr_target_name = "_fondi_arena_reset_global"
+    push(s.synth_call_relocs, tr_rel)
+
+    // 5e. _fondi_tls_zone_alloc(sz=%rdi) -> 0-lock per-thread bump allocation
+    tz_alloc_off = s.synth_code.len()
+    x86_synth_register_helper_fn(s, "_fondi_tls_zone_alloc", tz_alloc_off)
+    x86_synth_register_helper_fn(s, "tls_zone_alloc", tz_alloc_off)
+    x86_synth_register_helper_fn(s, "kshetra_alloc", tz_alloc_off)
+    x86_synth_register_helper_fn(s, "ক্ষেত্র_বরাদ্দ", tz_alloc_off)
+    x86_synth_emit_bytes(s, [85, 72, 137, 229, 72, 131, 255, 16, 125, 7, 72, 199, 199, 16, 0, 0, 0, 72, 131, 199, 15, 72, 131, 231, 240, 87, 72, 131, 236, 8])
+    x86_synth_emit_call_helper(s, "_fondi_tls_get_or_init_zone")
+    x86_synth_emit_bytes(s, [72, 131, 196, 8, 95, 72, 133, 192, 15, 132])
+    p_ta_fb1 = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [72, 139, 72, 40, 72, 141, 20, 57, 72, 59, 80, 48, 15, 135])
+    p_ta_fb2 = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [72, 137, 80, 40, 72, 137, 200, 93, 195])
+    ta_fb = s.synth_code.len()
+    x86_synth_patch_u32(s, p_ta_fb1, ta_fb - (p_ta_fb1 + 4))
+    x86_synth_patch_u32(s, p_ta_fb2, ta_fb - (p_ta_fb2 + 4))
+    x86_synth_emit_bytes(s, [93, 233])
+    p_ta_tail = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    ta_rel = X86CallReloc()
+    ta_rel.cr_patch_offset = p_ta_tail
+    ta_rel.cr_call_site_end = p_ta_tail + 4
+    ta_rel.cr_target_name = "_fondi_user_alloc"
+    push(s.synth_call_relocs, ta_rel)
 
     res = list()
     push(res, mark_off)

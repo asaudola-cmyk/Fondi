@@ -96,8 +96,9 @@ end
 
 // ── 4. Canonical libSystem.B.dylib Import Table (Zero SVC #0x80) ────────────
 fn srota_macos_libsystem_imports() -> list
-    // WHY: Canonical 11 libSystem.B.dylib symbols replacing raw Darwin syscalls
-    // so both macOS x86_64 and Apple Silicon ARM64 execute cleanly under dyld.
+    // WHY: Canonical 18 libSystem.B.dylib symbols replacing raw Darwin syscalls
+    // so both macOS x86_64 and Apple Silicon ARM64 execute cleanly under dyld
+    // with 0% inline SVC #0x80 traps.
     syms = list()
     push(syms, "_write")
     push(syms, "_read")
@@ -110,6 +111,13 @@ fn srota_macos_libsystem_imports() -> list
     push(syms, "_kqueue")
     push(syms, "_kevent64")
     push(syms, "_exit")
+    push(syms, "_openat")
+    push(syms, "_lseek")
+    push(syms, "_faccessat")
+    push(syms, "_unlinkat")
+    push(syms, "_getpid")
+    push(syms, "_gettimeofday")
+    push(syms, "_chmod")
     return syms
 end
 

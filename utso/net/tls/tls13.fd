@@ -140,9 +140,9 @@ g_tls13_disable_sys = 0
   @end
   c_val = net_u32_be(counter, 12)
   c_val = (c_val + 1) & 4294967295
-  res = res.push((c_val / 16777216) & 255)
-  res = res.push((c_val / 65536) & 255)
-  res = res.push((c_val / 256) & 255)
+  res = res.push((c_val >> 24) & 255)
+  res = res.push((c_val >> 16) & 255)
+  res = res.push((c_val >> 8) & 255)
   b_push = c_val  & 255
     res = res.push(b_push)
   return res

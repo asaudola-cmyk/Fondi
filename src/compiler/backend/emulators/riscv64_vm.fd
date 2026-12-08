@@ -39,6 +39,9 @@ struct RiscV64VM
     rv_cycles_executed     // Total instruction count executed
     rv_captured_output     // String capturing bytes written to stdout/stderr via sys_write
     rv_heap_brk            // Guest heap bump pointer for SYS_brk (214) / SYS_mmap (222)
+    rv_vregs               // 32 x 4-lane 64-bit RVV 1.0 vector registers (128 i64 entries)
+    rv_vl                  // Active RVV vector length (default 4 for 4x64)
+    rv_vtype               // Active RVV vtype CSR
 end
 
 fn riscv64_vm_new mem_capacity base_vaddr
@@ -50,6 +53,14 @@ fn riscv64_vm_new mem_capacity base_vaddr
         push(vm.rv_regs, 0)
         r_i = r_i + 1
     end
+    vm.rv_vregs = list()
+    vi_r = 0
+    while vi_r < 128
+        push(vm.rv_vregs, 0)
+        vi_r = vi_r + 1
+    end
+    vm.rv_vl = 4
+    vm.rv_vtype = 24
     vm.rv_pc = base_vaddr
     vm.rv_mem_size = mem_capacity
     vm.rv_mem_base_vaddr = base_vaddr
@@ -91,6 +102,19 @@ fn riscv64_reg_write vm reg_idx val
     end
     r_list = vm.rv_regs
     r_list[reg_idx] = val
+    return val
+
+fn riscv64_vreg_read vm vreg lane
+    if vreg < 0 or vreg >= 32 or lane < 0 or lane >= 4
+        return 0
+    end
+    return vm.rv_vregs[(vreg * 4) + lane]
+
+fn riscv64_vreg_write vm vreg lane val
+    if vreg < 0 or vreg >= 32 or lane < 0 or lane >= 4
+        return 0
+    end
+    vm.rv_vregs[(vreg * 4) + lane] = val
     return val
 
 //── 3. Memory Bus Access Helpers (Little-Endian) ──────────────────────────────
@@ -513,6 +537,85 @@ fn riscv64_vm_step vm
             riscv64_mem_write_u32(vm, addr, val)
         elif funct3 == 3 // SD (64-bit store)
             riscv64_mem_write_u64(vm, addr, val)
+        end
+
+    // ── RVV 1.0 LOAD-FP/VLE64.V (0x07 / 7) & STORE-FP/VSE64.V (0x27 / 39) ──────
+    elif opcode == 7
+        if funct3 == 7
+            vbase = riscv64_reg_read(vm, rs1)
+            li_vl = 0
+            while li_vl < vm.rv_vl and li_vl < 4
+                riscv64_vreg_write(vm, rd, li_vl, riscv64_mem_read_u64(vm, vbase + (li_vl * 8)))
+                li_vl = li_vl + 1
+            end
+        end
+    elif opcode == 39
+        if funct3 == 7
+            vbase2 = riscv64_reg_read(vm, rs1)
+            li_vs = 0
+            while li_vs < vm.rv_vl and li_vs < 4
+                riscv64_mem_write_u64(vm, vbase2 + (li_vs * 8), riscv64_vreg_read(vm, rd, li_vs))
+                li_vs = li_vs + 1
+            end
+        end
+
+    // ── RVV 1.0 OP-V (0x57 / 87) ──────────────────────────────────────────────
+    elif opcode == 87
+        funct6 = (inst / 67108864) & 63
+        if funct3 == 7
+            top2 = (inst / 1073741824) & 3
+            if top2 == 3
+                uimm_vl = rs1
+                if uimm_vl > 4 uimm_vl = 4 end
+                vm.rv_vl = uimm_vl
+                vm.rv_vtype = (inst / 1048576) & 1023
+                riscv64_reg_write(vm, rd, vm.rv_vl)
+            else
+                avl_v = riscv64_reg_read(vm, rs1)
+                if rs1 == 0 and rd != 0 avl_v = 4 end
+                if avl_v > 4 avl_v = 4 end
+                if avl_v < 0 avl_v = 0 end
+                vm.rv_vl = avl_v
+                vm.rv_vtype = (inst / 1048576) & 2047
+                riscv64_reg_write(vm, rd, vm.rv_vl)
+            end
+        elif funct3 == 4 and funct6 == 23 // vmv.v.x vd, rs1
+            spl_v = riscv64_reg_read(vm, rs1)
+            li_sp = 0
+            while li_sp < vm.rv_vl and li_sp < 4
+                riscv64_vreg_write(vm, rd, li_sp, spl_v)
+                li_sp = li_sp + 1
+            end
+        elif funct3 == 0
+            li_vv = 0
+            while li_vv < vm.rv_vl and li_vv < 4
+                va_v = riscv64_vreg_read(vm, rs2, li_vv)
+                vb_v = riscv64_vreg_read(vm, rs1, li_vv)
+                if funct6 == 0
+                    riscv64_vreg_write(vm, rd, li_vv, va_v + vb_v)
+                elif funct6 == 2
+                    riscv64_vreg_write(vm, rd, li_vv, va_v - vb_v)
+                end
+                li_vv = li_vv + 1
+            end
+        elif funct3 == 2
+            if funct6 == 37 // vmul.vv
+                li_vm = 0
+                while li_vm < vm.rv_vl and li_vm < 4
+                    riscv64_vreg_write(vm, rd, li_vm, riscv64_vreg_read(vm, rs2, li_vm) * riscv64_vreg_read(vm, rs1, li_vm))
+                    li_vm = li_vm + 1
+                end
+            elif funct6 == 0 // vredsum.vs
+                acc_vs = riscv64_vreg_read(vm, rs1, 0)
+                li_vr = 0
+                while li_vr < vm.rv_vl and li_vr < 4
+                    acc_vs = acc_vs + riscv64_vreg_read(vm, rs2, li_vr)
+                    li_vr = li_vr + 1
+                end
+                riscv64_vreg_write(vm, rd, 0, acc_vs)
+            elif funct6 == 16 // vmv.x.s
+                riscv64_reg_write(vm, rd, riscv64_vreg_read(vm, rs2, 0))
+            end
         end
 
     // ── SYSTEM (0x73 / 115): ECALL / EBREAK ───────────────────────────────────

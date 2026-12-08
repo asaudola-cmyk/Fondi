@@ -192,6 +192,12 @@ fn pass_manager_run_on_function pm fn_obj
             ir_verify_function(fn_obj)
         end
 
+        cmc_hits = rvsdg_cmc_run_all_passes(fn_obj, "x86_64")
+        pm.stat_passes_run = pm.stat_passes_run + 5
+        if cmc_hits > 0 and pm.verify_each_pass == 1
+            ir_verify_function(fn_obj)
+        end
+
         fbip_hits = pass_fbip_run(fn_obj)
         pm.stat_passes_run = pm.stat_passes_run + 1
         if fbip_hits > 0 and pm.verify_each_pass == 1

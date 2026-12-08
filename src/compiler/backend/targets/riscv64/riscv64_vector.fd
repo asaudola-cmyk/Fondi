@@ -51,3 +51,41 @@ fn riscv64_emit_vmul_vv s vd vs2 vs1
     // Opcode pattern: 0x57 | (vd << 7) | (0x2 << 12) | (vs1 << 15) | (vs2 << 20) | (0x25 << 26)
     w = 8279 | ((vd & 31) * 128) | ((vs1 & 31) * 32768) | ((vs2 & 31) * 1048576) | 2483027968
     return riscv64_synth_emit32(s, w)
+
+//── 4. RVV 1.0 64-bit Vector Instruction Word Encoders (SEW=64, LMUL=1, vm=1) ─
+
+fn rvv64_word_vsetivli rd uimm5 vtypei
+    // WHY: vsetivli rd, uimm5, vtypei (e.g. uimm5=4, vtypei=0x18 for e64,m1).
+    return 3221254231 | ((vtypei & 1023) << 20) | ((uimm5 & 31) << 15) | ((rd & 31) << 7)
+
+fn rvv64_word_vle64_v vd rs1
+    // WHY: vle64.v vd, (rs1) unmasked (vm=1, width=111, opcode=0x07).
+    return 33583111 | ((rs1 & 31) << 15) | ((vd & 31) << 7)
+
+fn rvv64_word_vse64_v vs3 rs1
+    // WHY: vse64.v vs3, (rs1) unmasked (vm=1, width=111, opcode=0x27).
+    return 33583143 | ((rs1 & 31) << 15) | ((vs3 & 31) << 7)
+
+fn rvv64_word_vmv_v_x vd rs1
+    // WHY: vmv.v.x vd, rs1 splats GPR rs1 into all active 64-bit elements (vm=1, OPIVX).
+    return 1577074775 | ((rs1 & 31) << 15) | ((vd & 31) << 7)
+
+fn rvv64_word_vadd_vv vd vs2 vs1
+    // WHY: vadd.vv vd, vs2, vs1 (vm=1, OPIVV).
+    return 33554519 | ((vs2 & 31) << 20) | ((vs1 & 31) << 15) | ((vd & 31) << 7)
+
+fn rvv64_word_vsub_vv vd vs2 vs1
+    // WHY: vsub.vv vd, vs2, vs1 (vm=1, OPIVV).
+    return 167772247 | ((vs2 & 31) << 20) | ((vs1 & 31) << 15) | ((vd & 31) << 7)
+
+fn rvv64_word_vmul_vv vd vs2 vs1
+    // WHY: vmul.vv vd, vs2, vs1 (vm=1, OPMVV).
+    return 2516590679 | ((vs2 & 31) << 20) | ((vs1 & 31) << 15) | ((vd & 31) << 7)
+
+fn rvv64_word_vredsum_vs vd vs2 vs1
+    // WHY: vredsum.vs vd, vs2, vs1 reduces active lanes of vs2 + vs1[0] into vd[0].
+    return 33562711 | ((vs2 & 31) << 20) | ((vs1 & 31) << 15) | ((vd & 31) << 7)
+
+fn rvv64_word_vmv_x_s rd vs2
+    // WHY: vmv.x.s rd, vs2 extracts element 0 of vector register vs2 into GPR rd.
+    return 1107304535 | ((vs2 & 31) << 20) | ((rd & 31) << 7)

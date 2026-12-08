@@ -51,9 +51,7 @@ import "src/compiler/semantics/type_def.fd"
 import "src/compiler/semantics/type_unify.fd"
 import "src/compiler/semantics/type_inference.fd"
 import "src/compiler/semantics/type_checker.fd"
-import "src/compiler/semantics/const_eval.fd"
 import "src/compiler/semantics/ownership_check.fd"
-import "src/compiler/semantics/purity_analyzer.fd"
 import "src/compiler/semantics/math_proof.fd"
 import "src/compiler/semantics/kavach_shield.fd"
 import "src/compiler/semantics/cmc_verifier.fd"
@@ -148,6 +146,8 @@ struct CompilerConfig
     cfg_no_cache            // 1 when --no-cache disables incremental cache
     cfg_no_gc               // 1 when --no-gc / --kshetra / #![no_gc] disables GC
     cfg_fuzz_cov            // 1 when --fuzz-cov instruments 64KB edge bitmap
+    cfg_no_ambient          // 1 when --no-ambient forbids ambient Io & forged RootCaps
+    cfg_allow_ambient_bridge // 1 when --allow-ambient-bridge permits temporary transition bridge
 
 struct CompilerResult
     res_success             // 1 on success, 0 on failure
@@ -3926,6 +3926,8 @@ fn compiler_config_new src out_bin arch opt fmt dry_run
     cfg.cfg_no_cache = 0
     cfg.cfg_no_gc = 0
     cfg.cfg_fuzz_cov = 0
+    cfg.cfg_no_ambient = 0
+    cfg.cfg_allow_ambient_bridge = 0
     return cfg
 
 fn compiler_result_new
@@ -4097,6 +4099,7 @@ fn pipeline_zone_reset_snippet zm zcap
 end
 
 fn pipeline_build_fuzz_cov_runtime_source
+    // GENERATED USER RUNTIME TEMPLATE: injected into user binaries compiled with --fuzz-cov (user code need not import utso/syscalls).
     rt = "global g_fondi_cov_map = 0\nglobal g_fondi_cov_prev = 0\n"
     rt = rt + "fn __fondi_cov_hit(loc: i64) -> i64 {\n  if g_fondi_cov_map == 0 {\n    g_fondi_cov_map = syscall(9, 0, 65536, 3, 34, -1, 0)\n  }\n  if g_fondi_cov_map > 0 {\n    edge = (loc ^ (g_fondi_cov_prev >> 1)) & 65535\n    cur = mem_byte_read(g_fondi_cov_map, edge) & 255\n    if cur < 255 {\n      mem_byte_write(g_fondi_cov_map, edge, cur + 1)\n    }\n    g_fondi_cov_prev = loc & 65535\n  }\n  return 0\n}\n"
     rt = rt + "fn __fondi_cov_resolve_path() -> i64 {\n  efd = syscall(2, \"/proc/self/environ\", 0, 0, 0, 0, 0)\n  if efd < 0 { return \"/tmp/fondi_cov_map.bin\" }\n  ebuf = syscall(9, 0, 32768, 3, 34, -1, 0)\n  if ebuf <= 0 { syscall(3, efd, 0, 0, 0, 0, 0)\n    return \"/tmp/fondi_cov_map.bin\" }\n  nr = syscall(0, efd, ebuf, 32768, 0, 0, 0)\n  syscall(3, efd, 0, 0, 0, 0, 0)\n  p = 0\n  st = 0\n  while p < nr {\n    if (mem_byte_read(ebuf, p) & 255) == 0 {\n      if (p - st) > 15 {\n        if (mem_byte_read(ebuf, st) & 255) == 70 && (mem_byte_read(ebuf, st + 1) & 255) == 79 && (mem_byte_read(ebuf, st + 5) & 255) == 95 && (mem_byte_read(ebuf, st + 6) & 255) == 67 && (mem_byte_read(ebuf, st + 14) & 255) == 61 {\n          plen = p - (st + 15)\n          if plen > 0 && plen < 240 {\n            pbuf = syscall(9, 0, 256, 3, 34, -1, 0)\n            if pbuf > 0 {\n              mem_byte_write(pbuf, 0, plen & 255)\n              mem_byte_write(pbuf, 1, (plen >> 8) & 255)\n              mem_byte_write(pbuf, 2, 0)\n              mem_byte_write(pbuf, 3, 0)\n              mem_byte_write(pbuf, 4, 76)\n              mem_byte_write(pbuf, 5, 80)\n              mem_byte_write(pbuf, 6, 83)\n              mem_byte_write(pbuf, 7, 84)\n              ki = 0\n              while ki < plen {\n                mem_byte_write(pbuf, 8 + ki, mem_byte_read(ebuf, st + 15 + ki) & 255)\n                ki = ki + 1\n              }\n              mem_byte_write(pbuf, 8 + plen, 0)\n              syscall(11, ebuf, 32768, 0, 0, 0, 0)\n              return pbuf + 8\n            }\n          }\n        }\n      }\n      st = p + 1\n    }\n    p = p + 1\n  }\n  syscall(11, ebuf, 32768, 0, 0, 0, 0)\n  return \"/tmp/fondi_cov_map.bin\"\n}\n"
@@ -4413,6 +4416,7 @@ fn pipeline_rewrite_flow_spawn_tokens btoks h_var s_var seq_box
             fs_v = "__fl_sp_s_" + c_s
             fh_v = "__fl_sp_h_" + c_s
             tid_v = "__fl_sp_t_" + c_s
+            // GENERATED USER RUNTIME TEMPLATE: self-contained spawn/futex lowering so user code inside `flow` need not import utso/syscalls.
             pre_s = fs_v + " = syscall(9, 0, 65536, 3, 34, -1, 0)\n" + fh_v + " = syscall(9, 0, 4096, 3, 34, -1, 0)\n" + tid_v + " = 0\nif " + fs_v + " > 0 and " + fh_v + " > 0 {\n  mem_write(" + fh_v + ", 0, 1)\n  " + tid_v + " = thread_spawn_vm_joinable(fn_ptr(" + fn_nm + "), "
             pipeline_append_syn_snippet(out, pre_s, sp)
             if arg_toks.len() == 0
@@ -5587,6 +5591,14 @@ fn pipe_mmap_new
     return pms
 end
 
+fn pipe_mmap_new_cap init_cap
+    pms = PipeMmapState()
+    pms.pms_ptr = sys_mmap(0, init_cap, 3, 34, 0 - 1, 0)
+    pms.pms_pos = 0
+    pms.pms_cap = init_cap
+    return pms
+end
+
 fn pipe_mmap_ensure pms extra
     // WHY: Maps anonymous OS virtual pages completely outside _heap_base.._heap_ptr so
     // per-batch arena_reset(m_fn) and post-middleend arena_reset(m_p3) reclaim 100% of
@@ -5773,7 +5785,7 @@ fn pipe_mmap_read_str base pos_box
     return out
 end
 
-fn pipe_l2_replay_hit c_buf fn_name fn_ord_s s_frets s_fset pms spills_box insts_box want_ssa
+fn pipe_l2_replay_hit c_buf fn_name fn_ord_s sch s_frets s_fset pms spills_box insts_box want_ssa
     cp = buf_ptr(c_buf)
     plen = mem_read(cp, 68)
     base = cp + 140
@@ -5790,7 +5802,8 @@ fn pipe_l2_replay_hit c_buf fn_name fn_ord_s s_frets s_fset pms spills_box insts
     list_set(pos_box, 0, get(pos_box, 0) + 8)
     f_rt = pipe_mmap_read_str(base, pos_box)
     if f_nat == 1 and fn_ord_s < s_frets.len() and len(f_rt) > 0
-        list_set(s_frets, fn_ord_s, f_rt)
+        // WHY: Must intern return type string BEFORE arena_reset(m_fn) wipes in-arena strings!
+        list_set(s_frets, fn_ord_s, ast_to_ssa_intern_ret_type(sch, f_rt))
     elif f_nat == 0
         s_fset[fn_name] = 2
     end
@@ -5834,7 +5847,7 @@ fn pipe_l2_write_fn_entry cache_dir key_hex f_nat interned_rt f_sp f_in l2_ck l2
     if len(cache_dir) == 0 or len(key_hex) != 64
         return 0
     end
-    pms_tmp = pipe_mmap_new()
+    pms_tmp = pipe_mmap_new_cap(65536)
     pipe_mmap_write_u64(pms_tmp, f_nat)
     pipe_mmap_write_u64(pms_tmp, f_sp)
     pipe_mmap_write_u64(pms_tmp, f_in)
@@ -6581,8 +6594,8 @@ fn compiler_pipeline_execute config source_code
             cki_u = cki_u + 1
         end
     end
-    if has_cap_contract == 1 and config.cfg_loose_mode == 0
-        kv2_res = kavach_verify_capabilities(ast_decls, config.cfg_utso_ranges, config.cfg_is_fd_strict)
+    if (has_cap_contract == 1 or config.cfg_no_ambient == 1) and config.cfg_loose_mode == 0
+        kv2_res = kavach_verify_capabilities_ex(ast_decls, config.cfg_utso_ranges, config.cfg_is_fd_strict, config.cfg_no_ambient, config.cfg_allow_ambient_bridge)
         if kv2_res.kv_error_count > 0
             result.res_error_count = result.res_error_count + kv2_res.kv_error_count
             result.res_error_msg = kv2_res.kv_first_msg
@@ -7292,6 +7305,10 @@ fn compiler_pipeline_execute config source_code
         s_fset = sch.sch_mod_fn_set
         s_has_fc = sch.sch_mod_has_float_cont
 
+        if config.cfg_no_cache == 0 and len(config.cfg_cache_dir) > 0
+            // WHY: Warm G_FDG_COMP_FP pre-arena so batch arena_reset(m_fn) never frees it.
+            fdg_compiler_fingerprint()
+        end
         gc_set_auto(0)
         m_fn = arena_mark()
         decl_cnt = ast_decls.len()
@@ -7323,7 +7340,7 @@ fn compiler_pipeline_execute config source_code
                         l2_key = fdg_fn_merkle_key(config.cfg_target_arch, config.cfg_opt_level, config.cfg_mode_flags, decl_s, sch, mod_const_map, mod_mut_globals)
                         c_buf_l2 = fdg_l2_read_cache(config.cfg_cache_dir, l2_key)
                         if c_buf_l2 != 0
-                            l2_hit = pipe_l2_replay_hit(c_buf_l2, decl_s.name, fn_ord_s, s_frets, s_fset, pms, spills_box, insts_box, config.cfg_ssa_codegen)
+                            l2_hit = pipe_l2_replay_hit(c_buf_l2, decl_s.name, fn_ord_s, sch, s_frets, s_fset, pms, spills_box, insts_box, config.cfg_ssa_codegen)
                             if l2_hit == 1
                                 l2_hits = l2_hits + 1
                             end
@@ -7737,7 +7754,20 @@ fn compiler_pipeline_execute config source_code
             if pe_need > 4096
                 pe_bss = bare_align_up(pe_need - 4096, 4096)
             end
-            pe_res = pe_emit_executable(x86_synth_buf_to_list(synth.synth_code), x86_synth_buf_to_list(synth.synth_rodata), [], pe_bss, 0, config.cfg_out_path)
+            pe_begs = list()
+            pe_ends = list()
+            @if synth.synth_functions != 0
+                pe_fi = 0
+                @while pe_fi < synth.synth_functions.len()
+                    pe_fn = synth.synth_functions[pe_fi]
+                    @if pe_fn != 0 && pe_fn.fn_entry_offset >= 0 && pe_fn.fn_end_offset > pe_fn.fn_entry_offset
+                        push(pe_begs, pe_fn.fn_entry_offset)
+                        push(pe_ends, pe_fn.fn_end_offset)
+                    @end
+                    pe_fi = pe_fi + 1
+                @end
+            @end
+            pe_res = pe_emit_executable_ex(x86_synth_buf_to_list(synth.synth_code), x86_synth_buf_to_list(synth.synth_rodata), [], pe_bss, 0, config.cfg_out_path, pe_begs, pe_ends)
             buf_free(synth.synth_code)
             buf_free(synth.synth_rodata)
             if pe_res.pe_success == 1

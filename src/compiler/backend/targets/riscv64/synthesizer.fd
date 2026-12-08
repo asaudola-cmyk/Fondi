@@ -4,6 +4,7 @@
 // File: src/compiler/backend/targets/riscv64/synthesizer.fd
 //==============================================================================
 
+import "utso/syscalls"
 include "src/compiler/backend/targets/riscv64/codegen_core.fd"
 include "src/compiler/backend/targets/riscv64/runtime_parity.fd"
 include "src/compiler/backend/targets/riscv64/codegen_expr.fd"
@@ -671,9 +672,8 @@ fn riscv64_elf_emit_executable code_bytes rodata_bytes out_path
         res.rv_ew_error_msg = "Failed to write ELF64 RISC-V executable to " + out_path
         return res
 
-    // ── 6. Grant Executable Permissions via Linux sys_chmod (syscall 90) ────
-    // 493 decimal = 0755 octal (rwxr-xr-x)
-    syscall(90, out_path, 493, 0, 0, 0, 0)
+    // ── 6. Grant Executable Permissions via PAL sys_chmod (0755 = 493) ────
+    sys_chmod(out_path, 493)
 
     res.rv_ew_success = 1
     res.rv_ew_out_path = out_path

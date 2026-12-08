@@ -311,16 +311,15 @@ fn compiler_driver_resolve_std target
     return target
 
 fn compiler_driver_get_env name
-    // WHY: Reads environment variables directly from Linux /proc/self/environ using pure syscalls (0% libc).
-    // Uses direct sys_open (2), sys_mmap (9), sys_read (0), sys_close (3), sys_munmap (11).
-    fd = syscall(2, "/proc/self/environ", 0, 0, 0, 0, 0)
+    // WHY: Reads environment variables directly from Linux /proc/self/environ via static sys_* PAL wrappers.
+    fd = sys_open("/proc/self/environ", 0, 0)
     if fd < 0
         return ""
-    buf = syscall(9, 0, 32768, 3, 34, -1, 0)
-    nr = syscall(0, fd, buf, 32768, 0, 0, 0)
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    buf = sys_mmap(0, 32768, 3, 34, -1, 0)
+    nr = sys_read(fd, buf, 32768)
+    sys_close(fd)
     if nr <= 0
-        syscall(11, buf, 32768, 0, 0, 0, 0)
+        sys_munmap(buf, 32768)
         return ""
     prefix = name + "="
     plen = len(prefix)
@@ -344,11 +343,11 @@ fn compiler_driver_get_env name
                     while vi < p
                         val = val + chr(mem_byte_read(buf, vi))
                         vi = vi + 1
-                    syscall(11, buf, 32768, 0, 0, 0, 0)
+                    sys_munmap(buf, 32768)
                     return val
             start = p + 1
         p = p + 1
-    syscall(11, buf, 32768, 0, 0, 0, 0)
+    sys_munmap(buf, 32768)
     return ""
 
 fn compiler_driver_strip_trailing_slash s
@@ -362,22 +361,22 @@ fn compiler_driver_strip_trailing_slash s
     return s
 
 fn compiler_driver_file_nonempty path
-    // WHY: Pure-syscall size check via SYS_open (2) + SYS_lseek (8, SEEK_END=2) + SYS_close (3).
+    // WHY: Size check via PAL sys_open + sys_lseek(SEEK_END=2) + sys_close.
     // Rejects 0-byte spoof files like an empty `./utso/memory.fd` created in an untrusted CWD.
     if len(path) == 0 return 0
-    fd = syscall(2, path, 0, 0, 0, 0, 0)
+    fd = sys_open(path, 0, 0)
     if fd < 0 return 0
-    sz = syscall(8, fd, 0, 2, 0, 0, 0)
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    sz = sys_lseek(fd, 0, 2)
+    sys_close(fd)
     if sz > 0 return 1
     return 0
 
 fn compiler_driver_get_cwd
-    // WHY: Pure-syscall Linux SYS_getcwd (79) so authentic utso/ provenance can verify
+    // WHY: Uses PAL sys_getcwd so authentic utso/ provenance can verify
     // whether relative `utso/` paths actually reside inside the real Fondi toolchain root.
-    cbuf = syscall(9, 0, 1024, 3, 34, -1, 0)
+    cbuf = sys_mmap(0, 1024, 3, 34, -1, 0)
     if cbuf <= 0 return ""
-    nr = syscall(79, cbuf, 1024, 0, 0, 0, 0)
+    nr = sys_getcwd(cbuf, 1024)
     out = ""
     if nr > 1
         ci = 0
@@ -386,7 +385,7 @@ fn compiler_driver_get_cwd
             ci = ci + 1
         end
     end
-    syscall(11, cbuf, 1024, 0, 0, 0, 0)
+    sys_munmap(cbuf, 1024)
     return compiler_driver_strip_trailing_slash(out)
 
 fn compiler_driver_is_fondi_dir dir
@@ -418,16 +417,16 @@ fn compiler_driver_get_fondi_root
         return rf_path
     end
 
-    // 2. Inspect Linux /proc/self/exe via direct sys_readlink (Syscall 89)
-    exe_buf = syscall(9, 0, 1024, 3, 34, -1, 0)
-    n = syscall(89, "/proc/self/exe", exe_buf, 1024, 0, 0, 0)
+    // 2. Inspect Linux /proc/self/exe via PAL sys_readlink
+    exe_buf = sys_mmap(0, 1024, 3, 34, -1, 0)
+    n = sys_readlink("/proc/self/exe", exe_buf, 1024)
     if n > 0
         exe_path = ""
         ei = 0
         while ei < n
             exe_path = exe_path + chr(mem_byte_read(exe_buf, ei))
             ei = ei + 1
-        syscall(11, exe_buf, 1024, 0, 0, 0, 0)
+        sys_munmap(exe_buf, 1024)
 
         bin_dir = compiler_driver_dirname(exe_path)
         cand_root = compiler_driver_dirname(bin_dir)
@@ -436,7 +435,7 @@ fn compiler_driver_get_fondi_root
         if compiler_driver_is_fondi_dir(bin_dir) == 1
             return bin_dir
     else
-        syscall(11, exe_buf, 1024, 0, 0, 0, 0)
+        sys_munmap(exe_buf, 1024)
 
     // 3. Check current working directory if it is a verified Fondi toolchain root
     if compiler_driver_is_fondi_dir(".") == 1
@@ -1555,6 +1554,11 @@ global G_DRV_MOD_PUB = 0
 global G_DRV_MOD_HASPUB = 0
 global G_DRV_PLAIN_FN_OWNER = 0
 global G_DRV_IN_SCOPED_MOD = 0
+global G_DRV_GRAPH_ROOT = ""
+global G_DRV_GRAPH_PATHS = 0
+global G_DRV_GRAPH_SRCS = 0
+global G_DRV_GRAPH_DEPS = 0
+global G_DRV_GRAPH_SEEN = 0
 
 fn compiler_driver_check_plain_fn_collisions file_path content
     // WHY: Detects duplicate top-level function definitions across two plainly-imported user modules
@@ -1908,6 +1912,15 @@ fn compiler_driver_bundle_into_chunks_utso file_path visited chunks chunk_utso f
     end
 
     content = file_read(file_path)
+    mod_deps = list()
+    mod_reg_idx = 0 - 1
+    if G_DRV_GRAPH_PATHS != 0 and G_DRV_GRAPH_SEEN != 0 and has_key(G_DRV_GRAPH_SEEN, file_path) == 0
+        mod_reg_idx = G_DRV_GRAPH_PATHS.len()
+        G_DRV_GRAPH_SEEN[file_path] = mod_reg_idx
+        push(G_DRV_GRAPH_PATHS, file_path)
+        push(G_DRV_GRAPH_SRCS, content)
+        push(G_DRV_GRAPH_DEPS, mod_deps)
+    end
     file_is_utso = compiler_driver_is_authentic_utso(file_path, fondi_root)
     if file_is_utso == 0 and G_DRV_IN_SCOPED_MOD == 0 and compiler_driver_is_system_pkg_path(file_path, fondi_root) == 0
         compiler_driver_check_plain_fn_collisions(file_path, content)
@@ -2069,6 +2082,9 @@ fn compiler_driver_bundle_into_chunks_utso file_path visited chunks chunk_utso f
             end
             inc_target = compiler_driver_resolve_std(inc_target)
             resolved = compiler_driver_resolve_path(inc_target, cur_dir, fondi_root)
+            if mod_reg_idx >= 0
+                push(mod_deps, resolved)
+            end
             if is_from_import == 1 and from_syms.len() > 0
                 c_mod = compiler_driver_load_canonical_mod(resolved, chunks, fondi_root)
                 c_prefix = c_mod[0]
@@ -2135,6 +2151,11 @@ fn compiler_driver_bundle_source file_path visited
     G_DRV_MOD_HASPUB = list()
     G_DRV_PLAIN_FN_OWNER = dict()
     G_DRV_IN_SCOPED_MOD = 0
+    G_DRV_GRAPH_ROOT = ""
+    G_DRV_GRAPH_PATHS = list()
+    G_DRV_GRAPH_SRCS = list()
+    G_DRV_GRAPH_DEPS = list()
+    G_DRV_GRAPH_SEEN = dict()
     chunks = list()
     chunk_utso = list()
     G_DRV_ROOT_CHUNKS = chunks
@@ -2152,7 +2173,14 @@ fn compiler_driver_bundle_source file_path visited
             end
         end
     end
+    while len(real_path) > 2 and mem_byte_read(real_path, 0) == 46 and mem_byte_read(real_path, 1) == 47
+        real_path = str_sub(real_path, 2, len(real_path))
+    end
+    G_DRV_GRAPH_ROOT = real_path
     compiler_driver_bundle_into_chunks_utso(real_path, visited, chunks, chunk_utso, fondi_root)
+    if G_DRV_GRAPH_PATHS.len() > 0
+        G_DRV_GRAPH_ROOT = G_DRV_GRAPH_PATHS[0]
+    end
     // WHY: Compute exact 1-based [start_line, end_line] intervals for authentic utso/ stdlib chunks
     // so --kavach verifies provenance by actual source file origin rather than spoofable function names.
     cur_line = 1
@@ -2289,6 +2317,7 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
         cache_disabled = 1
     end
     active_cache_dir = ""
+    explicit_cache_dir = 0
     if cache_disabled == 0
         active_cache_dir = g_driver_cache_dir
         if len(active_cache_dir) == 0
@@ -2296,6 +2325,11 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
             if env_cd != 0 and len(env_cd) > 0
                 active_cache_dir = env_cd
             end
+        end
+        if len(active_cache_dir) > 0
+            explicit_cache_dir = 1
+        else
+            active_cache_dir = ".sutra"
         end
     end
     cfg = compiler_config_new(src_path, out_path, target_arch, opt_level, emit_fmt, 0)
@@ -2312,6 +2346,8 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
     cfg.cfg_is_fd_strict = (mode_flags / 1024) % 2
     cfg.cfg_no_gc = (mode_flags / 2048) % 2
     cfg.cfg_fuzz_cov = (mode_flags / 4096) % 2
+    cfg.cfg_no_ambient = (mode_flags / 8192) % 2
+    cfg.cfg_allow_ambient_bridge = (mode_flags / 16384) % 2
     if cfg.cfg_no_gc == 1
         cfg.cfg_strict_ownership = 1
         cfg.cfg_strict_proof = 1
@@ -2327,7 +2363,7 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
     sutra_key = ""
     if cache_disabled == 0 and len(out_path) > 0
         sutra_dir = ".sutra"
-        if len(active_cache_dir) > 0
+        if explicit_cache_dir == 1
             sutra_dir = active_cache_dir + "/sutra"
         end
         sutra_path_tag = ""
@@ -2335,9 +2371,10 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
             sutra_path_tag = "|" + src_path
         end
         alpha_hex = ""
-        if len(source_code) > 262144
-            alpha_hex = sutra_sha256_hex(source_code)
-        else
+        if G_DRV_GRAPH_PATHS != 0 and G_DRV_GRAPH_PATHS.len() > 0 and len(G_DRV_GRAPH_ROOT) > 0
+            alpha_hex = sutra_graph_hash_with_files_idx(sutra_dir, G_DRV_GRAPH_ROOT, G_DRV_GRAPH_PATHS, G_DRV_GRAPH_SRCS, G_DRV_GRAPH_DEPS)
+        end
+        if len(alpha_hex) != 64
             alpha_hex = sutra_alpha_normalize_and_hash(source_code)
         end
         sutra_key = sutra_sha256_hex(fdg_compiler_fingerprint() + "|" + alpha_hex + "|" + str(target_arch) + "|" + str(opt_level) + "|" + str(emit_fmt) + "|" + str(mode_flags) + "|" + str(g_driver_base_vaddr) + "|" + g_driver_entry_sym + sutra_path_tag)
@@ -2360,7 +2397,7 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
     end
     fdg_cache_path = ""
     fdg_key_hex = ""
-    if len(active_cache_dir) > 0
+    if explicit_cache_dir == 1 and len(active_cache_dir) > 0
         fdg_key_hex = fdg_compute_key_hex_ext(source_code, src_path, target_arch, opt_level, emit_fmt, mode_flags, g_driver_base_vaddr, g_driver_entry_sym)
         fdg_cache_path = active_cache_dir + "/fdg_" + str(target_arch) + "_" + str(emit_fmt) + "_" + fdg_key_hex + ".fdg"
         cached_sz = fdg_read_cache(fdg_cache_path, fdg_key_hex, out_path, emit_fmt)

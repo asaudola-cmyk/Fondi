@@ -329,6 +329,11 @@ fn x86_synth_emit_silicon_cpu_control s
     x86_synth_register_helper_fn(s, "cpu_rdtime", off_rdtsc)
     x86_synth_emit_bytes(s, [15, 49, 72, 193, 226, 32, 72, 9, 208, 195])
 
+    // cpu_rdtsc_fenced() -> serialized u64 timestamp counter (lfence; rdtsc; lfence)
+    off_rdtsc_f = s.synth_code.len()
+    x86_synth_register_helper_fn(s, "cpu_rdtsc_fenced", off_rdtsc_f)
+    x86_synth_emit_bytes(s, [15, 174, 232, 15, 49, 15, 174, 232, 72, 193, 226, 32, 72, 9, 208, 195])
+
     // cpu_read_rflags() -> u64 RFLAGS
     off_rf = s.synth_code.len()
     x86_synth_register_helper_fn(s, "cpu_read_rflags", off_rf)

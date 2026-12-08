@@ -85,9 +85,9 @@ import "utso/crypto/sha512"
     @if idx + 1 < bytes32.len()
       b1 = bytes32[idx + 1] & 255
     @end
-    t1 = b1 * 256
+    t1 = b1 << 8
     val = b0 | t1
-    limb = val % 65536
+    limb = val & 65535
     res = res.push(limb)
     i = i + 1
   @end
@@ -98,9 +98,9 @@ import "utso/crypto/sha512"
   res = []
   i = 0
   @while i < 16
-    limb = fe[i] % 65536
+    limb = fe[i] & 65535
     res = res.push(limb & 255)
-    b_hi = (limb / 256) & 255
+    b_hi = (limb >> 8) & 255
     res = res.push(b_hi)
     i = i + 1
   @end
@@ -555,7 +555,7 @@ import "utso/crypto/sha512"
       added = ed25519_point_add(res, curr)
       res = _ed25519_pt_cselect(res, added, low_b)
       curr = ed25519_point_double(curr)
-      limb = (limb / 2)
+      limb = (limb >> 1)
       bit = bit + 1
     @end
     i = i + 1

@@ -19,7 +19,7 @@ bootstrap:
 			chmod +x bin/fondic_stage1 && \
 			./bin/fondic_stage1 src/compiler/driver_cli.fd -O2 -o bin/fondic && \
 			chmod +x bin/fondic && \
-			rm -f bin/fondic_stage1; \
+			rm -f bin/fondic_stage1 || exit 1; \
 		elif [ -f src/boot/fondi-seed.b64 ]; then \
 			(base64 -d src/boot/fondi-seed.b64 > bin/fondic_seed 2>/dev/null || \
 			 base64 --decode src/boot/fondi-seed.b64 > bin/fondic_seed 2>/dev/null || \
@@ -27,7 +27,7 @@ bootstrap:
 			chmod +x bin/fondic_seed && \
 			./bin/fondic_seed src/compiler/driver_cli.fd -O2 -o bin/fondic && \
 			chmod +x bin/fondic && \
-			rm -f bin/fondic_seed; \
+			rm -f bin/fondic_seed || exit 1; \
 		fi; \
 		echo "[ok] compiler bootstrapped: bin/fondic"; \
 	fi

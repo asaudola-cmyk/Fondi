@@ -389,13 +389,104 @@ import "src/srota/pal_macos.fd"
   return 0
 @end
 
-@fn macho_patch_darwin_arm64_pie_ex(code_bytes, text_vmaddr, data_vmaddr, rodata_len, rw_data_off)
-  // WHY: Relocates Linux AArch64 ELF64 .rodata and 16B-aligned RW heap slots into Mach-O __DATA using
-  // TRUE Apple Silicon position-independent `ADRP Xd, page_delta; ADD Xd, Xd, #page_off; NOP; NOP`
-  // when text_vmaddr > 0, translates ALL Linux AArch64 syscalls (openat/close/read/write/lseek/
-  // mmap/munmap/exit/faccessat/unlinkat/getpid + AT_FDCWD -100->-2 + O_CREAT|O_TRUNC 577->1537 +
-  // MAP_ANON 34->0x1002) strictly near SVC #0 sites to Darwin XNU BSD ABI, and replaces unmapped
-  // Linux SVC #0 with MOVN X0,#77 (-ENOSYS)!
+@fn macho_darwin_arm64_wrap_idx(w)
+  // Maps Linux AArch64 MOVZ X8, #<linux_nr> -> Darwin libSystem GOT wrapper index (0..10), or -1.
+  @if w == 3531605768 return 0  @end // openat(56)     -> _openat
+  @if w == 3531605800 return 1  @end // close(57)      -> _close
+  @if w == 3531605960 return 2  @end // lseek(62)      -> _lseek
+  @if w == 3531605992 return 3  @end // read(63)       -> _read
+  @if w == 3531606024 return 4  @end // write(64)      -> _write
+  @if w == 3531606952 return 5  @end // exit(93)       -> _exit
+  @if w == 3531606984 return 5  @end // exit_group(94) -> _exit
+  @if w == 3531610856 return 6  @end // munmap(215)    -> _munmap
+  @if w == 3531611080 return 7  @end // mmap(222)      -> _mmap
+  @if w == 3531605512 return 8  @end // faccessat(48)  -> _faccessat
+  @if w == 3531605096 return 9  @end // unlinkat(35)   -> _unlinkat
+  @if w == 3531609480 return 10 @end // getpid(172)    -> _getpid
+  return -1
+@end
+
+@fn macho_arm64_stp_pre_sp(t1, t2)
+  return 2843738112 | (126 << 15) | ((t2 & 31) << 10) | (31 << 5) | (t1 & 31)
+@end
+
+@fn macho_arm64_ldp_post_sp(t1, t2)
+  return 2831155200 | (2 << 15) | ((t2 & 31) << 10) | (31 << 5) | (t1 & 31)
+@end
+
+@fn macho_arm64_build_stubs_and_wrappers(text_vmaddr, data_vmaddr, stubs_base_off, wrap_base_off)
+  // Emits 18 x 16B GOT stubs (ADRP X16 + LDR X16 + BR X16 + NOP) + 11 x 80B ABI-preserving wrappers (1168 bytes total)
+  out = []
+  si = 0
+  @while si < 18
+    stub_va = text_vmaddr + stubs_base_off + (si * 16)
+    got_va = data_vmaddr + (si * 8)
+    pc_page = stub_va - (stub_va % 4096)
+    tgt_page = got_va - (got_va % 4096)
+    p_delta = (tgt_page - pc_page) / 4096
+    @if p_delta < 0
+      p_delta = p_delta + 2097152
+    @end
+    w0 = 2415919104 | ((p_delta & 3) * 536870912) | (((p_delta / 4) & 524287) * 32) | 16
+    imm12 = ((got_va & 4095) / 8) & 4095
+    w1 = 4181721088 | (imm12 * 1024) | (16 * 32) | 16
+    out = macho_concat(out, macho_pack_u32_le(w0))
+    out = macho_concat(out, macho_pack_u32_le(w1))
+    out = macho_concat(out, macho_pack_u32_le(3592356352)) // BR X16
+    out = macho_concat(out, macho_pack_u32_le(3573751839)) // NOP
+    si = si + 1
+  @end
+
+  wrap_syms = [11, 3, 12, 1, 0, 10, 5, 4, 13, 14, 15]
+  wk = 0
+  @while wk < 11
+    sym_idx = wrap_syms[wk]
+    cur_wrap_off = wrap_base_off + (wk * 80)
+    stub_off = stubs_base_off + (sym_idx * 16)
+    bl_words = (stub_off - (cur_wrap_off + 36)) / 4
+    w_bl = 2483027968 | (bl_words & 67108863)
+
+    // Save X29,X30 + X1..X5,X9..X15 (7 pairs = 28 bytes)
+    out = macho_concat(out, macho_pack_u32_le(macho_arm64_stp_pre_sp(29, 30)))
+    out = macho_concat(out, macho_pack_u32_le(macho_arm64_stp_pre_sp(1, 2)))
+    out = macho_concat(out, macho_pack_u32_le(macho_arm64_stp_pre_sp(3, 4)))
+    out = macho_concat(out, macho_pack_u32_le(macho_arm64_stp_pre_sp(5, 9)))
+    out = macho_concat(out, macho_pack_u32_le(macho_arm64_stp_pre_sp(10, 11)))
+    out = macho_concat(out, macho_pack_u32_le(macho_arm64_stp_pre_sp(12, 13)))
+    out = macho_concat(out, macho_pack_u32_le(macho_arm64_stp_pre_sp(14, 15)))
+
+    // Darwin openat passes variadic mode on [sp]; call GOT stub cleanly at +36
+    @if wk == 0
+      out = macho_concat(out, macho_pack_u32_le(3506455551)) // SUB SP, SP, #16
+      out = macho_concat(out, macho_pack_u32_le(4177527779)) // STR X3, [SP]
+      out = macho_concat(out, macho_pack_u32_le(w_bl))       // BL stub
+      out = macho_concat(out, macho_pack_u32_le(2432713727)) // ADD SP, SP, #16
+    @else
+      out = macho_concat(out, macho_pack_u32_le(3573751839)) // NOP
+      out = macho_concat(out, macho_pack_u32_le(3573751839)) // NOP
+      out = macho_concat(out, macho_pack_u32_le(w_bl))       // BL stub
+      out = macho_concat(out, macho_pack_u32_le(3573751839)) // NOP
+    @end
+
+    // Restore caller-preserved registers & LR, preserve return value X0
+    out = macho_concat(out, macho_pack_u32_le(macho_arm64_ldp_post_sp(14, 15)))
+    out = macho_concat(out, macho_pack_u32_le(macho_arm64_ldp_post_sp(12, 13)))
+    out = macho_concat(out, macho_pack_u32_le(macho_arm64_ldp_post_sp(10, 11)))
+    out = macho_concat(out, macho_pack_u32_le(macho_arm64_ldp_post_sp(5, 9)))
+    out = macho_concat(out, macho_pack_u32_le(macho_arm64_ldp_post_sp(3, 4)))
+    out = macho_concat(out, macho_pack_u32_le(macho_arm64_ldp_post_sp(1, 2)))
+    out = macho_concat(out, macho_pack_u32_le(macho_arm64_ldp_post_sp(29, 30)))
+    out = macho_concat(out, macho_pack_u32_le(3596551104)) // RET
+    out = macho_concat(out, macho_pack_u32_le(3573751839)) // NOP (80B alignment)
+    wk = wk + 1
+  @end
+  return out
+@end
+
+@fn macho_patch_darwin_arm64_pie_got(code_bytes, text_vmaddr, data_vmaddr, rodata_len, ro_off, rw_data_off, wrap_base_off)
+  // WHY: Relocates Linux AArch64 ELF64 .rodata (shifted by ro_off past GOT) and RW heap slots into
+  // Mach-O __DATA using PIE ADRP+ADD, and lowers 100% of syscalls to libSystem.B.dylib GOT wrapper
+  // BL calls (0% inline SVC #0x80, 0% SVC #0)!
   n = code_bytes.len()
   @if n < 4 return code_bytes @end
   out = []
@@ -432,13 +523,12 @@ import "src/srota/pal_macos.fd"
       @if c3 == 0
         new_addr = 0
         @if addr >= linux_ro_base && addr < linux_ro_end
-          new_addr = data_vmaddr + (addr - linux_ro_base)
+          new_addr = data_vmaddr + ro_off + (addr - linux_ro_base)
         @elif addr >= linux_rw_base && addr < (linux_rw_base + 16777216)
           new_addr = data_vmaddr + rw_data_off + (addr - linux_rw_base)
         @end
         @if new_addr > 0
           @if text_vmaddr > 0
-            // True PIE ARM64: ADRP Xd, page_delta; ADD Xd, Xd, #page_off; NOP; NOP
             pc_va = text_vmaddr + idx
             pc_page = pc_va - (pc_va % 4096)
             tgt_page = new_addr - (new_addr % 4096)
@@ -476,26 +566,28 @@ import "src/srota/pal_macos.fd"
     idx = idx + 4
   @end
 
-  // 2. Rewrite Linux AArch64 syscalls -> Darwin Apple Silicon XNU BSD ABI (strictly scoped to SVC #0 sites!)
-  last_sys_mapped = 0
+  // 2. Replace Linux AArch64 SVC #0 with BL __darwin_wrap_<op> -> libSystem.B.dylib GOT stub (0% SVC #0x80!)
+  last_wrap_idx = 0 - 1
   idx = 0
   @while idx + 3 < n
     w = out[idx] + (out[idx + 1] * 256) + (out[idx + 2] * 65536) + (out[idx + 3] * 16777216)
     nw = w
-    // Detect MOVZ X8, #<imm> ONLY when an SVC #0 follows within 8 instructions
     @if ((w / 2097152) & 2047) == 1684 && (w & 31) == 8 && macho_arm64_has_svc_nearby(out, idx, n) == 1
-      mapped_w = macho_darwin_arm64_sys_word(w)
-      @if mapped_w != 0
-        nw = mapped_w
-        last_sys_mapped = 1
+      wi = macho_darwin_arm64_wrap_idx(w)
+      @if wi >= 0
+        last_wrap_idx = wi
+        @if wrap_base_off > 0
+          nw = 3573751839 // NOP (MOVZ X8 no longer needed for GOT wrapper BL)
+        @else
+          mapped_w = macho_darwin_arm64_sys_word(w)
+          @if mapped_w != 0 nw = mapped_w @end
+        @end
       @else
-        // Unmapped Linux syscall number in X8: neutralize & mark so following SVC #0 returns -ENOSYS!
         nw = 3573751839 // NOP
-        last_sys_mapped = 0
+        last_wrap_idx = 0 - 1
       @end
     @elif w == 4165011432 && macho_arm64_has_svc_nearby(out, idx, n) == 1
-      // LDR X8, [sp], #16 (raw Linux syscall(...) intrinsic): do not execute Linux nr under Darwin SVC #0x80
-      last_sys_mapped = 0
+      last_wrap_idx = 0 - 1
     @elif w == 2457865312 && macho_arm64_has_svc_nearby(out, idx, n) == 1
       nw = 2457862176 // MOVN X0, #99 (Linux AT_FDCWD=-100) -> MOVN X0, #1 (Darwin AT_FDCWD=-2)
     @elif w == 3531622434 && macho_arm64_has_svc_nearby(out, idx, n) == 1
@@ -503,13 +595,18 @@ import "src/srota/pal_macos.fd"
     @elif w == 3531605059 && macho_arm64_has_svc_nearby(out, idx, n) == 1
       nw = 3531735107 // MOVZ X3, #34 (Linux MAP_ANON|PRIVATE) -> MOVZ X3, #0x1002 (Darwin)
     @elif w == 3556769793
-      // SVC #0 -> SVC #0x80 ONLY if immediately preceded by a mapped Darwin syscall; else MOVN X0, #77 (-ENOSYS = -78)!
-      @if last_sys_mapped == 1
-        nw = 3556773889 // SVC #0x80
+      @if last_wrap_idx >= 0
+        @if wrap_base_off > 0
+          tgt_wrap_off = wrap_base_off + (last_wrap_idx * 80)
+          bl_rel_words = (tgt_wrap_off - idx) / 4
+          nw = 2483027968 | (bl_rel_words & 67108863) // BL __darwin_wrap_<op>
+        @else
+          nw = 3556773889 // legacy fallback
+        @end
       @else
         nw = 2457864608 // MOVN X0, #77 (-78 = -ENOSYS)
       @end
-      last_sys_mapped = 0
+      last_wrap_idx = 0 - 1
     @end
     @if nw != w
       pb = macho_pack_u32_le(nw)
@@ -521,6 +618,10 @@ import "src/srota/pal_macos.fd"
     idx = idx + 4
   @end
   return out
+@end
+
+@fn macho_patch_darwin_arm64_pie_ex(code_bytes, text_vmaddr, data_vmaddr, rodata_len, rw_data_off)
+  return macho_patch_darwin_arm64_pie_got(code_bytes, text_vmaddr, data_vmaddr, rodata_len, 0, rw_data_off, 0)
 @end
 
 @fn macho_patch_darwin_arm64_pie(code_bytes, text_vmaddr, data_vmaddr, rodata_len)
@@ -677,9 +778,27 @@ import "src/srota/pal_macos.fd"
   // Cmd 6: __DATA segment command with 2 sections (__data, __bss) = 72 + 80 + 80 = 232 bytes
   // Cmd 7: __LINKEDIT segment command = 72 bytes; Cmd 8: LC_CODE_SIGNATURE = 16 bytes
 
-  // Always emit __DATA with rodata + 16B alignment pad + 4096B RW runtime/mutable globals + __LINKEDIT (LC_CODE_SIGNATURE)
+  // Always emit __DATA: [GOT slots (144B on ARM64, chain_got=1)] + [rodata] + [16B pad] + [4096B RW runtime/mutable globals]
   ro_orig_len = data_bytes.len()
   full_data_bytes = []
+  use_chain_got = 0
+  ro_off = 0
+  stubs_base_off = 0
+  wrap_base_off = 0
+  stubs_total_len = 0
+  @if cputype == 16777228
+    use_chain_got = 1
+    cf_got_pre = srota_macos_build_chained_fixups(0, 0, cputype, 1)
+    full_data_bytes = macho_concat(full_data_bytes, cf_got_pre.mcf_got_slots_bytes)
+    full_data_bytes = macho_pad_to(full_data_bytes, 16)
+    ro_off = full_data_bytes.len()
+    @while (code_bytes.len() % 4) != 0
+      code_bytes = code_bytes.push(0)
+    @end
+    stubs_base_off = code_bytes.len()
+    wrap_base_off = stubs_base_off + 288
+    stubs_total_len = 1168
+  @end
   full_data_bytes = macho_concat(full_data_bytes, data_bytes)
   full_data_bytes = macho_pad_to(full_data_bytes, 16)
   rw_data_off = full_data_bytes.len()
@@ -707,7 +826,7 @@ import "src/srota/pal_macos.fd"
     text_offset = text_offset + (16 - rem16)
   @end
 
-  text_size = code_bytes.len()
+  text_size = code_bytes.len() + stubs_total_len
   text_vmaddr = 4294967296 + text_offset // 0x100000000 + text_offset
   entry_vaddr = text_vmaddr
 
@@ -719,7 +838,7 @@ import "src/srota/pal_macos.fd"
     text_vmsize = text_vmsize + (page_size - rem_page)
   @end
 
-  // 2. Configure __DATA Segment (rodata + 4096B RW runtime globals + bss)
+  // 2. Configure __DATA Segment (GOT slots + rodata + 4096B RW runtime globals + bss)
   data_offset = text_vmsize
   data_size = full_data_bytes.len()
   data_vmaddr = 4294967296 + text_vmsize
@@ -736,7 +855,7 @@ import "src/srota/pal_macos.fd"
 
   // 2b. Configure __LINKEDIT in strict dyld order using Srota libSystem.B.dylib Chained Fixups PAL:
   //     [chained_fixups (16B-aligned)] + [exports_trie 32B] + [symtab 16B] + [strtab 8B + 8B pad] + [CodeSignature]
-  cf_pal = srota_macos_build_chained_fixups(data_offset, 0, cputype, 0)
+  cf_pal = srota_macos_build_chained_fixups(data_offset, 0, cputype, use_chain_got)
   cf_blob = cf_pal.mcf_blob
   @while (cf_blob.len() % 16) != 0
     cf_blob = cf_blob.push(0)
@@ -766,7 +885,8 @@ import "src/srota/pal_macos.fd"
   @if cputype == 16777223
     code_bytes = macho_patch_darwin_code_pie_ex(code_bytes, text_vmaddr, data_vmaddr, ro_orig_len, rw_data_off, bss_size)
   @elif cputype == 16777228
-    code_bytes = macho_patch_darwin_arm64_pie_ex(code_bytes, text_vmaddr, data_vmaddr, ro_orig_len, rw_data_off)
+    code_bytes = macho_patch_darwin_arm64_pie_got(code_bytes, text_vmaddr, data_vmaddr, ro_orig_len, ro_off, rw_data_off, wrap_base_off)
+    code_bytes = macho_concat(code_bytes, macho_arm64_build_stubs_and_wrappers(text_vmaddr, data_vmaddr, stubs_base_off, wrap_base_off))
   @end
 
   // 3. Build Mach-O Header

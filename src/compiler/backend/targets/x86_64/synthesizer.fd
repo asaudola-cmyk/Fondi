@@ -362,8 +362,8 @@ fn x86_synth_compile_fn_def s toks pos_box
         fn_entry.fn_ret_type = mono_ret
     end
 
-    // ── Direct SSA CFG Replacement (--ssa-codegen): Bypass Token Re-Parser for Eligible Functions (i64, f64, str, structs, inter-fn calls) ──
-    if g_x86_ssa_codegen == 1 and s.synth_freestanding == 0 and s.synth_ssa_lower_res != 0 and s.synth_ssa_lower_res.slr_success == 1 and fn_tparams.len() == 0 and method_alias == "" and mono_name == "" and s.synth_pending_fn_naked == 0 and s.synth_pending_fn_interrupt == 0 and fn_has_opt == 0 and fn_var_p1 == 0
+    // ── Direct SSA CFG Replacement (--ssa-codegen): Bypass Token Re-Parser for Eligible Functions (i64, f64, str, structs, inter-fn calls, methods) ──
+    if g_x86_ssa_codegen == 1 and s.synth_freestanding == 0 and s.synth_ssa_lower_res != 0 and s.synth_ssa_lower_res.slr_success == 1 and fn_tparams.len() == 0 and mono_name == "" and s.synth_pending_fn_naked == 0 and s.synth_pending_fn_interrupt == 0 and fn_has_opt == 0 and fn_var_p1 == 0
         if 1 == 1
             slr = s.synth_ssa_lower_res
             ssa_match_i = 0 - 1
@@ -1088,6 +1088,17 @@ fn x86_synth_compile_program_opt_internal tokens opt_const_names opt_const_vals 
         if s.synth_freestanding == 1
             // Restore boot/UEFI (%rdi, %rsi) before invoking kmain / efi_main / main
             x86_synth_emit_bytes(s, [72, 139, 125, 208, 72, 139, 117, 200]) // mov rdi, [rbp-48]; mov rsi, [rbp-56]
+        else
+            m_fn_idx = x86_synth_find_fn_last_idx(s, main_name)
+            if m_fn_idx >= 0 and m_fn_idx < s.synth_functions.len()
+                m_fn_obj = s.synth_functions[m_fn_idx]
+                if m_fn_obj.fn_param_types != 0 and m_fn_obj.fn_param_types.len() >= 1 and m_fn_obj.fn_param_types[0] == "RootCap"
+                    if x86_synth_find_fn_last_idx(s, "__cmc_mint_root_cap") >= 0
+                        x86_synth_emit_call_helper(s, "__cmc_mint_root_cap")
+                        x86_synth_emit_bytes(s, [72, 137, 199]) // mov rdi, rax
+                    end
+                end
+            end
         end
         call_off = s.synth_code.len()
         x86_synth_emit_byte(s, 232)

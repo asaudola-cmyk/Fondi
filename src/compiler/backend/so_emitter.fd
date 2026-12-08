@@ -469,15 +469,15 @@ fn so_emit_shared_library code_bytes rodata_bytes exp_names exp_offs out_path
         push(elf, get(shdrs, ii))
         ii = ii + 1
 
-    // 9. Persist directly to disk via raw Linux syscalls
-    fd = syscall(2, out_path, 577, 493, 0, 0, 0) // O_WRONLY | O_CREAT | O_TRUNC (577), 0755 (493)
+    // 9. Persist directly to disk via PAL sys_* wrappers
+    fd = sys_open(out_path, 577, 493) // O_WRONLY | O_CREAT | O_TRUNC (577), 0755 (493)
     if fd < 0
         return 0 - 1
 
     written_total = len(elf)
-    buf = syscall(9, 0, written_total + 16, 3, 34, 0 - 1, 0)
+    buf = sys_mmap(0, written_total + 16, 3, 34, 0 - 1, 0)
     if buf <= 0
-        syscall(3, fd, 0, 0, 0, 0, 0)
+        sys_close(fd)
         return 0 - 2
 
     wi = 0
@@ -485,10 +485,10 @@ fn so_emit_shared_library code_bytes rodata_bytes exp_names exp_offs out_path
         sys_poke8(buf + wi, get(elf, wi))
         wi = wi + 1
 
-    syscall(1, fd, buf, written_total, 0, 0, 0)
-    syscall(3, fd, 0, 0, 0, 0, 0)
-    syscall(11, buf, written_total + 16, 0, 0, 0, 0)
-    syscall(90, out_path, 493, 0, 0, 0, 0) // sys_chmod 0755
+    sys_write(fd, buf, written_total)
+    sys_close(fd)
+    sys_munmap(buf, written_total + 16)
+    sys_chmod(out_path, 493) // sys_chmod 0755
 
     return written_total
 

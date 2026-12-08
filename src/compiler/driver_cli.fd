@@ -251,7 +251,7 @@ fn cli_execute_riscv_vm bin_path
     say "[rv64-vm] executing in built-in RISC-V 64 VM..."
     exit_code = riscv64_vm_run(vm, 100000)
     if len(vm.rv_captured_output) > 0
-        syscall(1, 1, vm.rv_captured_output, len(vm.rv_captured_output), 0, 0, 0)
+        sys_write(1, vm.rv_captured_output, len(vm.rv_captured_output))
     end
     say "[rv64-vm] halted: exit=" + str(exit_code) + ", instructions=" + str(vm.rv_pc / 4)
     riscv64_vm_free(vm)
@@ -480,6 +480,7 @@ fn main
     no_cache_mode = 0
     sim_seed_val = 0
     allow_ambient_bridge = 0
+    no_ambient_mode = 0
     emit_format = FORMAT_ELF()
     ai_opt_enabled = 0
     omni_mode = 0
@@ -621,6 +622,7 @@ fn main
             kavach_mode = 1
             strict_ownership_mode = 1
             strict_proof_mode = 1
+            no_ambient_mode = 1
         elif arg == "--kala-rev"
             debug_mode = 1
         elif arg == "--proof"
@@ -690,6 +692,12 @@ fn main
     end
     if fuzz_cov_mode != 0
         mode_flags = mode_flags + 4096
+    end
+    if no_ambient_mode != 0
+        mode_flags = mode_flags + 8192
+    end
+    if allow_ambient_bridge != 0
+        mode_flags = mode_flags + 16384
     end
     compiler_driver_set_base_vaddr(base_vaddr_val)
     compiler_driver_set_entry_sym(entry_sym_val)

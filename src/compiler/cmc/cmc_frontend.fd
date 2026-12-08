@@ -1147,6 +1147,30 @@ fn cmc_shannon_swar_runtime
     s = s + "    if __per_w < 1 __per_w = 1 end\n"
     s = s + "    __mask = (1 << bits) - 1\n"
     s = s + "    __sum = 0\n    __rem = count\n    __wi = 0\n    __wn = len(packed_words)\n"
+    s = s + "    if bits == 8\n"
+    s = s + "        // True bit-parallel 8-lane SWAR tree reduction (0 inner loop for full 64-bit words)\n"
+    s = s + "        while __wi < __wn and __rem >= 8\n"
+    s = s + "            __w = get(packed_words, __wi)\n"
+    s = s + "            __even = __w & 71777214294589695\n"
+    s = s + "            __odd = (__w >> 8) & 71777214294589695\n"
+    s = s + "            __p16 = __even + __odd\n"
+    s = s + "            __p32 = (__p16 & 281470681808895) + ((__p16 >> 16) & 281470681808895)\n"
+    s = s + "            __wsum = (__p32 + (__p32 >> 32)) & 65535\n"
+    s = s + "            __sum = __sum + __wsum + (8 * lo)\n"
+    s = s + "            __rem = __rem - 8\n"
+    s = s + "            __wi = __wi + 1\n"
+    s = s + "        end\n"
+    s = s + "    elif bits == 16\n"
+    s = s + "        // True bit-parallel 4-lane SWAR tree reduction\n"
+    s = s + "        while __wi < __wn and __rem >= 4\n"
+    s = s + "            __w = get(packed_words, __wi)\n"
+    s = s + "            __p32 = (__w & 281470681808895) + ((__w >> 16) & 281470681808895)\n"
+    s = s + "            __wsum = (__p32 + (__p32 >> 32)) & 4294967295\n"
+    s = s + "            __sum = __sum + __wsum + (4 * lo)\n"
+    s = s + "            __rem = __rem - 4\n"
+    s = s + "            __wi = __wi + 1\n"
+    s = s + "        end\n"
+    s = s + "    end\n"
     s = s + "    while __wi < __wn and __rem > 0\n"
     s = s + "        __w = get(packed_words, __wi)\n"
     s = s + "        __lane = 0\n"
@@ -1254,6 +1278,13 @@ fn cmc_runtime_rootcap_helpers
     s = s + "    if cap == 0 or cap.perms == 0 or len(cap.net_host) == 0 or len(host) == 0 return 0 end\n"
     s = s + "    if cap.net_host == \"*\" or cap.net_host == host return 1 end\n"
     s = s + "    return 0\nend\n"
+    s = s + "fn __cmc_mint_root_cap() -> RootCap\n"
+    s = s + "    __c = RootCap()\n"
+    s = s + "    __c.cap_id = cpu_rdtsc_fenced() | 1\n"
+    s = s + "    __c.fs_root = \"/\"\n"
+    s = s + "    __c.net_host = \"*\"\n"
+    s = s + "    __c.perms = 7\n"
+    s = s + "    return __c\nend\n"
     return s
 end
 
@@ -1431,10 +1462,21 @@ fn cmc_preprocess_source src
     end
 
     pending_budget_markers = list()
+    should_emit_rootcap = 0
+    if need_rootcap == 1 and cmc_contains(src, "fn root_cap_new") == 0 and cmc_contains(src, "struct RootCap") == 0
+        should_emit_rootcap = 1
+    end
+    rootcap_emitted = 0
     li = 0
     while li < nlines
         raw = get(lines, li)
         t = cmc_trim(raw)
+        if rootcap_emitted == 0 and should_emit_rootcap == 1 and cmc_starts_at(t, "#![") == 0
+            // WHY: Emit struct RootCap before user functions (preserving #![...]) so both
+            // SSA and legacy prescan resolve field slots regardless of member access order.
+            buf_write_str(out_b, cmc_runtime_rootcap_helpers())
+            rootcap_emitted = 1
+        end
 
         // 1. Standalone `budget [...]` line
         if cmc_starts_at(t, "budget") == 1 and cmc_contains(t, "[") == 1 and cmc_contains(t, "]") == 1
@@ -1496,6 +1538,47 @@ fn cmc_preprocess_source src
                 d_src = d_src + "        __acc = __acc + (get(delta_weights, __i) * get(delta_vals, __i))\n"
                 d_src = d_src + "        __i = __i + 1\n    end\n    return __acc\nend\n"
                 buf_write_str(out_b, d_src)
+                // Synthesize AST-analyzed O(|Delta X|) *_delta_step with Leibniz rule / linear increments
+                rp = cmc_find_sub(rest, ")", lp + 1)
+                if rp > lp
+                    p_raw = str_sub(rest, lp + 1, rp)
+                    pp = cmc_parse_param_list(p_raw)
+                    dp_names = get(pp, 0)
+                    ret_expr_d = ""
+                    rbi = 0
+                    while rbi < len(b_lines)
+                        bt_l = cmc_trim(get(b_lines, rbi))
+                        if cmc_starts_at(bt_l, "return ") == 1
+                            ret_expr_d = cmc_trim(str_sub(bt_l, 7, len(bt_l)))
+                            break
+                        end
+                        rbi = rbi + 1
+                    end
+                    if len(dp_names) == 2 and len(ret_expr_d) > 0
+                        p0 = get(dp_names, 0)
+                        p1 = get(dp_names, 1)
+                        lex_d = cmc_lex_expr(ret_expr_d)
+                        toks_d = get(lex_d, 0)
+                        sig_d = "fn " + fn_nm + "_delta_step(prev_val: i64, " + p0 + "_old: i64, " + p1 + "_old: i64, d_" + p0 + ": i64, d_" + p1 + ": i64) -> i64\n"
+                        if len(toks_d) == 3 and get(toks_d, 1) == "*" and ((get(toks_d, 0) == p0 and get(toks_d, 2) == p1) or (get(toks_d, 0) == p1 and get(toks_d, 2) == p0))
+                            buf_write_str(out_b, sig_d + "    return cmc_delta_join_eval(prev_val, d_" + p0 + ", d_" + p1 + ", " + p0 + "_old, " + p1 + "_old)\nend\n")
+                        elif len(toks_d) == 3 and get(toks_d, 1) == "-"
+                            buf_write_str(out_b, sig_d + "    return prev_val + d_" + p0 + " - d_" + p1 + "\nend\n")
+                        else
+                            buf_write_str(out_b, sig_d + "    return prev_val + (" + fn_nm + "(" + p0 + "_old + d_" + p0 + ", " + p1 + "_old + d_" + p1 + ") - " + fn_nm + "(" + p0 + "_old, " + p1 + "_old))\nend\n")
+                        end
+                    elif len(dp_names) == 1 and len(ret_expr_d) > 0
+                        p0 = get(dp_names, 0)
+                        lex_d1 = cmc_lex_expr(ret_expr_d)
+                        toks_d1 = get(lex_d1, 0)
+                        sig_d1 = "fn " + fn_nm + "_delta_step(prev_val: i64, " + p0 + "_old: i64, d_" + p0 + ": i64) -> i64\n"
+                        if len(toks_d1) == 3 and get(toks_d1, 1) == "*" and get(toks_d1, 0) == p0 and get(toks_d1, 2) == p0
+                            buf_write_str(out_b, sig_d1 + "    return prev_val + (2 * " + p0 + "_old * d_" + p0 + ") + (d_" + p0 + " * d_" + p0 + ")\nend\n")
+                        else
+                            buf_write_str(out_b, sig_d1 + "    return prev_val + (" + fn_nm + "(" + p0 + "_old + d_" + p0 + ") - " + fn_nm + "(" + p0 + "_old))\nend\n")
+                        end
+                    end
+                end
             end
             li = next_li
             continue
@@ -1720,7 +1803,7 @@ fn cmc_preprocess_source src
     if need_handle == 1 and cmc_contains(src, "fn handle_pack") == 0
         buf_write_str(out_b, cmc_runtime_handle_helpers())
     end
-    if need_rootcap == 1 and cmc_contains(src, "fn root_cap_new") == 0 and cmc_contains(src, "struct RootCap") == 0
+    if rootcap_emitted == 0 and should_emit_rootcap == 1
         buf_write_str(out_b, cmc_runtime_rootcap_helpers())
     end
 

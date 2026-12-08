@@ -1062,3 +1062,278 @@ fn rvsdg_Aegraph_optimize fn_obj target_arch
 
     return hits
 end
+
+//── 4. Wave 12 Five RVSDG-CMC Domain Optimization Passes ───────────────────────
+
+fn rvsdg_cmc_is_int_const v
+    // WHY: ae_is_int_val() only checks vtype; non-constant SSA values also have
+    // const_val == 0, so algebraic constant folding must verify VAL_KIND_CONST.
+    if v != 0 and v.val_kind == VAL_KIND_CONST and ae_is_int_val(v) == 1
+        return 1
+    end
+    return 0
+end
+
+fn rvsdg_cmc_compact_dead fn_obj
+    // WHY: ir_verify_function checks every instruction remaining in bb.instructions,
+    // so dead instructions whose operand uses were removed must be compacted out.
+    if fn_obj == 0 return 0 end
+    bi = 0
+    while bi < len(fn_obj.blocks)
+        bb = get(fn_obj.blocks, bi)
+        if bb != 0
+            has_dead = 0
+            ii = 0
+            while ii < len(bb.instructions)
+                inst = get(bb.instructions, ii)
+                if inst != 0 and inst.is_dead != 0
+                    has_dead = 1
+                    break
+                end
+                ii = ii + 1
+            end
+            if has_dead == 1
+                kept = list()
+                ii = 0
+                while ii < len(bb.instructions)
+                    inst = get(bb.instructions, ii)
+                    if inst == 0 or inst.is_dead == 0
+                        push(kept, inst)
+                    end
+                    ii = ii + 1
+                end
+                bb.instructions = kept
+            end
+        end
+        bi = bi + 1
+    end
+    return 1
+end
+
+fn rvsdg_cmc_region_escape_elide fn_obj
+    // Pass 1 (Region Escape Elision): Eliminates unused OP_STRUCT_NEW and marks
+    // strictly field-read non-escaping region allocations for stack-slot elision.
+    if fn_obj == 0 return 0 end
+    hits = 0
+    bi = 0
+    while bi < len(fn_obj.blocks)
+        bb = get(fn_obj.blocks, bi)
+        ii = 0
+        while ii < len(bb.instructions)
+            inst = get(bb.instructions, ii)
+            if inst != 0 and inst.is_dead == 0 and inst.op == OP_STRUCT_NEW and inst.result != 0
+                if len(inst.result.uses) == 0
+                    ssa_instr_remove_from_operands_use_lists(inst)
+                    inst.is_dead = 1
+                    hits = hits + 1
+                elif inst.extra_str != "stack_elide"
+                    esc = 0
+                    ui = 0
+                    while ui < len(inst.result.uses)
+                        u = get(inst.result.uses, ui)
+                        if u != 0 and u.is_dead == 0 and u.op != OP_FIELD_LOAD
+                            esc = 1
+                            break
+                        end
+                        ui = ui + 1
+                    end
+                    if esc == 0
+                        inst.extra_str = "stack_elide"
+                        hits = hits + 1
+                    end
+                end
+            end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+    return hits
+end
+
+fn rvsdg_cmc_reversible_fusion fn_obj
+    // Pass 2 (Landauer Reversible Fusion): Cancels adjacent involutions `(x ^ k) ^ k`,
+    // `(x + k) - k`, and `(x - k) + k` in O(N) over SSA def-use chains.
+    if fn_obj == 0 return 0 end
+    hits = 0
+    bi = 0
+    while bi < len(fn_obj.blocks)
+        bb = get(fn_obj.blocks, bi)
+        ii = 0
+        while ii < len(bb.instructions)
+            inst = get(bb.instructions, ii)
+            if inst != 0 and inst.is_dead == 0 and inst.result != 0 and len(inst.operands) == 2
+                op = inst.op
+                if op == OP_XOR or op == OP_ADD or op == OP_SUB
+                    lhs = get(inst.operands, 0)
+                    rhs = get(inst.operands, 1)
+                    if lhs != 0 and rhs != 0 and rvsdg_cmc_is_int_const(rhs) == 1 and lhs.def_inst != 0
+                        d = lhs.def_inst
+                        if d.is_dead == 0 and len(d.operands) == 2
+                            d_rhs = get(d.operands, 1)
+                            if d_rhs != 0 and rvsdg_cmc_is_int_const(d_rhs) == 1 and d_rhs.const_val == rhs.const_val
+                                is_inv_pair = 0
+                                if op == OP_XOR and d.op == OP_XOR is_inv_pair = 1 end
+                                if op == OP_SUB and d.op == OP_ADD is_inv_pair = 1 end
+                                if op == OP_ADD and d.op == OP_SUB is_inv_pair = 1 end
+                                x_val = get(d.operands, 0)
+                                if is_inv_pair == 1 and x_val != 0 and x_val != inst.result
+                                    if x_val.val_kind == VAL_KIND_CONST or x_val.vtype == inst.result.vtype or x_val.vtype == "" or inst.result.vtype == ""
+                                        ssa_value_replace_all_uses_with(inst.result, x_val)
+                                        ssa_instr_remove_from_operands_use_lists(inst)
+                                        inst.is_dead = 1
+                                        hits = hits + 1
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+    return hits
+end
+
+fn rvsdg_cmc_lattice_monotone_dce fn_obj
+    // Pass 3 (Lattice Monotone Idempotence): Eliminates `x | x` and `x & x` self-joins.
+    if fn_obj == 0 return 0 end
+    hits = 0
+    bi = 0
+    while bi < len(fn_obj.blocks)
+        bb = get(fn_obj.blocks, bi)
+        ii = 0
+        while ii < len(bb.instructions)
+            inst = get(bb.instructions, ii)
+            if inst != 0 and inst.is_dead == 0 and inst.result != 0 and len(inst.operands) == 2
+                if inst.op == OP_OR or inst.op == OP_AND
+                    a = get(inst.operands, 0)
+                    b = get(inst.operands, 1)
+                    if a != 0 and b != 0 and a == b and a != inst.result
+                        ssa_value_replace_all_uses_with(inst.result, a)
+                        ssa_instr_remove_from_operands_use_lists(inst)
+                        inst.is_dead = 1
+                        hits = hits + 1
+                    end
+                end
+            end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+    return hits
+end
+
+fn rvsdg_cmc_entropy_bitwidth_narrow fn_obj
+    // Pass 4 (Shannon Entropy Bitwidth Narrowing): Fuses `(x & M1) & M2 -> x & (M1 & M2)`
+    // and eliminates redundant outer masks when `(M1 & M2) == M1`.
+    if fn_obj == 0 return 0 end
+    hits = 0
+    bi = 0
+    while bi < len(fn_obj.blocks)
+        bb = get(fn_obj.blocks, bi)
+        ii = 0
+        while ii < len(bb.instructions)
+            inst = get(bb.instructions, ii)
+            if inst != 0 and inst.is_dead == 0 and inst.result != 0 and inst.op == OP_AND and len(inst.operands) == 2
+                src = get(inst.operands, 0)
+                m2v = get(inst.operands, 1)
+                if src != 0 and m2v != 0 and rvsdg_cmc_is_int_const(m2v) == 1 and src.def_inst != 0
+                    d = src.def_inst
+                    if d.is_dead == 0 and d.op == OP_AND and len(d.operands) == 2
+                        m1v = get(d.operands, 1)
+                        x_v = get(d.operands, 0)
+                        if m1v != 0 and x_v != 0 and rvsdg_cmc_is_int_const(m1v) == 1
+                            comb = m1v.const_val & m2v.const_val
+                            if comb == m1v.const_val and src != inst.result
+                                ssa_value_replace_all_uses_with(inst.result, src)
+                                ssa_instr_remove_from_operands_use_lists(inst)
+                                inst.is_dead = 1
+                                hits = hits + 1
+                            elif comb != m2v.const_val and comb >= 0
+                                new_m = ssa_value_new_const(comb, "i64_int")
+                                ssa_value_remove_use(src, inst)
+                                ssa_value_remove_use(m2v, inst)
+                                list_set(inst.operands, 0, x_v)
+                                list_set(inst.operands, 1, new_m)
+                                ssa_value_add_use(x_v, inst)
+                                ssa_value_add_use(new_m, inst)
+                                hits = hits + 1
+                            end
+                        end
+                    end
+                end
+            end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+    return hits
+end
+
+fn rvsdg_cmc_str_contains hay needle
+    // WHY: Self-contained substring search so rvsdg_ir.fd never depends on cmc_frontend.fd.
+    lh = len(hay)
+    ln = len(needle)
+    if ln == 0 return 1 end
+    if lh < ln return 0 end
+    si = 0
+    while si <= lh - ln
+        if str_sub(hay, si, si + ln) == needle
+            return 1
+        end
+        si = si + 1
+    end
+    return 0
+end
+
+fn rvsdg_cmc_ct_barrier_verify fn_obj
+    // Pass 5 (Constant-Time Barrier Verification): Audits CT-marked functions for
+    // variable-latency OP_DIV/OP_MOD instructions outside constant shift/mask paths.
+    if fn_obj == 0 return 1 end
+    nm = fn_obj.name
+    is_ct = 0
+    if len(nm) >= 3 and str_sub(nm, 0, 3) == "ct_"
+        is_ct = 1
+    elif rvsdg_cmc_str_contains(nm, "_ct") == 1
+        is_ct = 1
+    end
+    if is_ct == 0 return 0 end
+    bi = 0
+    while bi < len(fn_obj.blocks)
+        bb = get(fn_obj.blocks, bi)
+        ii = 0
+        while ii < len(bb.instructions)
+            inst = get(bb.instructions, ii)
+            if inst != 0 and inst.is_dead == 0 and (inst.op == OP_DIV or inst.op == OP_MOD)
+                if len(inst.operands) >= 2 and rvsdg_cmc_is_int_const(get(inst.operands, 1)) == 1
+                    dv = get(inst.operands, 1).const_val
+                    if dv > 0 and (dv & (dv - 1)) == 0
+                        ii = ii + 1
+                        continue
+                    end
+                end
+                return 0
+            end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+    return 1
+end
+
+fn rvsdg_cmc_run_all_passes fn_obj target_arch
+    // WHY: Executes all 5 Wave 12 RVSDG-CMC passes in fixed canonical order.
+    if fn_obj == 0 return 0 end
+    h1 = rvsdg_cmc_region_escape_elide(fn_obj)
+    h2 = rvsdg_cmc_reversible_fusion(fn_obj)
+    h3 = rvsdg_cmc_lattice_monotone_dce(fn_obj)
+    h4 = rvsdg_cmc_entropy_bitwidth_narrow(fn_obj)
+    _ct_ok = rvsdg_cmc_ct_barrier_verify(fn_obj)
+    total = h1 + h2 + h3 + h4
+    if total > 0
+        rvsdg_cmc_compact_dead(fn_obj)
+    end
+    return total
+end

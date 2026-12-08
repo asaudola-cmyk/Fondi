@@ -719,11 +719,11 @@ import "src/srota/pal_windows.fd"
   return lo + (hi * 4294967296)
 @end
 
-@fn pe_patch_win64_code(code_bytes, image_base, rdata_rva, rdata_vsize, data_rva)
-  // WHY: Relocates ALL Linux ELF64 virtual addresses (.rodata and W^X RW runtime globals)
+@fn pe_patch_win64_code_ex(code_bytes, image_base, rdata_rva, rdata_vsize, data_rva, data_vsize)
+  // WHY: Relocates ALL Linux ELF64 virtual addresses (.rodata and full W^X RW runtime globals/@bss)
   // to Windows PE32+ addresses (image_base + rdata_rva / data_rva) and eliminates 100% of
   // Linux `syscall` (0F 05) and `hlt` (F4) instructions by lowering them to native Win64 ABI
-  // calls into KERNEL32.dll!GetStdHandle, WriteFile, VirtualAlloc, and ExitProcess.
+  // calls into KERNEL32.dll and WS2_32.dll.
   n = code_bytes.len()
   @if n == 0 return code_bytes @end
   out = []
@@ -742,7 +742,11 @@ import "src/srota/pal_windows.fd"
     pad_bytes = 4096 - rem_page
   @end
   linux_rw_base = 1073741824 + text_ro_end + pad_bytes
-  linux_rw_end = linux_rw_base + 4096
+  rw_span = data_vsize
+  @if rw_span < 4096
+    rw_span = 4096
+  @end
+  linux_rw_end = linux_rw_base + rw_span
 
   win_ro_base = image_base + rdata_rva
   win_rw_base = image_base + data_rva
@@ -1064,7 +1068,11 @@ import "src/srota/pal_windows.fd"
   return rvas
 @end
 
-@fn pe_emit_executable(code_bytes, rdata_bytes, data_bytes, bss_size, is_gui, output_path)
+@fn pe_patch_win64_code(code_bytes, image_base, rdata_rva, rdata_vsize, data_rva)
+  return pe_patch_win64_code_ex(code_bytes, image_base, rdata_rva, rdata_vsize, data_rva, 4096)
+@end
+
+@fn pe_emit_executable_ex(code_bytes, rdata_bytes, data_bytes, bss_size, is_gui, output_path, extra_fn_begins, extra_fn_ends)
   // WHY: Assembles a complete Windows 64-bit console or GUI executable (.exe)
   // with standalone native dynamic linking to KERNEL32.DLL (ExitProcess, GetStdHandle, WriteFile)
   // via bit-perfect Import Directory, Import Address Table (IAT), High-Entropy ASLR (0x0160),
@@ -1138,7 +1146,7 @@ import "src/srota/pal_windows.fd"
 
   // 3. Build Windows x64 entry bootstrap stub, relocate user code, & emit .reloc section
   start_stub = pe_build_start_stub_with_data_ex(0, idata_info.pi_exit_process_iat_rva, idata_info.pi_ws2_iat_rva, text_rva, image_base + data_rva)
-  patched_user_code = pe_patch_win64_code(user_code, image_base, rdata_rva, rdata_vsize, data_rva)
+  patched_user_code = pe_patch_win64_code_ex(user_code, image_base, rdata_rva, rdata_vsize, data_rva, data_vsize)
   fixup_rvas = pe_collect_text_reloc_rvas(start_stub, patched_user_code, text_rva, image_base, rdata_rva, rdata_vsize, data_rva, data_vsize)
   reloc_bytes = srota_win64_emit_reloc_blocks(fixup_rvas, text_rva)
 
@@ -1153,10 +1161,55 @@ import "src/srota/pal_windows.fd"
   // Section 6: .pdata (Win64 SEH RUNTIME_FUNCTION table) & Section 7: .xdata (UNWIND_INFO)
   pdata_rva = next_rva
   pdata_raw_ptr = next_ptr
-  fn_begins = [text_rva, text_rva + stub_len]
-  fn_ends = [text_rva + stub_len, text_rva + text_vsize]
-  fn_prologs = [4, 4]
-  fn_frames = [32, 32]
+  fn_begins = [text_rva]
+  fn_ends = [text_rva + stub_len]
+  fn_prologs = [4]
+  fn_frames = [32]
+  @if extra_fn_begins != 0 && extra_fn_ends != 0 && extra_fn_begins.len() > 0 && extra_fn_begins.len() == extra_fn_ends.len()
+    // Sort and validate per-function SEH RUNTIME_FUNCTION intervals (non-overlapping, ascending BeginAddress)
+    ef_n = extra_fn_begins.len()
+    ef_ord = []
+    efi = 0
+    @while efi < ef_n
+      b_v = extra_fn_begins[efi]
+      e_v = extra_fn_ends[efi]
+      @if b_v >= 0 && e_v > b_v && (stub_len + e_v) <= text_vsize
+        ef_ord = ef_ord.push([text_rva + stub_len + b_v, text_rva + stub_len + e_v])
+      @end
+      efi = efi + 1
+    @end
+    // Insertion sort by BeginAddress
+    si_p = 1
+    @while si_p < ef_ord.len()
+      cur_p = ef_ord[si_p]
+      j_p = si_p - 1
+      @while j_p >= 0 && ef_ord[j_p][0] > cur_p[0]
+        list_set(ef_ord, j_p + 1, ef_ord[j_p])
+        j_p = j_p - 1
+      @end
+      list_set(ef_ord, j_p + 1, cur_p)
+      si_p = si_p + 1
+    @end
+    prev_end_p = text_rva + stub_len
+    ei_p = 0
+    @while ei_p < ef_ord.len()
+      pr_p = ef_ord[ei_p]
+      @if pr_p[0] >= prev_end_p && pr_p[1] > pr_p[0]
+        fn_begins = fn_begins.push(pr_p[0])
+        fn_ends = fn_ends.push(pr_p[1])
+        fn_prologs = fn_prologs.push(4)
+        fn_frames = fn_frames.push(32)
+        prev_end_p = pr_p[1]
+      @end
+      ei_p = ei_p + 1
+    @end
+  @end
+  @if fn_begins.len() == 1
+    fn_begins = fn_begins.push(text_rva + stub_len)
+    fn_ends = fn_ends.push(text_rva + text_vsize)
+    fn_prologs = fn_prologs.push(4)
+    fn_frames = fn_frames.push(32)
+  @end
   // Reserve 1 page aligned RVA for .pdata before .xdata starts
   xdata_rva = pdata_rva + sect_align
   seh_sec = srota_win64_build_pdata_xdata(fn_begins, fn_ends, fn_prologs, fn_frames, xdata_rva)
@@ -1340,6 +1393,10 @@ import "src/srota/pal_windows.fd"
   res.pe_error_msg = ""
   res.pe_bytes = binary
   return res
+@end
+
+@fn pe_emit_executable(code_bytes, rdata_bytes, data_bytes, bss_size, is_gui, output_path)
+  return pe_emit_executable_ex(code_bytes, rdata_bytes, data_bytes, bss_size, is_gui, output_path, [], [])
 @end
 
 @fn emit_pe_64_executable(output_path, machine_code_bytes)

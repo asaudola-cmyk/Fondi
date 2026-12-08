@@ -624,9 +624,114 @@ fn linear_scan_compute_intervals fn_obj
     live_interval_mark_calls(intervals, call_positions)
     return [intervals, call_positions]
 
+fn linear_scan_compute_vec_intervals fn_obj
+    // WHY: Builds separate live intervals for SIMD v4i64/v4f64 virtual registers alongside call sites.
+    v_ivs = list()
+    v_map = dict()
+    v_calls = list()
+    if fn_obj == 0 return [v_ivs, v_calls] end
+    pos = 1
+    bi = 0
+    while bi < fn_obj.blocks.len()
+        bb = fn_obj.blocks[bi]
+        ii = 0
+        while ii < bb.instructions.len()
+            inst = bb.instructions[ii]
+            if inst.is_dead == 0
+                iop = inst.op
+                if iop == 19 or iop == OP_CALL or iop == OP_SYSCALL or iop == OP_ADD_DYN or iop == OP_CMP_DYN or iop == OP_STRUCT_NEW
+                    push(v_calls, pos)
+                end
+                oi = 0
+                while oi < inst.operands.len()
+                    opnd = inst.operands[oi]
+                    if opnd != 0 and (opnd.vtype == "v4i64" or opnd.vtype == "v4f64")
+                        live_interval_record_use_fast(v_ivs, v_map, opnd.id, pos)
+                    end
+                    oi = oi + 1
+                end
+                if inst.result != 0 and (inst.result.vtype == "v4i64" or inst.result.vtype == "v4f64")
+                    live_interval_record_def_fast(v_ivs, v_map, inst.result.id, pos, 0)
+                end
+                pos = pos + 1
+            end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+    // Extend vector intervals across loop backedges safely: span full CFG uses/calls if multiple blocks
+    if fn_obj.blocks.len() > 1 and v_ivs.len() > 0
+        // Compute block linear spans to conservatively cover any loop-carried vector phi/header use
+        n_b = fn_obj.blocks.len()
+        vi_p = 0
+        pos_b = 1
+        b_st = list()
+        b_en = list()
+        b_idx = dict()
+        bi2 = 0
+        while bi2 < n_b
+            b_idx[fn_obj.blocks[bi2].label] = bi2
+            push(b_st, pos_b)
+            ii2 = 0
+            while ii2 < fn_obj.blocks[bi2].instructions.len()
+                if fn_obj.blocks[bi2].instructions[ii2].is_dead == 0
+                    pos_b = pos_b + 1
+                end
+                ii2 = ii2 + 1
+            end
+            push(b_en, pos_b)
+            bi2 = bi2 + 1
+        end
+        // For every backward jump/branch target B_t from B_f, extend any vreg def/used in [B_t, B_f] through b_en[B_f]
+        bi3 = 0
+        while bi3 < n_b
+            bb3 = fn_obj.blocks[bi3]
+            term3 = 0
+            if bb3.instructions.len() > 0
+                term3 = bb3.instructions[bb3.instructions.len() - 1]
+            end
+            if term3 != 0 and term3.is_dead == 0 and (term3.op == OP_JMP or term3.op == OP_BR)
+                tgts = list()
+                if term3.op == OP_JMP and len(term3.extra_str) > 0
+                    push(tgts, term3.extra_str)
+                elif term3.extra_list != 0
+                    ti3 = 0
+                    while ti3 < term3.extra_list.len()
+                        push(tgts, term3.extra_list[ti3])
+                        ti3 = ti3 + 1
+                    end
+                end
+                ti4 = 0
+                while ti4 < tgts.len()
+                    tlbl = tgts[ti4]
+                    if has_key(b_idx, tlbl) == 1
+                        t_bi = b_idx[tlbl]
+                        if t_bi <= bi3
+                            lp_s = b_st[t_bi]
+                            lp_e = b_en[bi3]
+                            uvi = 0
+                            while uvi < v_ivs.len()
+                                uv = v_ivs[uvi]
+                                if uv.end_pos >= lp_s and uv.start_pos <= lp_e
+                                    if lp_s < uv.start_pos uv.start_pos = lp_s end
+                                    if lp_e > uv.end_pos uv.end_pos = lp_e end
+                                end
+                                uvi = uvi + 1
+                            end
+                        end
+                    end
+                    ti4 = ti4 + 1
+                end
+            end
+            bi3 = bi3 + 1
+        end
+    end
+    live_interval_mark_calls(v_ivs, v_calls)
+    return [v_ivs, v_calls]
+
 fn linear_scan_allocate_function fn_obj caller_regs callee_regs word_size
     // WHY: Performs full live-range analysis and Poletto-Sarkar linear scan allocation
-    // over all basic blocks and instructions of an SSA IRFunction.
+    // over all basic blocks and instructions of an SSA IRFunction (including YMM vector pools).
     if fn_obj == 0
         res = LinearScanResult()
         res.intervals = list()
@@ -641,8 +746,23 @@ fn linear_scan_allocate_function fn_obj caller_regs callee_regs word_size
     // 4. Sort intervals by start position for deterministic single-pass allocation
     sorted = live_interval_sort_by_start(intervals)
 
-    // 5. Execute Linear Scan allocation algorithm
-    return linear_scan_allocate(sorted, caller_regs, callee_regs, word_size)
+    // 5. Execute Linear Scan allocation algorithm for GPRs
+    gpr_res = linear_scan_allocate(sorted, caller_regs, callee_regs, word_size)
+
+    // 6. Allocate AVX2 YMM vector registers {ymm2..ymm13} (102..113) when function has vector IR
+    v_comp = linear_scan_compute_vec_intervals(fn_obj)
+    v_ivs = v_comp[0]
+    if v_ivs.len() > 0
+        ymm_pool = [102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113]
+        v_sorted = live_interval_sort_by_start(v_ivs)
+        v_res = linear_scan_allocate(v_sorted, ymm_pool, list(), 32)
+        vi_a = 0
+        while vi_a < v_res.intervals.len()
+            push(gpr_res.intervals, v_res.intervals[vi_a])
+            vi_a = vi_a + 1
+        end
+    end
+    return gpr_res
 
 //── 4. Verification Self-Test ────────────────────────────────────────────────
 

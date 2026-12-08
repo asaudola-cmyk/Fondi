@@ -16,6 +16,8 @@
 //     on both Linux and QEMU bare-metal kernels!
 //==============================================================================
 
+import "utso/syscalls"
+
 struct ObjWriteResult
     ow_success
     ow_file_size
@@ -873,16 +875,16 @@ fn lpo_link_elf64_objects obj_paths output_path entry_sym base_vaddr
     end
     if entry_off > 0
         // Patch e_entry at ELF64 header offset +24 directly on disk
-        fd_p = syscall(2, output_path, 2, 0, 0, 0, 0) // O_RDWR
+        fd_p = sys_open(output_path, 2, 0) // O_RDWR
         if fd_p >= 0
-            syscall(8, fd_p, 24, 0, 0, 0, 0) // lseek 24
-            ebuf = syscall(9, 0, 16, 3, 34, 0 - 1, 0)
+            sys_lseek(fd_p, 24, 0) // lseek 24
+            ebuf = sys_mmap(0, 16, 3, 34, 0 - 1, 0)
             if ebuf > 0
                 mem_write(ebuf, 0, eff_base + 304 + entry_off)
-                syscall(1, fd_p, ebuf, 8, 0, 0, 0)
-                syscall(11, ebuf, 16, 0, 0, 0, 0)
+                sys_write(fd_p, ebuf, 8)
+                sys_munmap(ebuf, 16)
             end
-            syscall(3, fd_p, 0, 0, 0, 0, 0)
+            sys_close(fd_p)
         end
     end
 

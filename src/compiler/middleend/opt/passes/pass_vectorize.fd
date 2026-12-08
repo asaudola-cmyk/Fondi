@@ -122,22 +122,28 @@ fn pv_extract_base_off2 p_val off_val iv loop_defs out_base out_const_off
     return 0
 end
 
-fn pv_check_expr_legal v iv acc_phi loop_defs read_bases allow_acc depth
+fn pv_check_expr_legal v iv acc_phi loop_defs read_bases allow_f64 depth
     if depth > 16 return 0 end
     if v == 0 return 0 end
     if pv_is_inv(v, loop_defs) == 1
-        if v.vtype == "f64" or v.vtype == "str" return 0 end
+        if v.vtype == "str" return 0 end
+        if v.vtype == "f64" and allow_f64 == 0 return 0 end
         return 1
     end
     if v == iv or v == acc_phi return 0 end
     d = v.def_inst
     if d == 0 or d.is_dead == 1 return 0 end
     if d.op == OP_COPY and d.operands.len() >= 1
-        return pv_check_expr_legal(d.operands[0], iv, acc_phi, loop_defs, read_bases, allow_acc, depth + 1)
-    elif (d.op == OP_ADD or d.op == OP_SUB or d.op == OP_MUL) and d.operands.len() >= 2
+        return pv_check_expr_legal(d.operands[0], iv, acc_phi, loop_defs, read_bases, allow_f64, depth + 1)
+    elif (d.op == OP_ADD or d.op == OP_SUB or d.op == OP_MUL) and allow_f64 == 0 and d.operands.len() >= 2
         if d.operands[0] == acc_phi or d.operands[1] == acc_phi return 0 end
-        if pv_check_expr_legal(d.operands[0], iv, acc_phi, loop_defs, read_bases, 0, depth + 1) == 0 return 0 end
-        if pv_check_expr_legal(d.operands[1], iv, acc_phi, loop_defs, read_bases, 0, depth + 1) == 0 return 0 end
+        if pv_check_expr_legal(d.operands[0], iv, acc_phi, loop_defs, read_bases, allow_f64, depth + 1) == 0 return 0 end
+        if pv_check_expr_legal(d.operands[1], iv, acc_phi, loop_defs, read_bases, allow_f64, depth + 1) == 0 return 0 end
+        return 1
+    elif (d.op == OP_FADD or d.op == OP_FSUB or d.op == OP_FMUL) and allow_f64 == 1 and d.operands.len() >= 2
+        if d.operands[0] == acc_phi or d.operands[1] == acc_phi return 0 end
+        if pv_check_expr_legal(d.operands[0], iv, acc_phi, loop_defs, read_bases, allow_f64, depth + 1) == 0 return 0 end
+        if pv_check_expr_legal(d.operands[1], iv, acc_phi, loop_defs, read_bases, allow_f64, depth + 1) == 0 return 0 end
         return 1
     elif d.op == OP_CALL and d.extra_str == "_fondi_mem_word_read" and d.operands.len() >= 2
         b_box = [0]
@@ -147,7 +153,7 @@ fn pv_check_expr_legal v iv acc_phi loop_defs read_bases allow_acc depth
             return 1
         end
         return 0
-    elif d.op == OP_TABLE_COL_LOAD and d.operands.len() >= 2
+    elif (d.op == OP_TABLE_COL_LOAD or d.op == OP_LIST_GET_UNCHECKED) and d.operands.len() >= 2
         if pv_is_inv(d.operands[0], loop_defs) == 1 and d.operands[1] == iv
             push(read_bases, d.operands[0])
             return 1
@@ -201,8 +207,8 @@ fn pv_emit_vec_addr bb id_box base_v const_off iv_v fn_obj
     return addr_v
 end
 
-fn pv_emit_vec_expr bb id_box val iv_v v_iv loop_defs fn_obj memo_ids memo_vals
-    // Lower scalar DAG value in loop body into VF=4 ("v4i64") SIMD SSA operations.
+fn pv_emit_vec_expr bb id_box val iv_v v_iv loop_defs fn_obj memo_ids memo_vals vec_ty
+    // Lower scalar DAG value in loop body into VF=4 ("v4i64" or "v4f64") SIMD SSA operations.
     if val != 0
         mi = 0
         while mi < len(memo_ids)
@@ -216,7 +222,7 @@ fn pv_emit_vec_expr bb id_box val iv_v v_iv loop_defs fn_obj memo_ids memo_vals
     if pv_is_inv(val, loop_defs) == 1
         id_sp = id_box[0]
         id_box[0] = id_sp + 1
-        vr_sp = ir_function_new_val(fn_obj, "v4i64")
+        vr_sp = ir_function_new_val(fn_obj, vec_ty)
         isp = ir_build_vsplat(id_sp, vr_sp, val)
         basic_block_append_inst(bb, isp)
         push(memo_ids, val.id)
@@ -226,21 +232,21 @@ fn pv_emit_vec_expr bb id_box val iv_v v_iv loop_defs fn_obj memo_ids memo_vals
 
     d = val.def_inst
     if d.op == OP_COPY and d.operands.len() >= 1
-        vc = pv_emit_vec_expr(bb, id_box, d.operands[0], iv_v, v_iv, loop_defs, fn_obj, memo_ids, memo_vals)
+        vc = pv_emit_vec_expr(bb, id_box, d.operands[0], iv_v, v_iv, loop_defs, fn_obj, memo_ids, memo_vals, vec_ty)
         push(memo_ids, val.id)
         push(memo_vals, vc)
         return vc
     end
 
-    if (d.op == OP_ADD or d.op == OP_SUB or d.op == OP_MUL) and d.operands.len() >= 2
-        vl = pv_emit_vec_expr(bb, id_box, d.operands[0], iv_v, v_iv, loop_defs, fn_obj, memo_ids, memo_vals)
-        vr = pv_emit_vec_expr(bb, id_box, d.operands[1], iv_v, v_iv, loop_defs, fn_obj, memo_ids, memo_vals)
+    if (d.op == OP_ADD or d.op == OP_SUB or d.op == OP_MUL or d.op == OP_FADD or d.op == OP_FSUB or d.op == OP_FMUL) and d.operands.len() >= 2
+        vl = pv_emit_vec_expr(bb, id_box, d.operands[0], iv_v, v_iv, loop_defs, fn_obj, memo_ids, memo_vals, vec_ty)
+        vr = pv_emit_vec_expr(bb, id_box, d.operands[1], iv_v, v_iv, loop_defs, fn_obj, memo_ids, memo_vals, vec_ty)
         vop = OP_VADD
-        if d.op == OP_SUB vop = OP_VSUB
-        elif d.op == OP_MUL vop = OP_VMUL end
+        if d.op == OP_SUB or d.op == OP_FSUB vop = OP_VSUB
+        elif d.op == OP_MUL or d.op == OP_FMUL vop = OP_VMUL end
         id_b = id_box[0]
         id_box[0] = id_b + 1
-        vr_b = ir_function_new_val(fn_obj, "v4i64")
+        vr_b = ir_function_new_val(fn_obj, vec_ty)
         ib = ir_build_vbin(vop, id_b, vr_b, vl, vr)
         basic_block_append_inst(bb, ib)
         push(memo_ids, val.id)
@@ -255,7 +261,7 @@ fn pv_emit_vec_expr bb id_box val iv_v v_iv loop_defs fn_obj memo_ids memo_vals
         addr_v = pv_emit_vec_addr(bb, id_box, b_box[0], c_box[0], v_iv, fn_obj)
         id_l = id_box[0]
         id_box[0] = id_l + 1
-        vr_l = ir_function_new_val(fn_obj, "v4i64")
+        vr_l = ir_function_new_val(fn_obj, vec_ty)
         il = ir_build_vload(id_l, vr_l, addr_v)
         basic_block_append_inst(bb, il)
         push(memo_ids, val.id)
@@ -263,16 +269,20 @@ fn pv_emit_vec_expr bb id_box val iv_v v_iv loop_defs fn_obj memo_ids memo_vals
         return vr_l
     end
 
-    // OP_TABLE_COL_LOAD: load col ptr from [tbl + extra_int], add v_iv*8, emit OP_VLOAD
+    // OP_TABLE_COL_LOAD or OP_LIST_GET_UNCHECKED: load data ptr from [obj + off], add v_iv*8, emit OP_VLOAD
+    col_off = d.extra_int
+    if d.op == OP_LIST_GET_UNCHECKED
+        col_off = 16
+    end
     id_fl = id_box[0]
     id_box[0] = id_fl + 1
     cp_v = ir_function_new_val(fn_obj, "i64")
-    ifl = ir_build_field_load(id_fl, cp_v, d.operands[0], d.extra_int)
+    ifl = ir_build_field_load(id_fl, cp_v, d.operands[0], col_off)
     basic_block_append_inst(bb, ifl)
     addr_t = pv_emit_vec_addr(bb, id_box, cp_v, 0, v_iv, fn_obj)
     id_tl = id_box[0]
     id_box[0] = id_tl + 1
-    vr_tl = ir_function_new_val(fn_obj, "v4i64")
+    vr_tl = ir_function_new_val(fn_obj, vec_ty)
     itl = ir_build_vload(id_tl, vr_tl, addr_t)
     basic_block_append_inst(bb, itl)
     push(memo_ids, val.id)
@@ -346,7 +356,7 @@ fn pass_vectorize_single_loop fn_obj lp
                 end
                 if hins.result == lp.loop_ind_var
                     iv_phi = hins
-                elif acc_phi == 0 and hins.result != 0 and hins.result.vtype != "f64" and hins.result.vtype != "str"
+                elif acc_phi == 0 and hins.result != 0 and hins.result.vtype != "str"
                     acc_phi = hins
                     acc_init = p_pre
                     acc_next = p_lat
@@ -394,15 +404,18 @@ fn pass_vectorize_single_loop fn_obj lp
                 store_off_k = sc_box[0]
                 store_val_expr = lins.operands[2]
                 store_is_tbl = 0
-            elif lop == OP_TABLE_COL_STORE and lins.operands.len() >= 3
+            elif (lop == OP_TABLE_COL_STORE or lop == OP_LIST_SET_UNCHECKED) and lins.operands.len() >= 3
                 if acc_phi != 0 or store_inst != 0 return 0 end
                 if pv_is_inv(lins.operands[0], loop_defs) == 0 or lins.operands[1] != iv_val return 0 end
-                if pv_check_expr_legal(lins.operands[2], iv_val, 0, loop_defs, read_bases, 0, 0) == 0
+                st_f64 = 0
+                if lins.operands[2] != 0 and lins.operands[2].vtype == "f64" st_f64 = 1 end
+                if pv_check_expr_legal(lins.operands[2], iv_val, 0, loop_defs, read_bases, st_f64, 0) == 0
                     return 0
                 end
                 store_inst = lins
                 store_base = lins.operands[0]
                 store_off_k = lins.extra_int
+                if lop == OP_LIST_SET_UNCHECKED store_off_k = 16 end
                 store_val_expr = lins.operands[2]
                 store_is_tbl = 1
             elif lop == OP_CALL and lins.extra_str == "_fondi_mem_word_read"
@@ -412,17 +425,20 @@ fn pass_vectorize_single_loop fn_obj lp
                     r_chk = 1
                 end
                 if r_chk == 0 return 0 end
-            elif lop != OP_ADD and lop != OP_SUB and lop != OP_MUL and lop != OP_SHL and lop != OP_COPY and lop != OP_NOP and lop != OP_TABLE_COL_LOAD
+            elif lop != OP_ADD and lop != OP_SUB and lop != OP_MUL and lop != OP_FADD and lop != OP_FSUB and lop != OP_FMUL and lop != OP_SHL and lop != OP_COPY and lop != OP_NOP and lop != OP_TABLE_COL_LOAD and lop != OP_LIST_GET_UNCHECKED
                 return 0
             end
         end
         li = li + 1
     end
 
+    want_f64 = 0
     if acc_phi != 0
         if store_inst != 0 or acc_next == 0 return 0 end
+        if acc_phi.result != 0 and acc_phi.result.vtype == "f64" want_f64 = 1 end
         ad = acc_next.def_inst
-        if ad == 0 or ad.is_dead == 1 or ad.op != OP_ADD or ad.operands.len() < 2 return 0 end
+        if ad == 0 or ad.is_dead == 1 or (ad.op != OP_ADD and ad.op != OP_FADD) or ad.operands.len() < 2 return 0 end
+        if ad.op == OP_FADD and want_f64 == 0 return 0 end
         if ad.operands[0] == acc_phi.result
             red_term = ad.operands[1]
         elif ad.operands[1] == acc_phi.result
@@ -432,11 +448,12 @@ fn pass_vectorize_single_loop fn_obj lp
         end
         // Require acc_phi only used in ad (and outside loop)
         if len(acc_phi.result.uses) == 0 return 0 end
-        if pv_check_expr_legal(red_term, iv_val, acc_phi.result, loop_defs, read_bases, 0, 0) == 0
+        if pv_check_expr_legal(red_term, iv_val, acc_phi.result, loop_defs, read_bases, want_f64, 0) == 0
             return 0
         end
         if len(read_bases) == 0 return 0 end
     elif store_inst != 0
+        if store_val_expr != 0 and store_val_expr.vtype == "f64" want_f64 = 1 end
         // Alias safety: store base must be syntactically disjoint from every read base
         rbi = 0
         while rbi < len(read_bases)
@@ -447,6 +464,12 @@ fn pass_vectorize_single_loop fn_obj lp
         end
     else
         return 0
+    end
+    vec_ty = "v4i64"
+    sc_ty = "i64_int"
+    if want_f64 == 1
+        vec_ty = "v4f64"
+        sc_ty = "f64"
     end
 
     // ── Phase B: Atomic SSA CFG Transformation (VF=4 SSE2/NEON/v4i64) ───────
@@ -504,8 +527,8 @@ fn pass_vectorize_single_loop fn_obj lp
     if acc_phi != 0
         id_vz = id_box[0]
         id_box[0] = id_vz + 1
-        v_acc0 = ir_function_new_val(fn_obj, "v4i64")
-        basic_block_append_inst(vec_pre, ir_build_vsplat(id_vz, v_acc0, ssa_value_new_const(0, "i64_int")))
+        v_acc0 = ir_function_new_val(fn_obj, vec_ty)
+        basic_block_append_inst(vec_pre, ir_build_vsplat(id_vz, v_acc0, ssa_value_new_const(0, sc_ty)))
     end
     id_jvp = id_box[0]
     id_box[0] = id_jvp + 1
@@ -523,8 +546,8 @@ fn pass_vectorize_single_loop fn_obj lp
     v_acc_next = 0
     v_acc_phi = 0
     if acc_phi != 0
-        v_acc = ir_function_new_val(fn_obj, "v4i64")
-        v_acc_next = ir_function_new_val(fn_obj, "v4i64")
+        v_acc = ir_function_new_val(fn_obj, vec_ty)
+        v_acc_next = ir_function_new_val(fn_obj, vec_ty)
         id_p2 = id_box[0]
         id_box[0] = id_p2 + 1
         v_acc_phi = ir_build_phi(id_p2, v_acc, [v_acc0, v_acc_next], [vec_pre.label, vec_hdr.label])
@@ -534,13 +557,13 @@ fn pass_vectorize_single_loop fn_obj lp
     memo_ids = list()
     memo_vals = list()
     if acc_phi != 0
-        v_term = pv_emit_vec_expr(vec_hdr, id_box, red_term, iv_val, v_iv, loop_defs, fn_obj, memo_ids, memo_vals)
+        v_term = pv_emit_vec_expr(vec_hdr, id_box, red_term, iv_val, v_iv, loop_defs, fn_obj, memo_ids, memo_vals, vec_ty)
         id_va = id_box[0]
         id_box[0] = id_va + 1
         va_i = ir_build_vbin(OP_VADD, id_va, v_acc_next, v_acc, v_term)
         basic_block_append_inst(vec_hdr, va_i)
     else
-        v_rhs = pv_emit_vec_expr(vec_hdr, id_box, store_val_expr, iv_val, v_iv, loop_defs, fn_obj, memo_ids, memo_vals)
+        v_rhs = pv_emit_vec_expr(vec_hdr, id_box, store_val_expr, iv_val, v_iv, loop_defs, fn_obj, memo_ids, memo_vals, vec_ty)
         dst_ptr_v = store_base
         dst_off_k = store_off_k
         if store_is_tbl == 1
@@ -575,13 +598,15 @@ fn pass_vectorize_single_loop fn_obj lp
     if acc_phi != 0
         id_red = id_box[0]
         id_box[0] = id_red + 1
-        red_s = ir_function_new_val(fn_obj, "i64_int")
+        red_s = ir_function_new_val(fn_obj, sc_ty)
         basic_block_append_inst(vec_ep, ir_build_vreduce_add(id_red, red_s, v_acc_next))
 
         id_mg = id_box[0]
         id_box[0] = id_mg + 1
-        acc_merged = ir_function_new_val(fn_obj, "i64_int")
-        basic_block_append_inst(vec_ep, ir_build_binop(id_mg, OP_ADD, acc_merged, acc_init, red_s))
+        acc_merged = ir_function_new_val(fn_obj, sc_ty)
+        mg_op = OP_ADD
+        if want_f64 == 1 mg_op = OP_FADD end
+        basic_block_append_inst(vec_ep, ir_build_binop(id_mg, mg_op, acc_merged, acc_init, red_s))
     end
     id_jep = id_box[0]
     id_box[0] = id_jep + 1

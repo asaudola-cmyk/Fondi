@@ -34,6 +34,7 @@ struct MachORunner
     mor_nsyms               // Symbol count from LC_SYMTAB
     mor_has_chained_fixups  // 1 if LC_DYLD_CHAINED_FIXUPS (0x80000034) present
     mor_has_exports_trie    // 1 if LC_DYLD_EXPORTS_TRIE (0x80000033) present
+    mor_svc_count           // Inline SVC #0 / SVC #0x80 instruction count in ARM64 __text
     mor_validation_status   // Diagnostic report
 end
 
@@ -56,6 +57,7 @@ fn macho_runner_new
     r.mor_nsyms = 0
     r.mor_has_chained_fixups = 0
     r.mor_has_exports_trie = 0
+    r.mor_svc_count = 0
     r.mor_validation_status = "UNINITIALIZED"
     return r
 
@@ -109,6 +111,8 @@ fn macho_runner_load_bytes runner bytes_list
     runner.mor_size_load_cmds = macho_read_u32(bytes_list, 20)
 
     // 4. Iterate Load Commands starting at byte 32
+    text_sec_off = 0
+    text_sec_sz = 0
     cmd_cursor = 32
     cmd_idx = 0
     while cmd_idx < runner.mor_num_load_cmds and cmd_cursor < blen
@@ -135,6 +139,11 @@ fn macho_runner_load_bytes runner bytes_list
             push(runner.mor_segment_names, seg_name)
             push(runner.mor_segment_vaddrs, vm_addr)
             push(runner.mor_segment_vsizes, vm_size)
+            nsects = macho_read_u32(bytes_list, cmd_cursor + 64)
+            if seg_name == "__TEXT" and nsects >= 1 and cmd_cursor + 72 + 80 <= blen
+                text_sec_sz = macho_read_u64(bytes_list, cmd_cursor + 72 + 40)
+                text_sec_off = macho_read_u32(bytes_list, cmd_cursor + 72 + 48)
+            end
 
         // LC_MAIN == 2147483688 (0x80000028)
         elif cmd_type == 2147483688
@@ -186,8 +195,25 @@ fn macho_runner_load_bytes runner bytes_list
         cmd_idx = cmd_idx + 1
     end
 
+    svc_hits = 0
+    if runner.mor_cpu_type == 16777228 and text_sec_off > 0 and text_sec_sz >= 4 and text_sec_off + text_sec_sz <= blen
+        wi_s = 0
+        while wi_s + 3 < text_sec_sz
+            ins = macho_read_u32(bytes_list, text_sec_off + wi_s)
+            if ins == 3556773889 or ins == 3556769793
+                svc_hits = svc_hits + 1
+            end
+            wi_s = wi_s + 4
+        end
+    end
+    runner.mor_svc_count = svc_hits
+    if svc_hits > 0
+        runner.mor_validation_status = "FAIL: Detected " + str(svc_hits) + " forbidden inline SVC #0x80/#0 instructions in ARM64 __text"
+        return 0
+    end
+
     runner.mor_is_valid_macho = 1
-    runner.mor_validation_status = "PASS: Valid Apple Mach-O 64 (" + runner.mor_cpu_name + " / " + runner.mor_platform_name + ")"
+    runner.mor_validation_status = "PASS: Valid Apple Mach-O 64 (" + runner.mor_cpu_name + " / " + runner.mor_platform_name + ", 0% SVC)"
     return 1
 
 fn macho_runner_load_file runner file_path

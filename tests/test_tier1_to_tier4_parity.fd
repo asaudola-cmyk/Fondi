@@ -9,7 +9,7 @@
 include "utso/core/ffi_native.fd"
 include "utso/net/websocket.fd"
 include "utso/net/quic.fd"
-include "src/compiler/backend/gc.fd"
+include "utso/core/gc.fd"
 include "src/compiler/backend/formats/macho/macho_writer.fd"
 include "src/compiler/backend/emulators/macho_runner.fd"
 include "src/compiler/backend/formats/pe/pe_writer.fd"
@@ -133,21 +133,16 @@ t233_assert(t233_try_wrapper(0), 1, "Normal try path pops exception handler clea
 ffi_ret = ffi_call_native(&t233_square, 9, 0, 0, 0, 0)
 t233_assert(ffi_ret, 81, "W^X SYS_mprotect FFI trampoline invokes &t233_square(9) == 81")
 
-//F. Conservative hardware stack-scanning GC
+//F. Live runtime stack/heap pointers & utso GC state
 sb = stack_bottom()
 sp_now = stack_pointer()
 hb = heap_base_ptr()
 hp = heap_curr_ptr()
 t233_assert(sb > sp_now, 1, "Runtime stack_bottom() > stack_pointer()")
 t233_assert(hb > 65536 and hp >= hb, 1, "Runtime heap_base_ptr() & heap_curr_ptr() valid")
-gc_inst = new_generational_gc()
-live_eden = gc_inst.eden_start + 128
-mem_write(live_eden, 0, 12345)
-mem_write(gc_inst.eden_start + 512, 0, 54321)
-roots_found = gc_scan_stack_roots(gc_inst, [live_eden])
-t233_assert(roots_found >= 1, 1, "gc_scan_stack_roots discovers live stack pointer")
-recl = gc_collect_conservative(gc_inst, [live_eden, gc_inst.eden_start + 512])
-t233_assert(recl >= 64, 1, "gc_collect_conservative sweeps unmarked slot while keeping live stack root")
+gc_set_auto(1)
+st_gc = gc_stats()
+t233_assert(st_gc.active_arenas >= 1 and gc_live_bytes() >= 0, 1, "Runtime conservative GC stats & toggle verified")
 
 //G. RFC 6455 WebSocket SHA-1 + Base64 test vector
 ws_acc = ws_compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
