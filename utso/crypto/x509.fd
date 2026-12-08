@@ -72,7 +72,7 @@ import "utso/crypto/rsa"
 @end
 
 //── 4. ITU-T X.690 DER TLV Decoder ───────────────────────────────────────────
-@fn x509_read_tlv(bytes, offset)
+@fn x509_read_tlv(bytes, offset) -> ASN1TLV
   // WHY: Parses ASN.1 [Tag, Length, Value] tuple adhering to DER canonical encoding rules.
   total_len = bytes.len()
   @if offset >= total_len
@@ -339,7 +339,7 @@ import "utso/crypto/rsa"
   x5f_subject_cn: string
 @end
 
-@fn _x509_tlv_bound(bytes, offset, end_limit)
+@fn _x509_tlv_bound(bytes, offset, end_limit) -> ASN1TLV
   @if offset >= end_limit || offset < 0
     return { tag: 0, length: 0, val_start: offset, next_offset: offset, is_valid: 0 }
   @end
@@ -499,7 +499,7 @@ import "utso/crypto/rsa"
   return sec
 @end
 
-@fn _x509_parse_alg_id(bytes, seq_tlv)
+@fn _x509_parse_alg_id(bytes, seq_tlv: ASN1TLV)
   @! Returns [alg_oid, param_oid_or_curve, pss_hash_bits, pss_slen]
   inner = _x509_tlv_bound(bytes, seq_tlv.val_start, seq_tlv.next_offset)
   @if inner.is_valid != 1 || inner.tag != 6
@@ -563,7 +563,7 @@ import "utso/crypto/rsa"
   return [oid, param_oid, hash_bits, pss_slen]
 @end
 
-@fn _x509_extract_cn(bytes, name_tlv)
+@fn _x509_extract_cn(bytes, name_tlv: ASN1TLV)
   cur = name_tlv.val_start
   end_p = name_tlv.next_offset
   @while cur < end_p
@@ -1538,3 +1538,163 @@ import "utso/crypto/rsa"
   return _x509_der_tlv_wrap(48, cert_inner)
 @end
 
+
+//── 6. ASN.1 DER Extended Key Usage & OCSP Status Parser (Phase 7) ───────────
+@fn x509_has_server_auth_eku(cert_der)
+  // WHY: Parses TBSCertificate [3] Extensions for EKU OID 2.5.29.37 and verifies
+  // presence of id-kp-serverAuth (1.3.6.1.5.5.7.3.1) or anyExtendedKeyUsage (2.5.29.37.0).
+  clen = cert_der.len()
+  @if clen < 16 return 0 @end
+  root = _x509_tlv_bound(cert_der, 0, clen)
+  @if root.is_valid != 1 || root.tag != 48 return 0 @end
+  tbs = _x509_tlv_bound(cert_der, root.val_start, root.next_offset)
+  @if tbs.is_valid != 1 || tbs.tag != 48 return 0 @end
+  ptr = tbs.val_start
+  tbs_end = tbs.next_offset
+  @while ptr < tbs_end
+    opt = _x509_tlv_bound(cert_der, ptr, tbs_end)
+    @if opt.is_valid != 1 break @end
+    @if opt.tag == 163
+      exts_seq = _x509_tlv_bound(cert_der, opt.val_start, opt.next_offset)
+      @if exts_seq.is_valid == 1 && exts_seq.tag == 48
+        ep = exts_seq.val_start
+        @while ep < exts_seq.next_offset
+          ext = _x509_tlv_bound(cert_der, ep, exts_seq.next_offset)
+          @if ext.is_valid != 1 break @end
+          e_oid_t = _x509_tlv_bound(cert_der, ext.val_start, ext.next_offset)
+          @if e_oid_t.is_valid == 1 && e_oid_t.tag == 6
+            e_oid = x509_decode_oid_str(cert_der, e_oid_t.val_start, e_oid_t.length)
+            @if e_oid == "2.5.29.37"
+              next_t = _x509_tlv_bound(cert_der, e_oid_t.next_offset, ext.next_offset)
+              @if next_t.is_valid == 1 && next_t.tag == 1
+                next_t = _x509_tlv_bound(cert_der, next_t.next_offset, ext.next_offset)
+              @end
+              @if next_t.is_valid == 1 && next_t.tag == 4
+                eku_seq = _x509_tlv_bound(cert_der, next_t.val_start, next_t.next_offset)
+                @if eku_seq.is_valid == 1 && eku_seq.tag == 48
+                  kp_pos = eku_seq.val_start
+                  @while kp_pos < eku_seq.next_offset
+                    kp_t = _x509_tlv_bound(cert_der, kp_pos, eku_seq.next_offset)
+                    @if kp_t.is_valid != 1 break @end
+                    @if kp_t.tag == 6
+                      kp_oid = x509_decode_oid_str(cert_der, kp_t.val_start, kp_t.length)
+                      @if kp_oid == "1.3.6.1.5.5.7.3.1" || kp_oid == "2.5.29.37.0"
+                        return 1
+                      @end
+                    @end
+                    kp_pos = kp_t.next_offset
+                  @end
+                @end
+              @end
+              return 0
+            @end
+          @end
+          ep = ext.next_offset
+        @end
+      @end
+    @end
+    ptr = opt.next_offset
+  @end
+  return 0
+@end
+
+@fn x509_verify_ocsp_der(ocsp_der)
+  // WHY: Parses RFC 6960 OCSPResponse ASN.1 DER structure and verifies
+  // responseStatus == successful (0), responseType == id-pkix-ocsp-basic,
+  // and every SingleResponse CertStatus == [0] good (tag 0x80 = 128).
+  olen = ocsp_der.len()
+  @if olen < 8 return 0 @end
+  root = _x509_tlv_bound(ocsp_der, 0, olen)
+  @if root.is_valid != 1 || root.tag != 48 return 0 @end
+
+  status_t = _x509_tlv_bound(ocsp_der, root.val_start, root.next_offset)
+  @if status_t.is_valid != 1 || status_t.tag != 10 || status_t.length != 1
+    return 0
+  @end
+  resp_status = ocsp_der[status_t.val_start] & 255
+  @if resp_status != 0
+    return 0
+  @end
+
+  rb_wrap = _x509_tlv_bound(ocsp_der, status_t.next_offset, root.next_offset)
+  @if rb_wrap.is_valid != 1 || rb_wrap.tag != 160
+    return 0
+  @end
+  rb_seq = _x509_tlv_bound(ocsp_der, rb_wrap.val_start, rb_wrap.next_offset)
+  @if rb_seq.is_valid != 1 || rb_seq.tag != 48
+    return 0
+  @end
+  rtype_t = _x509_tlv_bound(ocsp_der, rb_seq.val_start, rb_seq.next_offset)
+  @if rtype_t.is_valid != 1 || rtype_t.tag != 6
+    return 0
+  @end
+  rtype_oid = x509_decode_oid_str(ocsp_der, rtype_t.val_start, rtype_t.length)
+  @if rtype_oid != "1.3.6.1.5.5.7.48.1.1"
+    return 0
+  @end
+
+  resp_oct = _x509_tlv_bound(ocsp_der, rtype_t.next_offset, rb_seq.next_offset)
+  @if resp_oct.is_valid != 1 || resp_oct.tag != 4
+    return 0
+  @end
+  basic_seq = _x509_tlv_bound(ocsp_der, resp_oct.val_start, resp_oct.next_offset)
+  @if basic_seq.is_valid != 1 || basic_seq.tag != 48
+    return 0
+  @end
+  tbs_rd = _x509_tlv_bound(ocsp_der, basic_seq.val_start, basic_seq.next_offset)
+  @if tbs_rd.is_valid != 1 || tbs_rd.tag != 48
+    return 0
+  @end
+
+  pos = tbs_rd.val_start
+  tbs_end = tbs_rd.next_offset
+  first = _x509_tlv_bound(ocsp_der, pos, tbs_end)
+  @if first.is_valid != 1 return 0 @end
+  @if first.tag == 160
+    pos = first.next_offset
+  @end
+
+  // responderID ([1] Name or [2] KeyHash)
+  resp_id = _x509_tlv_bound(ocsp_der, pos, tbs_end)
+  @if resp_id.is_valid != 1 return 0 @end
+  pos = resp_id.next_offset
+
+  // producedAt (GeneralizedTime)
+  prod_at = _x509_tlv_bound(ocsp_der, pos, tbs_end)
+  @if prod_at.is_valid != 1 return 0 @end
+  pos = prod_at.next_offset
+
+  // responses (SEQUENCE OF SingleResponse)
+  resps_seq = _x509_tlv_bound(ocsp_der, pos, tbs_end)
+  @if resps_seq.is_valid != 1 || resps_seq.tag != 48
+    return 0
+  @end
+
+  sp = resps_seq.val_start
+  good_count = 0
+  @while sp < resps_seq.next_offset
+    single = _x509_tlv_bound(ocsp_der, sp, resps_seq.next_offset)
+    @if single.is_valid != 1 || single.tag != 48
+      return 0
+    @end
+    cert_id = _x509_tlv_bound(ocsp_der, single.val_start, single.next_offset)
+    @if cert_id.is_valid != 1 || cert_id.tag != 48
+      return 0
+    @end
+    c_status = _x509_tlv_bound(ocsp_der, cert_id.next_offset, single.next_offset)
+    @if c_status.is_valid != 1
+      return 0
+    @end
+    // RFC 6960 CertStatus: [0] good (tag 0x80 = 128), [1] revoked (0xA1 = 161), [2] unknown (0x82 = 130)
+    @if c_status.tag != 128
+      return 0
+    @end
+    good_count = good_count + 1
+    sp = single.next_offset
+  @end
+
+  @if good_count <= 0
+    return 0
+  @end
+  return 1
+@end

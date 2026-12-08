@@ -673,3 +673,343 @@ fn flow_pool_join_parallel(pool: FlowPool) -> i64 uses [Silicon]
     return done_cnt
 end
 
+//── Unified Cooperative Fiber Reactor (Replaces utso/core/fiber_reactor.fd) ─
+global FIBER_STATE_FREE    = 0
+global FIBER_STATE_READY   = 1
+global FIBER_STATE_RUNNING = 2
+global FIBER_STATE_BLOCKED = 3
+global FIBER_STATE_DONE    = 4
+global FIBER_DESC_SIZE     = 64
+global REACTOR_HDR_SIZE    = 32
+
+fn _flow_mem_zero(addr: i64, nbytes: i64) -> i64 uses [Silicon]
+    if addr <= 0 or nbytes <= 0
+        return 0
+    end
+    words = nbytes / 8
+    wi = 0
+    while wi < words
+        mem_write(addr, wi * 8, 0)
+        wi = wi + 1
+    end
+    bi = words * 8
+    while bi < nbytes
+        mem_byte_write(addr, bi, 0)
+        bi = bi + 1
+    end
+    return 0
+end
+
+// Interoperable raw 64-byte channel ring accessors (matches utso/core/channel.fd ABI):
+//   +0 buf, +8 cap, +16 head, +24 tail, +32 count, +40 closed, +48 spinlock
+fn _flow_raw_chan_len(chan: i64) -> i64 uses [Silicon]
+    if chan <= 0
+        return 0
+    end
+    cpu_fence()
+    return mem_read(chan, 32)
+end
+
+fn _flow_raw_chan_send(chan: i64, val: i64) -> i64 uses [Silicon]
+    if chan <= 0
+        return 0
+    end
+    lock_ptr = chan + 48
+    atomic_lock(lock_ptr)
+    cpu_fence()
+    if mem_read(chan, 40) == 1
+        cpu_fence()
+        atomic_unlock(lock_ptr)
+        return -1
+    end
+    count = mem_read(chan, 32)
+    capacity = mem_read(chan, 8)
+    if count >= capacity
+        cpu_fence()
+        atomic_unlock(lock_ptr)
+        return 0
+    end
+    buf = mem_read(chan, 0)
+    tail = mem_read(chan, 24)
+    mem_write(buf, tail * 8, val)
+    mem_write(chan, 24, (tail + 1) % capacity)
+    mem_write(chan, 32, count + 1)
+    cpu_fence()
+    atomic_unlock(lock_ptr)
+    return 1
+end
+
+fn _flow_raw_chan_recv(chan: i64) -> i64 uses [Silicon]
+    if chan <= 0
+        return 0
+    end
+    lock_ptr = chan + 48
+    atomic_lock(lock_ptr)
+    cpu_fence()
+    count = mem_read(chan, 32)
+    if count <= 0
+        cpu_fence()
+        atomic_unlock(lock_ptr)
+        return 0
+    end
+    buf = mem_read(chan, 0)
+    capacity = mem_read(chan, 8)
+    head = mem_read(chan, 16)
+    val = mem_read(buf, head * 8)
+    mem_write(chan, 16, (head + 1) % capacity)
+    mem_write(chan, 32, count - 1)
+    cpu_fence()
+    atomic_unlock(lock_ptr)
+    return val
+end
+
+fn reactor_new(max_fibers: i64) -> i64 uses [Silicon]
+    mf = max_fibers
+    if mf <= 0
+        mf = 128
+    end
+    r = syscall(9, 0, REACTOR_HDR_SIZE, 3, 34, -1, 0)
+    if r <= 0
+        return 0
+    end
+    table_size = mf * FIBER_DESC_SIZE
+    table = syscall(9, 0, table_size, 3, 34, -1, 0)
+    if table <= 0
+        syscall(11, r, REACTOR_HDR_SIZE, 0, 0, 0, 0)
+        return 0
+    end
+    _flow_mem_zero(table, table_size)
+    mem_write(r, 0, table)
+    mem_write(r, 8, mf)
+    mem_write(r, 16, 0)
+    mem_write(r, 24, 1)
+    return r
+end
+
+fn reactor_spawn(r: i64, task_type: i64, arg: i64, chan_in: i64, chan_out: i64) -> i64 uses [Silicon, Clock]
+    if r <= 0
+        return 0
+    end
+    table = mem_read(r, 0)
+    max_fibers = mem_read(r, 8)
+    active = mem_read(r, 16)
+    next_id = mem_read(r, 24)
+
+    slot = 0
+    idx = -1
+    while slot < max_fibers
+        desc_addr = table + (slot * FIBER_DESC_SIZE)
+        st = mem_read(desc_addr, 8)
+        if st == FIBER_STATE_FREE or st == FIBER_STATE_DONE
+            idx = slot
+            break
+        end
+        slot = slot + 1
+    end
+    if idx < 0
+        return 0
+    end
+
+    desc = table + (idx * FIBER_DESC_SIZE)
+    mem_write(desc, 0, next_id)
+    mem_write(desc, 8, FIBER_STATE_READY)
+    mem_write(desc, 16, task_type)
+    mem_write(desc, 24, arg)
+    mem_write(desc, 32, 0)
+    mem_write(desc, 40, chan_in)
+    mem_write(desc, 48, chan_out)
+    mem_write(desc, 56, cpu_clock())
+
+    mem_write(r, 16, active + 1)
+    mem_write(r, 24, next_id + 1)
+    return next_id
+end
+
+fn _flow_fiber_execute_slice(desc: i64) -> i64 uses [Silicon]
+    task_type = mem_read(desc, 16)
+    arg = mem_read(desc, 24)
+    counter = mem_read(desc, 32)
+    chan_in = mem_read(desc, 40)
+    chan_out = mem_read(desc, 48)
+
+    if task_type == 1
+        new_cnt = counter + 1
+        mem_write(desc, 32, new_cnt)
+        if new_cnt >= arg
+            if chan_out > 0
+                _flow_raw_chan_send(chan_out, new_cnt)
+            end
+            mem_write(desc, 8, FIBER_STATE_DONE)
+            return 1
+        end
+        return 0
+    elif task_type == 2
+        if chan_in > 0
+            val = _flow_raw_chan_recv(chan_in)
+            if val > 0
+                processed = val * arg
+                if chan_out > 0
+                    _flow_raw_chan_send(chan_out, processed)
+                end
+                mem_write(desc, 32, counter + 1)
+                mem_write(desc, 8, FIBER_STATE_DONE)
+                return 1
+            else
+                mem_write(desc, 8, FIBER_STATE_BLOCKED)
+                return 0
+            end
+        end
+    elif task_type == 3
+        if chan_out > 0
+            _flow_raw_chan_send(chan_out, arg)
+        end
+        mem_write(desc, 32, arg)
+        mem_write(desc, 8, FIBER_STATE_DONE)
+        return 1
+    elif task_type == 4
+        if arg > 0
+            target_sp = mem_read(arg, 8)
+            if target_sp > 0
+                slab = slab_buckets_ptr()
+                saved_sb = mem_read(slab, 80)
+                prev_sched = mem_read(slab, 360)
+                fiber_sb = mem_read(desc, 32)
+                if fiber_sb <= target_sp or (fiber_sb - target_sp) > 16777216
+                    fiber_sb = target_sp + 56
+                    mem_write(desc, 32, fiber_sb)
+                end
+                gc_bridge = 0
+                if prev_sched == 0
+                    gc_bridge = syscall(9, 0, 64, 3, 34, -1, 0)
+                    _flow_mem_zero(gc_bridge, 64)
+                    mem_write(gc_bridge, 0, 1)
+                    mem_write(gc_bridge, 8, stack_pointer() - 64)
+                    mem_write(gc_bridge, 48, saved_sb)
+                    mem_write(gc_bridge, 56, 0)
+                    mem_write(slab, 360, gc_bridge)
+                end
+                mem_write(slab, 80, fiber_sb)
+                try
+                    fiber_context_switch(arg, target_sp)
+                catch f_err
+                    mem_write(slab, 80, saved_sb)
+                    if prev_sched == 0
+                        mem_write(slab, 360, 0)
+                        syscall(11, gc_bridge, 64, 0, 0, 0, 0)
+                    end
+                    throw f_err
+                end
+                mem_write(slab, 80, saved_sb)
+                if prev_sched == 0
+                    mem_write(slab, 360, 0)
+                    syscall(11, gc_bridge, 64, 0, 0, 0, 0)
+                end
+            end
+        end
+        mem_write(desc, 8, FIBER_STATE_DONE)
+        return 1
+    end
+
+    mem_write(desc, 8, FIBER_STATE_DONE)
+    return 1
+end
+
+fn reactor_step(r: i64) -> i64 uses [Silicon]
+    if r <= 0
+        return 0
+    end
+    table = mem_read(r, 0)
+    max_fibers = mem_read(r, 8)
+    completed_in_pass = 0
+    slot = 0
+    while slot < max_fibers
+        desc = table + (slot * FIBER_DESC_SIZE)
+        st = mem_read(desc, 8)
+        if st == FIBER_STATE_BLOCKED
+            chan_in = mem_read(desc, 40)
+            if chan_in > 0 and _flow_raw_chan_len(chan_in) > 0
+                st = FIBER_STATE_READY
+                mem_write(desc, 8, FIBER_STATE_READY)
+            end
+        end
+        if st == FIBER_STATE_READY
+            mem_write(desc, 8, FIBER_STATE_RUNNING)
+            done = _flow_fiber_execute_slice(desc)
+            if done == 1
+                completed_in_pass = completed_in_pass + 1
+            else
+                if mem_read(desc, 8) == FIBER_STATE_RUNNING
+                    mem_write(desc, 8, FIBER_STATE_READY)
+                end
+            end
+        end
+        slot = slot + 1
+    end
+    return completed_in_pass
+end
+
+fn reactor_active_count(r: i64) -> i64 uses [Silicon]
+    if r <= 0
+        return 0
+    end
+    table = mem_read(r, 0)
+    max_fibers = mem_read(r, 8)
+    active = 0
+    slot = 0
+    while slot < max_fibers
+        desc = table + (slot * FIBER_DESC_SIZE)
+        st = mem_read(desc, 8)
+        if st == FIBER_STATE_READY or st == FIBER_STATE_RUNNING or st == FIBER_STATE_BLOCKED
+            active = active + 1
+        end
+        slot = slot + 1
+    end
+    return active
+end
+
+fn reactor_run_until_idle(r: i64, max_cycles: i64) -> i64 uses [Silicon]
+    if r <= 0
+        return 0
+    end
+    mc = max_cycles
+    if mc <= 0
+        mc = 1000
+    end
+    cycle = 0
+    total_completed = 0
+    while cycle < mc
+        active = reactor_active_count(r)
+        if active <= 0
+            break
+        end
+        pass_done = reactor_step(r)
+        total_completed = total_completed + pass_done
+        cycle = cycle + 1
+    end
+    return total_completed
+end
+
+fn reactor_free(r: i64) -> i64 uses [Silicon]
+    if r <= 0
+        return 0
+    end
+    table = mem_read(r, 0)
+    max_fibers = mem_read(r, 8)
+    if table > 0
+        syscall(11, table, max_fibers * FIBER_DESC_SIZE, 0, 0, 0, 0)
+    end
+    syscall(11, r, REACTOR_HDR_SIZE, 0, 0, 0, 0)
+    return 1
+end
+
+fn reactor_yield_to(old_sp_ptr: i64, new_sp: i64) -> i64 uses [Silicon]
+    if old_sp_ptr <= 0 or new_sp <= 0
+        return 0
+    end
+    return fiber_context_switch(old_sp_ptr, new_sp)
+end
+
+fn reactor_spawn_green_thread(r: i64, stack_context: i64) -> i64 uses [Silicon, Clock]
+    return reactor_spawn(r, 4, stack_context, 0, 0)
+end
+

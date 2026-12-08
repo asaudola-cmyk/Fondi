@@ -7,8 +7,8 @@
 //==============================================================================
 
 include "src/runtime/fondi_syscall.fd"
-include "utso/core/json_fast.fd"
-include "utso/net/ws_engine.fd"
+include "utso/core/json.fd"
+include "utso/net/websocket.fd"
 
 //── Kernel Syscall Numbers for x86_64 ─────────────────────────────────────────
 SYS_READ         = 0

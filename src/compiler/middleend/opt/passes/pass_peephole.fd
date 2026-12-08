@@ -48,8 +48,8 @@ fn peephole_simplify_inst inst
         l = get(inst.operands, 0)
         r = get(inst.operands, 1)
 
-        is_l_const = l.kind == VAL_KIND_CONST
-        is_r_const = r.kind == VAL_KIND_CONST
+        is_l_const = l.val_kind == VAL_KIND_CONST
+        is_r_const = r.val_kind == VAL_KIND_CONST
         l_val = l.const_val
         r_val = r.const_val
 
@@ -69,7 +69,7 @@ fn peephole_simplify_inst inst
             if is_r_const == 1 and l.def_inst != 0 and l.def_inst.op == OP_ADD and len(l.def_inst.operands) == 2
                 inner_l = get(l.def_inst.operands, 0)
                 inner_r = get(l.def_inst.operands, 1)
-                if inner_r.kind == VAL_KIND_CONST
+                if inner_r.val_kind == VAL_KIND_CONST
                     folded_c = inner_r.const_val + r_val
                     if folded_c == 0
                         return inner_l
@@ -91,7 +91,7 @@ fn peephole_simplify_inst inst
             if is_r_const == 1 and l.def_inst != 0 and l.def_inst.op == OP_SUB and len(l.def_inst.operands) == 2
                 inner_l = get(l.def_inst.operands, 0)
                 inner_r = get(l.def_inst.operands, 1)
-                if inner_r.kind == VAL_KIND_CONST
+                if inner_r.val_kind == VAL_KIND_CONST
                     folded_c = inner_r.const_val + r_val
                     if folded_c == 0
                         return inner_l
@@ -119,6 +119,7 @@ fn peephole_simplify_inst inst
                     const_k = ssa_value_new_const(shift_k, "i64")
                     ssa_value_remove_use(r, inst)
                     list_set(inst.operands, 1, const_k)
+                    ssa_value_add_use(get(inst.operands, 0), inst)
                     ssa_value_add_use(const_k, inst)
                     return 0 // Rewritten in place
             if is_l_const == 1
@@ -132,6 +133,7 @@ fn peephole_simplify_inst inst
                     ssa_value_remove_use(l, inst)
                     list_set(inst.operands, 0, r)
                     list_set(inst.operands, 1, const_k)
+                    ssa_value_add_use(r, inst)
                     ssa_value_add_use(const_k, inst)
                     return 0
 
@@ -176,7 +178,7 @@ fn peephole_simplify_inst inst
             if is_r_const == 1 and r_val > 0 and l.def_inst != 0 and l.def_inst.op == op and len(l.def_inst.operands) == 2
                 inner_l = get(l.def_inst.operands, 0)
                 inner_r = get(l.def_inst.operands, 1)
-                if inner_r.kind == VAL_KIND_CONST and inner_r.const_val > 0 and (inner_r.const_val + r_val) < 64
+                if inner_r.val_kind == VAL_KIND_CONST and inner_r.const_val > 0 and (inner_r.const_val + r_val) < 64
                     new_sh = ssa_value_new_const(inner_r.const_val + r_val, "i64")
                     ssa_value_remove_use(l, inst)
                     ssa_value_remove_use(r, inst)

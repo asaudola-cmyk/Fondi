@@ -14,6 +14,8 @@
 //==============================================================================
 
 include "src/compiler/pipeline.fd"
+include "src/compiler/sutra/sutra_graph.fd"
+include "src/compiler/cmc/cmc_frontend.fd"
 
 //── 1. Recursive Dependency Scanner & Source Bundler ─────────────────────────
 
@@ -2192,6 +2194,7 @@ fn compiler_driver_bundle_source file_path visited
 //── 2. Driver Execution Wrapper ───────────────────────────────────────────────
 
 fn compiler_driver_compile_string src_name source_code target_arch opt_level
+    source_code = cmc_preprocess_source(source_code)
     cfg = compiler_config_new(src_name, "a.out", target_arch, opt_level, FORMAT_ELF(), 1)
     res = compiler_pipeline_execute(cfg, source_code)
     return res
@@ -2203,6 +2206,12 @@ global g_driver_base_vaddr = 1073741824
 global g_driver_entry_sym = ""
 global g_driver_cache_dir = ""
 global g_driver_no_cache = 0
+global g_driver_sim_seed = 0
+
+fn compiler_driver_set_sim_seed s
+    g_driver_sim_seed = s
+    return s
+end
 
 fn compiler_driver_set_base_vaddr vaddr
     g_driver_base_vaddr = vaddr
@@ -2270,8 +2279,17 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
         res.res_stage_reached = PIPELINE_STAGE_INIT()
         res.res_success = 0
         return res
+    end
+    // Expand first-class CMC constructs (@delta, @grad, bij <->, lattice, budget [...], Shannon tables)
+    source_code = cmc_preprocess_source(source_code)
+
+    env_no_cache = compiler_driver_get_env("FONDI_NO_CACHE")
+    cache_disabled = g_driver_no_cache
+    if env_no_cache != 0 and (env_no_cache == "1" or env_no_cache == "true")
+        cache_disabled = 1
+    end
     active_cache_dir = ""
-    if g_driver_no_cache == 0
+    if cache_disabled == 0
         active_cache_dir = g_driver_cache_dir
         if len(active_cache_dir) == 0
             env_cd = compiler_driver_get_env("FONDI_CACHE_DIR")
@@ -2300,11 +2318,46 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
     end
     cfg.cfg_mode_flags = mode_flags
     cfg.cfg_cache_dir = active_cache_dir
-    cfg.cfg_no_cache = g_driver_no_cache
+    cfg.cfg_no_cache = cache_disabled
     cfg.cfg_base_vaddr = g_driver_base_vaddr
     cfg.cfg_entry_sym = g_driver_entry_sym
     cfg.cfg_utso_ranges = G_DRV_UTSO_RANGES
-    // Content-hashed atomic Merkle SHA-256 .fdg artifact cache across ALL output formats when active
+    // Alpha-normalized Sutra Semantic Merkle `.sutra/` store + legacy `.fdg` cache
+    sutra_dir = ""
+    sutra_key = ""
+    if cache_disabled == 0 and len(out_path) > 0
+        sutra_dir = ".sutra"
+        if len(active_cache_dir) > 0
+            sutra_dir = active_cache_dir + "/sutra"
+        end
+        sutra_path_tag = ""
+        if (mode_flags % 2) != 0
+            sutra_path_tag = "|" + src_path
+        end
+        alpha_hex = ""
+        if len(source_code) > 262144
+            alpha_hex = sutra_sha256_hex(source_code)
+        else
+            alpha_hex = sutra_alpha_normalize_and_hash(source_code)
+        end
+        sutra_key = sutra_sha256_hex(fdg_compiler_fingerprint() + "|" + alpha_hex + "|" + str(target_arch) + "|" + str(opt_level) + "|" + str(emit_fmt) + "|" + str(mode_flags) + "|" + str(g_driver_base_vaddr) + "|" + g_driver_entry_sym + sutra_path_tag)
+        if sutra_store_lookup(sutra_dir, sutra_key, out_path) == 1
+            s_meta = sutra_store_read_meta(sutra_dir, sutra_key)
+            if len(s_meta) > 0 and str_contains(s_meta, "[x86_synth]") == 1
+                say s_meta
+            end
+            s_res = compiler_result_new()
+            s_res.res_success = 1
+            s_res.res_stage_reached = PIPELINE_STAGE_COMPLETE()
+            s_fd = sys_open(out_path, 0, 0)
+            if s_fd >= 0
+                s_sz = sys_lseek(s_fd, 0, 2)
+                sys_close(s_fd)
+                if s_sz > 0 s_res.res_output_bytes = s_sz end
+            end
+            return s_res
+        end
+    end
     fdg_cache_path = ""
     fdg_key_hex = ""
     if len(active_cache_dir) > 0
@@ -2320,6 +2373,14 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
         end
     end
     res = compiler_pipeline_execute(cfg, source_code)
+    if res.res_success == 1 and len(sutra_key) > 0
+        sutra_meta_str = src_path
+        last_ssa_log = x86_synth_get_last_ssa_log()
+        if target_arch == TARGET_ID_X86_64() and last_ssa_log != 0 and len(last_ssa_log) > 0
+            sutra_meta_str = last_ssa_log
+        end
+        sutra_store_commit(sutra_dir, sutra_key, out_path, sutra_meta_str)
+    end
     if res.res_success == 1 and len(fdg_cache_path) > 0
         fdg_write_cache(active_cache_dir, fdg_cache_path, fdg_key_hex, out_path)
     end

@@ -1,0 +1,191 @@
+//============================================================================
+// Fondi 0.0.01 — Srota WASM / WASI Preview2 Host Capability Ring PAL
+// Module: src/srota/pal_wasm.fd
+//============================================================================
+// WHY: Adapts the canonical 32-op Srota capability ring ABI to WebAssembly
+// WASI Preview2 (`wasi:io/streams`, `wasi:io/poll`, `wasi:filesystem/types`,
+// `wasi:clocks/monotonic-clock`, `wasi:random/random`) with preopened
+// capability-attenuated directory prefixes and NUL/.. traversal blocking.
+
+import "src/srota/srota_abi.fd"
+
+// ── 1. WASI Preview2 Canonical Constants ─────────────────────────────────────
+fn WASI_ERR_SUCCESS() -> i64    return 0  end
+fn WASI_ERR_ACCES() -> i64      return 2  end
+fn WASI_ERR_BADF() -> i64       return 8  end
+fn WASI_ERR_INVAL() -> i64      return 28 end
+fn WASI_ERR_NOENT() -> i64      return 44 end
+fn WASI_ERR_NOSYS() -> i64      return 52 end
+
+fn WASI_RIGHT_FD_READ() -> i64  return 1  end
+fn WASI_RIGHT_FD_WRITE() -> i64 return 2  end
+fn WASI_RIGHT_PATH_OPEN() -> i64 return 4 end
+fn WASI_RIGHT_POLL() -> i64     return 8  end
+
+// ── 2. WASI Preview2 Capability & Stream Ring Structures ─────────────────────
+struct WasiPreopenDir
+    wpd_fd: i64
+    wpd_rights: i64
+    wpd_prefix: str
+    wpd_fs_cap: FsCap
+end
+
+struct WasiStreamHandle
+    wsh_handle: i64
+    wsh_rights: i64
+    wsh_closed: i64
+    wsh_pos: i64
+end
+
+struct WasiPollable
+    wpl_id: i64
+    wpl_ready: i64
+    wpl_kind: i64
+end
+
+struct WasiHostRing
+    whr_os_id: i64
+    whr_arch_id: i64
+    whr_page_size: i64
+    whr_preopens: list
+    whr_streams: list
+    whr_pollables: list
+    whr_ring: SrotaRing
+    whr_next_fd: i64
+end
+
+// ── 3. WASI Preview2 Host Adapter Constructors & Capability Gates ────────────
+fn _wasm_make_stream(handle: i64, rights: i64) -> WasiStreamHandle
+    sh = WasiStreamHandle()
+    sh.wsh_handle = handle
+    sh.wsh_rights = rights
+    sh.wsh_closed = 0
+    sh.wsh_pos = 0
+    return sh
+end
+
+fn _wasm_init_stdio_streams() -> list
+    streams = list()
+    push(streams, _wasm_make_stream(0, WASI_RIGHT_FD_READ()))
+    push(streams, _wasm_make_stream(1, WASI_RIGHT_FD_WRITE()))
+    push(streams, _wasm_make_stream(2, WASI_RIGHT_FD_WRITE()))
+    return streams
+end
+
+fn srota_wasm_pal_init(ring_entries: i64) -> WasiHostRing
+    // WHY: Initializes WASI Preview2 host capability ring with 64KB WASM linear
+    // memory page granularity and pre-seeded stdio descriptors (0, 1, 2).
+    ent = ring_entries
+    if ent < 4
+        ent = 32
+    end
+    wh = WasiHostRing()
+    wh.whr_os_id = SROTA_OS_WASM()
+    wh.whr_arch_id = SROTA_ARCH_WASM32()
+    wh.whr_page_size = 65536
+    wh.whr_preopens = list()
+    wh.whr_streams = _wasm_init_stdio_streams()
+    wh.whr_pollables = list()
+    wh.whr_ring = srota_ring_new(SROTA_OS_WASM(), SROTA_ARCH_WASM32(), ent)
+    wh.whr_next_fd = 3
+    return wh
+end
+
+fn _wasm_make_preopen(fd: i64, rights: i64, fscap: FsCap) -> WasiPreopenDir
+    po = WasiPreopenDir()
+    po.wpd_fd = fd
+    po.wpd_rights = rights
+    po.wpd_prefix = fscap.fc_prefix
+    po.wpd_fs_cap = fscap
+    return po
+end
+
+fn srota_wasm_preopen_dir(wh: WasiHostRing, root: RootCap, dir_prefix: str, rights: i64) -> i64
+    if wh == 0 or root == 0 or root.rc_valid != 1
+        return -1
+    end
+    fscap = srota_cap_attenuate_fs(root, dir_prefix)
+    if fscap.fc_valid != 1
+        return -1
+    end
+    fd = wh.whr_next_fd
+    wh.whr_next_fd = wh.whr_next_fd + 1
+    push(wh.whr_preopens, _wasm_make_preopen(fd, rights, fscap))
+    return fd
+end
+
+fn srota_wasm_fs_open(wh: WasiHostRing, dir_fd: i64, rel_path: str) -> i64
+    // WHY: Confines WASI Preview2 `open-at` strictly under the preopened directory
+    // capability, blocking NUL bytes and ".." path traversal segments.
+    if wh == 0 or srota_path_is_safe(rel_path) == 0
+        return -WASI_ERR_INVAL()
+    end
+    n = len(wh.whr_preopens)
+    i = 0
+    while i < n
+        po = wh.whr_preopens[i]
+        if po.wpd_fd == dir_fd
+            if (po.wpd_rights & WASI_RIGHT_PATH_OPEN()) == 0
+                return -WASI_ERR_ACCES()
+            end
+            full_path = po.wpd_prefix + "/" + rel_path
+            if po.wpd_prefix == "/"
+                full_path = "/" + rel_path
+            end
+            if srota_fs_check(po.wpd_fs_cap, full_path) == 0
+                return -WASI_ERR_ACCES()
+            end
+            new_fd = wh.whr_next_fd
+            wh.whr_next_fd = wh.whr_next_fd + 1
+            push(wh.whr_streams, _wasm_make_stream(new_fd, po.wpd_rights))
+            return new_fd
+        end
+        i = i + 1
+    end
+    return -WASI_ERR_BADF()
+end
+
+fn srota_wasm_linear_pages_for(bytes: i64) -> i64
+    // WHY: WebAssembly linear memory grows in 65536-byte (64KB) page increments.
+    if bytes <= 0
+        return 1
+    end
+    return (bytes + 65535) / 65536
+end
+
+fn srota_wasm_poll_add(wh: WasiHostRing, poll_id: i64, kind: i64, ready: i64) -> i64
+    if wh == 0 or poll_id < 0
+        return -WASI_ERR_INVAL()
+    end
+    p = WasiPollable()
+    p.wpl_id = poll_id
+    p.wpl_kind = kind
+    p.wpl_ready = ready
+    push(wh.whr_pollables, p)
+    return 1
+end
+
+fn srota_wasm_poll_oneoff(wh: WasiHostRing) -> list
+    // WHY: Returns list of ready WasiPollable IDs matching `wasi:io/poll.poll`.
+    ready_ids = list()
+    if wh != 0
+        i = 0
+        n = len(wh.whr_pollables)
+        while i < n
+            p = wh.whr_pollables[i]
+            if p.wpl_ready != 0
+                push(ready_ids, p.wpl_id)
+            end
+            i = i + 1
+        end
+    end
+    return ready_ids
+end
+
+fn srota_wasm_host_ring_submit(wh: WasiHostRing, op: i64, fd: i64, addr: i64, nbytes: i64, tag: i64) -> i64
+    if wh == 0
+        return -WASI_ERR_INVAL()
+    end
+    sqe = srota_sqe_make(op, 0, fd, addr, nbytes, 0, tag)
+    return srota_ring_push_sqe(wh.whr_ring, sqe)
+end

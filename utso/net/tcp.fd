@@ -5,7 +5,7 @@
 @! ============================================================================
 
 import "utso/os/syscalls"
-import "utso/net/dns_client"
+import "utso/net/dns"
 
 @! ----------------------------------------------------------------------------
 @! 1. Socket Constants & Bitwise Endian Helpers

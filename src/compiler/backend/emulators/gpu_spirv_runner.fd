@@ -133,3 +133,94 @@ fn gpu_spirv_runner_load_file runner file_path
         d_i = d_i + 4
     end
     return gpu_spirv_runner_load_words(runner, words_list)
+
+fn gpu_spirv_runner_exec_i64 runner args_list
+    // WHY: Executes decoded Khronos SPIR-V SSA arithmetic (OpConstant, OpFunctionParameter,
+    // OpSNegate, OpIAdd, OpISub, OpIMul, OpSDiv, OpSMod, OpCopyObject, OpReturnValue)
+    // in memory with 0 Vulkan SDK / 0 external drivers.
+    if runner == 0 or runner.gsr_is_valid_spirv == 0
+        return 0
+    end
+    words = runner.gsr_spirv_words
+    wlen = len(words)
+    vals = dict()
+    param_idx = 0
+    last_val = 0
+    cursor = 5
+    while cursor < wlen
+        w = words[cursor]
+        wc = w / 65536
+        op = w % 65536
+        if wc <= 0 or cursor + wc > wlen
+            break
+        end
+        if op == 43 and wc >= 4
+            res_id = words[cursor + 2]
+            lo32 = words[cursor + 3] & 4294967295
+            hi32 = 0
+            if wc >= 5
+                hi32 = words[cursor + 4] & 4294967295
+            end
+            cval = lo32 | (hi32 << 32)
+            if wc == 4 and (lo32 & 2147483648) != 0
+                cval = lo32 | (-4294967296)
+            end
+            vals[str(res_id)] = cval
+        elif op == 55 and wc >= 3
+            res_id = words[cursor + 2]
+            aval = 0
+            if args_list != 0 and param_idx < len(args_list)
+                aval = get(args_list, param_idx)
+            end
+            vals[str(res_id)] = aval
+            param_idx = param_idx + 1
+            last_val = aval
+        elif op == 126 and wc >= 4
+            res_id = words[cursor + 2]
+            op0 = str(words[cursor + 3])
+            v0 = 0
+            if has_key(vals, op0) == 1 v0 = vals[op0] end
+            out_v = 0 - v0
+            vals[str(res_id)] = out_v
+            last_val = out_v
+        elif (op == 128 or op == 130 or op == 132 or op == 135 or op == 139) and wc >= 5
+            res_id = words[cursor + 2]
+            k_l = str(words[cursor + 3])
+            k_r = str(words[cursor + 4])
+            lv = 0
+            rv = 0
+            if has_key(vals, k_l) == 1 lv = vals[k_l] end
+            if has_key(vals, k_r) == 1 rv = vals[k_r] end
+            out_v = 0
+            if op == 128
+                out_v = lv + rv
+            elif op == 130
+                out_v = lv - rv
+            elif op == 132
+                out_v = lv * rv
+            elif op == 135
+                if rv != 0 out_v = lv / rv end
+            elif op == 139
+                if rv != 0 out_v = lv % rv end
+            end
+            vals[str(res_id)] = out_v
+            last_val = out_v
+        elif op == 83 and wc >= 4
+            res_id = words[cursor + 2]
+            src_k = str(words[cursor + 3])
+            sv = 0
+            if has_key(vals, src_k) == 1 sv = vals[src_k] end
+            vals[str(res_id)] = sv
+            last_val = sv
+        elif op == 254 and wc >= 2
+            rk = str(words[cursor + 1])
+            if has_key(vals, rk) == 1
+                return vals[rk]
+            end
+            return last_val
+        elif op == 253
+            return last_val
+        end
+        cursor = cursor + wc
+    end
+    return last_val

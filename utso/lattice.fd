@@ -1,0 +1,10 @@
+#![loose]
+//============================================================================
+// Fondi 0.0.01 Standard Library — Lattice CRDT Gateway Module
+// Module: utso/lattice.fd
+//============================================================================
+// WHY: Single-import gateway exposing lock-free Join-Semilattice CRDTs
+// (`MaxLattice`, `MinLattice`, `GSetLattice`, `LWWRegister`, `PNCounter`)
+// and algebraic ACI property verification (`lattice_check_laws`).
+
+include "utso/lattice/mod.fd"

@@ -29,6 +29,8 @@ include "src/compiler/middleend/opt/passes/pass_egraph.fd"
 include "src/compiler/middleend/opt/passes/pass_range_bce.fd"
 include "src/compiler/middleend/opt/passes/pass_vectorize.fd"
 include "src/compiler/middleend/opt/passes/pass_mem2reg.fd"
+include "src/compiler/rvsdg/rvsdg_ir.fd"
+include "src/compiler/cmc/pass_fbip.fd"
 
 //── 1. Pass Manager Structure ─────────────────────────────────────────────────
 
@@ -182,11 +184,30 @@ fn pass_manager_run_on_function pm fn_obj
 
         iter = iter + 1
 
-    // Dominance Range & Loop Bounds-Check Elimination + Auto-SIMD Loop Vectorization (-O2/-O3)
+    // Dominance Range & Loop Bounds-Check Elimination + RVSDG/Aegraph + Perceus FBIP + Unroll + SIMD (-O2/-O3)
     if pm.opt_level >= 2
+        ae_hits = rvsdg_Aegraph_optimize(fn_obj, "x86_64")
+        pm.stat_passes_run = pm.stat_passes_run + 1
+        if ae_hits > 0 and pm.verify_each_pass == 1
+            ir_verify_function(fn_obj)
+        end
+
+        fbip_hits = pass_fbip_run(fn_obj)
+        pm.stat_passes_run = pm.stat_passes_run + 1
+        if fbip_hits > 0 and pm.verify_each_pass == 1
+            ir_verify_function(fn_obj)
+        end
+
         bce_hits = pass_range_bce_run(fn_obj)
         pm.stat_passes_run = pm.stat_passes_run + 1
         if bce_hits > 0 and pm.verify_each_pass == 1
+            ir_verify_function(fn_obj)
+        end
+
+        unr_hits = pass_unroll_run(fn_obj)
+        pm.stat_unroll = pm.stat_unroll + unr_hits
+        pm.stat_passes_run = pm.stat_passes_run + 1
+        if unr_hits > 0 and pm.verify_each_pass == 1
             ir_verify_function(fn_obj)
         end
 

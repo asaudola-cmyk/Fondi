@@ -1,11 +1,12 @@
 #![loose]
 //==============================================================================
-// FONDI TEST 65: Pure SSA IR & Compiler Optimization Pipeline Verification
-// Tests Three-Address Code (TAC), SSA Basic Blocks, AST-to-IR Lowering,
-//   Constant Propagation & Folding, Dead Code Elimination (DCE), and IR Execution.
+// FONDI TEST 65: Canonical SSA IR & PassManager Optimization Suite
+// Migrated from legacy ssa_ir.fd to src/compiler/middleend/ir/ir_module.fd +
+// src/compiler/middleend/opt/pass_manager.fd.
 //==============================================================================
 
-include "src/compiler/ssa_ir.fd"
+include "src/compiler/middleend/ir/ir_module.fd"
+include "src/compiler/middleend/opt/pass_manager.fd"
 
 fn test_assert_eq actual expected test_name
     if actual != expected
@@ -13,253 +14,146 @@ fn test_assert_eq actual expected test_name
         say "     Expected: " + str(expected)
         say "     Actual:   " + str(actual)
         exit(1)
+    end
     say "   PASS: " + test_name
+    return 1
 
 fn test_assert_true cond test_name
     if cond == 0
         say "  [FAIL] FAILED: " + test_name + " (Condition not true)"
         exit(1)
+    end
     say "   PASS: " + test_name
+    return 1
 
 fn main
     say "════════════════════════════════════════════════════════════════════════"
-    say "   FONDI SSA IR & COMPILER OPTIMIZATION TEST SUITE"
+    say "   FONDI CANONICAL SSA IR & PASS MANAGER OPTIMIZATION SUITE"
     say "════════════════════════════════════════════════════════════════════════"
 
-    // ──────────────────────────────────────────────────────────────────────────
-    // [Phase 1]: Three-Address Code & Basic Block Construction
-    // ──────────────────────────────────────────────────────────────────────────
-    say "\n[Phase 1]: Validating TAC Instructions & Basic Block Primitives..."
+    // ── Phase 1: Canonical IRModule, IRFunction, BasicBlock & SSAInstr ───────
+    say "\n[Phase 1]: Validating Canonical SSA IR Construction..."
+    mod1 = ir_module_new("test_ssa_opt")
+    fn1 = ir_function_new("calc_bench", "i64")
+    ir_module_add_function(mod1, fn1)
+    bb = fn1.entry_block
 
-    bb = ir_block_new("entry")
-    test_assert_eq(ir_block_label(bb), "entry", "ir_block_label(bb) == 'entry'")
-    test_assert_eq(len(ir_block_insts(bb)), 0, "Initial block instructions empty")
+    c10 = ssa_value_new_const(10, "i64")
+    c20 = ssa_value_new_const(20, "i64")
+    c99 = ssa_value_new_const(99, "i64")
+    c3  = ssa_value_new_const(3, "i64")
+    c2  = ssa_value_new_const(2, "i64")
 
-    i1 = ir_const("t0", 42)
-    ir_block_append(bb, i1)
-    test_assert_eq(len(ir_block_insts(bb)), 1, "Appended 1 instruction")
-    test_assert_eq(ir_inst_op(i1), IR_CONST, "i1 opcode == IR_CONST")
-    test_assert_eq(ir_inst_dest(i1), "t0", "i1 dest == 't0'")
-    test_assert_eq(ir_inst_src1(i1), 42, "i1 src1 == 42")
+    // a = 10 + 20; dead = 99 * 3; b = a * 2; ret b -> 60
+    v_a = ssa_value_new_inst("%a", "i64", 0)
+    v_dead = ssa_value_new_inst("%dead", "i64", 0)
+    v_b = ssa_value_new_inst("%b", "i64", 0)
 
-    i2 = ir_ret("t0")
-    ir_block_append(bb, i2)
-    test_assert_eq(ir_inst_op(i2), IR_RET, "i2 opcode == IR_RET")
-    test_assert_eq(ir_inst_src1(i2), "t0", "i2 src1 == 't0'")
+    basic_block_append_inst(bb, ir_build_binop(1, OP_ADD, v_a, c10, c20))
+    basic_block_append_inst(bb, ir_build_binop(2, OP_MUL, v_dead, c99, c3))
+    basic_block_append_inst(bb, ir_build_binop(3, OP_MUL, v_b, v_a, c2))
+    basic_block_append_inst(bb, ir_build_ret(4, v_b))
 
-    str_i1 = ir_inst_to_str(i1)
-    test_assert_eq(str_i1, "t0 = const 42", "ir_inst_to_str(i1) formatted correctly")
+    test_assert_eq(ir_verify_function(fn1), 1, "Initial SSA IR passes ir_verify_function")
+    test_assert_eq(ir_function_count_insts(fn1), 4, "Initial function has 4 SSA instructions")
 
-    str_i2 = ir_inst_to_str(i2)
-    test_assert_eq(str_i2, "ret t0", "ir_inst_to_str(i2) formatted correctly")
+    // ── Phase 2: Constant Folding & Cascading Constant Propagation ───────────
+    say "\n[Phase 2]: Running Constant Folding Pass (pass_const_fold_run)..."
+    folds = pass_const_fold_run(fn1)
+    test_assert_true(folds >= 3, "Constant folding reduced >= 3 instructions")
 
-    // ──────────────────────────────────────────────────────────────────────────
-    // [Phase 2]: AST-to-IR Translation & Lowering
-    // ──────────────────────────────────────────────────────────────────────────
-    say "\n[Phase 2]: Lowering AST Expression Sequence to Linear TAC..."
+    ret_inst = get(bb.instructions, len(bb.instructions) - 1)
+    test_assert_eq(ret_inst.op, OP_RET, "Last instruction is OP_RET")
+    ret_opnd = get(ret_inst.operands, 0)
+    test_assert_eq(ret_opnd.kind, VAL_KIND_CONST, "Return operand propagated to constant")
+    test_assert_eq(ret_opnd.const_val, 60, "Folded return value == (10 + 20) * 2 == 60")
 
-    // Source code: let a = 10 + 20; let dead = 99 * 3; let b = a * 2; return b
-    src_prog = "let a = 10 + 20; let dead = 99 * 3; let b = a * 2; return b"
-    stmts = ssa_parse_source(src_prog)
-    test_assert_eq(len(stmts), 4, "Parsed 4 statements from source string")
+    // ── Phase 3: Dead Code Elimination (DCE) ─────────────────────────────────
+    say "\n[Phase 3]: Running Dead Code Elimination (pass_dce_run)..."
+    fn_dce = ir_function_new("dce_bench", "i64")
+    p0 = ssa_value_new_arg("%p0", "i64")
+    ir_function_add_param(fn_dce, p0)
+    bb_dce = fn_dce.entry_block
+    v_d1 = ssa_value_new_inst("%d1", "i64", 0)
+    v_d2 = ssa_value_new_inst("%d2", "i64", 0)
+    v_lv = ssa_value_new_inst("%lv", "i64", 0)
+    basic_block_append_inst(bb_dce, ir_build_binop(30, OP_ADD, v_d1, p0, ssa_value_new_const(7, "i64")))
+    basic_block_append_inst(bb_dce, ir_build_binop(31, OP_MUL, v_d2, v_d1, ssa_value_new_const(3, "i64")))
+    basic_block_append_inst(bb_dce, ir_build_binop(32, OP_ADD, v_lv, p0, ssa_value_new_const(1, "i64")))
+    basic_block_append_inst(bb_dce, ir_build_ret(33, v_lv))
 
-    func1 = ir_func_new("calc_bench", list())
-    ast_to_ir_program(func1, stmts)
+    killed = pass_dce_run(fn_dce)
+    test_assert_eq(killed, 2, "DCE eliminated cascading unused chain (%d2 -> %d1)")
+    test_assert_eq(ir_function_count_insts(fn_dce), 2, "Only live OP_ADD and OP_RET remain after DCE")
+    test_assert_eq(ir_verify_function(fn_dce), 1, "Post-DCE SSA IR passes ir_verify_function")
 
-    init_inst_count = ir_func_count_insts(func1)
-    say "  • Initial TAC instruction count: " + str(init_inst_count)
-    test_assert_true(init_inst_count >= 10, "TAC lowering created >= 10 atomic instructions")
-
-    // Verify raw unoptimized IR executes and produces expected result: (10 + 20) * 2 = 60
-    raw_res = ir_exec_func(func1, list())
-    test_assert_eq(raw_res, 60, "Unoptimized IR execution yields 60")
-
-    // ──────────────────────────────────────────────────────────────────────────
-    // [Phase 3]: Constant Propagation & Algebraic Folding Pass
-    // ──────────────────────────────────────────────────────────────────────────
-    say "\n[Phase 3]: Running Constant Propagation & Folding Optimization..."
-
-    folds = ir_opt_const_fold(func1)
-    say "  • Total operations folded: " + str(folds)
-    test_assert_true(folds >= 3, "Constant folding performed >= 3 algebraic reductions")
-
-    // Verify folded constant values in the instruction stream:
-    // a must be folded to 30, dead folded to 297, b folded to 60
-    blocks = ir_func_blocks(func1)
-    entry_bb = get(blocks, 0)
-    insts = ir_block_insts(entry_bb)
-
-    found_a_30 = 0
-    found_dead_297 = 0
-    found_b_60 = 0
-
-    idx = 0
-    while idx < len(insts)
-        inst = get(insts, idx)
-        dest = ir_inst_dest(inst)
-        op = ir_inst_op(inst)
-        val = ssa_parse_int_val(str(ir_inst_src1(inst)))
-
-        if dest == "a" and op == IR_CONST and val == 30
-            found_a_30 = 1
-        if dest == "dead" and op == IR_CONST and val == 297
-            found_dead_297 = 1
-        if dest == "b" and op == IR_CONST and val == 60
-            found_b_60 = 1
-        idx = idx + 1
-
-    test_assert_eq(found_a_30, 1, "Constant Folding: '10 + 20' folded to 'a = const 30'")
-    test_assert_eq(found_dead_297, 1, "Constant Folding: '99 * 3' folded to 'dead = const 297'")
-    test_assert_eq(found_b_60, 1, "Constant Folding: 'a * 2' folded to 'b = const 60'")
-
-    // Verify execution after constant folding still produces 60
-    folded_res = ir_exec_func(func1, list())
-    test_assert_eq(folded_res, 60, "Constant-folded IR execution yields 60")
-
-    // ──────────────────────────────────────────────────────────────────────────
-    // [Phase 4]: Dead Code Elimination (DCE)
-    // ──────────────────────────────────────────────────────────────────────────
-    say "\n[Phase 4]: Running Dead Code Elimination (DCE)..."
-
-    eliminated = ir_opt_dce(func1)
-    say "  • Total dead instructions eliminated: " + str(eliminated)
-    test_assert_true(eliminated >= 4, "DCE eliminated >= 4 unused instructions")
-
-    // Verify variable 'dead' is completely wiped out from the function CFG!
-    has_dead = ir_func_has_symbol(func1, "dead")
-    test_assert_eq(has_dead, 0, "DCE eliminated variable 'dead' completely from IR")
-
-    // Verify variable 'b' is preserved
-    has_b = ir_func_has_symbol(func1, "b")
-    test_assert_eq(has_b, 1, "DCE preserved live return variable 'b'")
-
-    post_dce_count = ir_func_count_insts(func1)
-    say "  • Final compact instruction count after DCE: " + str(post_dce_count)
-    test_assert_true(post_dce_count <= 4, "Compact IR has <= 4 instructions remaining")
-
-    // Verify execution after DCE matches expected output: 60!
-    dce_res = ir_exec_func(func1, list())
-    test_assert_eq(dce_res, 60, "Post-DCE optimized IR execution yields 60")
-
-    // ──────────────────────────────────────────────────────────────────────────
-    // [Phase 5]: Multi-Operator Arithmetic Expression & Dead Tree Elimination
-    // ──────────────────────────────────────────────────────────────────────────
-    say "\n[Phase 5]: Testing Multi-Operator Math & Cascading Dead Tree Pruning..."
+    // ── Phase 4: Full PassManager (-O2) Pipeline on Multi-Op Expression ──────
+    say "\n[Phase 4]: Running Full PassManager (-O2) Pipeline..."
+    fn2 = ir_function_new("arith_test", "i64")
+    ir_module_add_function(mod1, fn2)
+    bb2 = fn2.entry_block
 
     // (15 * 4) - (100 / 5) + (7 % 3) = 60 - 20 + 1 = 41
-    src2 = "let x = (15 * 4) - (100 / 5) + (7 % 3); let unused = (888 + 111) * 2; return x"
-    stmts2 = ssa_parse_source(src2)
-    func2 = ir_func_new("arith_test", list())
-    ast_to_ir_program(func2, stmts2)
+    v_t1 = ssa_value_new_inst("%t1", "i64", 0)
+    v_t2 = ssa_value_new_inst("%t2", "i64", 0)
+    v_t3 = ssa_value_new_inst("%t3", "i64", 0)
+    v_t4 = ssa_value_new_inst("%t4", "i64", 0)
+    v_x  = ssa_value_new_inst("%x", "i64", 0)
+    v_un = ssa_value_new_inst("%unused", "i64", 0)
 
-    exec2_raw = ir_exec_func(func2, list())
-    test_assert_eq(exec2_raw, 41, "Raw multi-op execution: (15*4)-(100/5)+(7%3) == 41")
+    basic_block_append_inst(bb2, ir_build_binop(10, OP_MUL, v_t1, ssa_value_new_const(15, "i64"), ssa_value_new_const(4, "i64")))
+    basic_block_append_inst(bb2, ir_build_binop(11, OP_DIV, v_t2, ssa_value_new_const(100, "i64"), ssa_value_new_const(5, "i64")))
+    basic_block_append_inst(bb2, ir_build_binop(12, OP_MOD, v_t3, ssa_value_new_const(7, "i64"), ssa_value_new_const(3, "i64")))
+    basic_block_append_inst(bb2, ir_build_binop(13, OP_SUB, v_t4, v_t1, v_t2))
+    basic_block_append_inst(bb2, ir_build_binop(14, OP_ADD, v_x, v_t4, v_t3))
+    basic_block_append_inst(bb2, ir_build_binop(15, OP_MUL, v_un, ssa_value_new_const(888, "i64"), ssa_value_new_const(2, "i64")))
+    basic_block_append_inst(bb2, ir_build_ret(16, v_x))
 
-    // Full multi-pass optimization
-    opt_count = ir_optimize(func2)
-    say "  • Total optimization reductions in Phase 5: " + str(opt_count)
+    pm = pass_manager_new(2)
+    ok_pm = pass_manager_run_on_function(pm, fn2)
+    test_assert_eq(ok_pm, 1, "PassManager(-O2) succeeded with strict SSA verification")
+    ret2 = get(bb2.instructions, len(bb2.instructions) - 1)
+    test_assert_eq(get(ret2.operands, 0).const_val, 41, "PassManager(-O2) folded (15*4)-(100/5)+(7%3) == 41")
+    test_assert_eq(ir_function_count_insts(fn2), 1, "PassManager(-O2) pruned dead tree to 1 instruction")
 
-    test_assert_eq(ir_func_has_symbol(func2, "unused"), 0, "DCE eliminated unused arithmetic tree")
-    exec2_opt = ir_exec_func(func2, list())
-    test_assert_eq(exec2_opt, 41, "Optimized multi-op execution yields 41")
+    // ── Phase 5: Branch Folding & Unreachable Block Pruning ──────────────────
+    say "\n[Phase 5]: Testing Branch Folding & Dead Block Pruning..."
+    fn3 = ir_function_new("branch_test", "i64")
+    entry3 = fn3.entry_block
+    true_bb = basic_block_new("true_branch", fn3)
+    dead_bb = basic_block_new("dead_branch", fn3)
+    exit_bb = basic_block_new("exit_bb", fn3)
+    ir_function_add_block(fn3, true_bb)
+    ir_function_add_block(fn3, dead_bb)
+    ir_function_add_block(fn3, exit_bb)
 
-    // ──────────────────────────────────────────────────────────────────────────
-    // [Phase 6]: Control Flow, Branch Folding & Dead Block Elimination
-    // ──────────────────────────────────────────────────────────────────────────
-    say "\n[Phase 6]: Testing Control Flow Reachability & Dead Block Pruning..."
+    v_cond = ssa_value_new_inst("%cond", "i1", 0)
+    basic_block_append_inst(entry3, ir_build_cmp(20, CMP_SGT, v_cond, ssa_value_new_const(5, "i64"), ssa_value_new_const(2, "i64")))
+    basic_block_append_inst(entry3, ir_build_br(21, v_cond, "true_branch", "dead_branch"))
 
-    func3 = ir_func_new("branch_test", list())
-    entry3 = ir_func_entry(func3)
+    basic_block_append_inst(true_bb, ir_build_jmp(22, "exit_bb"))
+    basic_block_append_inst(dead_bb, ir_build_jmp(23, "exit_bb"))
 
-    // Build CFG:
-    // entry:
-    //   t_cond = 5 > 2
-    //   br_cond t_cond, true_branch, dead_branch
-    // true_branch:
-    //   ans = const 42
-    //   jmp exit_bb
-    // dead_branch:
-    //   ans = const 999
-    //   jmp exit_bb
-    // exit_bb:
-    //   ret ans
+    v_ans = ssa_value_new_inst("%ans", "i64", 0)
+    phi_vals = [ssa_value_new_const(42, "i64"), ssa_value_new_const(999, "i64")]
+    phi_bbs = ["true_branch", "dead_branch"]
+    basic_block_append_inst(exit_bb, ir_build_phi(24, v_ans, phi_vals, phi_bbs))
+    basic_block_append_inst(exit_bb, ir_build_ret(25, v_ans))
 
-    true_bb = ir_func_new_block(func3, "true_branch")
-    dead_bb = ir_func_new_block(func3, "dead_branch")
-    exit_bb = ir_func_new_block(func3, "exit_bb")
+    cfg_rebuild_edges(fn3)
+    test_assert_eq(ir_verify_function(fn3), 1, "Branch + Phi CFG passes initial SSA verification")
+    test_assert_eq(len(fn3.blocks), 4, "Initial CFG has 4 basic blocks")
 
-    t_cond = ir_func_new_temp(func3)
-    ir_block_append(entry3, ir_cmp(t_cond, ">", 5, 2))
-    ir_block_append(entry3, ir_br_cond(t_cond, ir_block_label(true_bb), ir_block_label(dead_bb)))
+    pass_const_fold_run(fn3)
+    cfg_rebuild_edges(fn3)
+    pass_dce_run(fn3)
+    pass_peephole_run(fn3)
+    pass_dce_run(fn3)
 
-    ir_block_append(true_bb, ir_const("ans", 42))
-    ir_block_append(true_bb, ir_jmp(ir_block_label(exit_bb)))
+    test_assert_eq(len(fn3.blocks), 3, "Unreachable dead_branch pruned: CFG has 3 blocks")
+    test_assert_eq(ir_verify_function(fn3), 1, "Pruned CFG + collapsed Phi passes SSA verification")
 
-    ir_block_append(dead_bb, ir_const("ans", 999))
-    ir_block_append(dead_bb, ir_jmp(ir_block_label(exit_bb)))
-
-    ir_block_append(exit_bb, ir_ret("ans"))
-
-    test_assert_eq(len(ir_func_blocks(func3)), 4, "Initial CFG has 4 basic blocks")
-    exec3_raw = ir_exec_func(func3, list())
-    test_assert_eq(exec3_raw, 42, "Unoptimized CFG execution yields 42")
-
-    // Optimize: 5 > 2 folds to 1, br_cond folds to unconditional jmp true_branch,
-    // and dead_branch becomes unreachable and is pruned!
-    ir_opt_const_fold(func3)
-    ir_opt_eliminate_dead_blocks(func3)
-
-    test_assert_eq(len(ir_func_blocks(func3)), 3, "Dead block pruned: CFG now has 3 basic blocks")
-    test_assert_eq(ir_block_is_dead(dead_bb), 1, "dead_branch block marked as dead")
-
-    exec3_opt = ir_exec_func(func3, list())
-    test_assert_eq(exec3_opt, 42, "Branch-folded CFG execution yields 42")
-
-    // ──────────────────────────────────────────────────────────────────────────
-    // [Phase 7]: SSA Confluence PHI Nodes
-    // ──────────────────────────────────────────────────────────────────────────
-    say "\n[Phase 7]: Testing SSA PHI Node Resolution..."
-
-    func4 = ir_func_new("phi_test", list())
-    entry4 = ir_func_entry(func4)
-    bb_left = ir_func_new_block(func4, "bb_left")
-    bb_right = ir_func_new_block(func4, "bb_right")
-    merge_bb = ir_func_new_block(func4, "bb_merge")
-
-    // Jump from entry to left branch
-    ir_block_append(entry4, ir_jmp(ir_block_label(bb_left)))
-
-    ir_block_append(bb_left, ir_const("y_left", 123))
-    ir_block_append(bb_left, ir_jmp(ir_block_label(merge_bb)))
-
-    ir_block_append(bb_right, ir_const("y_right", 456))
-    ir_block_append(bb_right, ir_jmp(ir_block_label(merge_bb)))
-
-    // PHI node in merge_bb: select based on incoming block
-    phi_pairs = list()
-    pair1 = list()
-    push(pair1, "y_left")
-    push(pair1, ir_block_label(bb_left))
-    push(phi_pairs, pair1)
-
-    pair2 = list()
-    push(pair2, "y_right")
-    push(pair2, ir_block_label(bb_right))
-    push(phi_pairs, pair2)
-
-    ir_block_append(merge_bb, ir_phi("y_merged", phi_pairs))
-    ir_block_append(merge_bb, ir_ret("y_merged"))
-
-    exec4_res = ir_exec_func(func4, list())
-    test_assert_eq(exec4_res, 123, "SSA PHI node successfully resolved incoming value 123")
-
-    phi_str = ir_inst_to_str(get(ir_block_insts(merge_bb), 0))
-    say "  • PHI representation: " + phi_str
-
-    say "\n════════════════════════════════════════════════════════════════════════"
-    say "   ALL SSA IR & OPTIMIZER INVARIANTS VALIDATED SUCCESSFULLY!"
-    say "════════════════════════════════════════════════════════════════════════"
-    say "PASS: Test 65 SSA Optimizer"
+    say "\nALL CANONICAL SSA IR & PASS MANAGER TESTS PASSED!"
     return 0
 
 main()

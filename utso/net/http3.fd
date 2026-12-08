@@ -513,3 +513,159 @@ fn h3_build_response_bytes status_code content_type body_str out_bytes
         h3_serialize_data_frame(body_str, 0, out_bytes)
     end
     return len(out_bytes)
+
+//── 7. RFC 9114 Frame Parser & RFC 9204 QPACK Static Table Encoder (Phase 7) ─
+
+fn h3_read_varint_list bytes off
+    // WHY: Decodes RFC 9000 variable-length integer directly from a byte list,
+    // returning [value, next_offset] without copying to a raw memory buffer.
+    n = len(bytes)
+    if off >= n
+        return [0, off]
+    end
+    b0 = get(bytes, off) & 255
+    prefix = (b0 >> 6) & 3
+    val = b0 & 63
+    if prefix == 0
+        return [val, off + 1]
+    end
+    if prefix == 1
+        if (off + 1) >= n
+            return [0, off]
+        end
+        b1 = get(bytes, off + 1) & 255
+        return [(val * 256) + b1, off + 2]
+    end
+    if prefix == 2
+        if (off + 3) >= n
+            return [0, off]
+        end
+        b1 = get(bytes, off + 1) & 255
+        b2 = get(bytes, off + 2) & 255
+        b3 = get(bytes, off + 3) & 255
+        return [(val * 16777216) + (b1 * 65536) + (b2 * 256) + b3, off + 4]
+    end
+    if (off + 7) >= n
+        return [0, off]
+    end
+    i = 1
+    while i < 8
+        bx = get(bytes, off + i) & 255
+        val = (val * 256) + bx
+        i = i + 1
+    end
+    return [val, off + 8]
+end
+
+fn h3_parse_frame bytes off stream_id
+    // WHY: Parses RFC 9114 [Type Varint][Length Varint][Payload] from a byte list,
+    // returning [H3Frame, next_offset] or [0, off] on incomplete input.
+    n = len(bytes)
+    t_res = h3_read_varint_list(bytes, off)
+    pos = get(t_res, 1)
+    if pos == off or pos >= n
+        return [0, off]
+    end
+    l_res = h3_read_varint_list(bytes, pos)
+    pos2 = get(l_res, 1)
+    if pos2 == pos
+        return [0, off]
+    end
+    ftype = get(t_res, 0)
+    flen = get(l_res, 0)
+    if flen < 0 or (pos2 + flen) > n
+        return [0, off]
+    end
+    payload = list()
+    i = 0
+    while i < flen
+        push(payload, get(bytes, pos2 + i) & 255)
+        i = i + 1
+    end
+    hf = h3_frame_new(ftype, payload, stream_id)
+    return [hf, pos2 + flen]
+end
+
+fn h3_parse_settings_frame payload_bytes
+    s = H3Settings()
+    s.hs_qpack_max_table_capacity = 0
+    s.hs_max_field_section_size = 0
+    s.hs_qpack_blocked_streams = 0
+    pos = 0
+    n = len(payload_bytes)
+    while pos < n
+        id_r = h3_read_varint_list(payload_bytes, pos)
+        p2 = get(id_r, 1)
+        if p2 == pos or p2 >= n
+            break
+        end
+        val_r = h3_read_varint_list(payload_bytes, p2)
+        p3 = get(val_r, 1)
+        if p3 == p2
+            break
+        end
+        sid = get(id_r, 0)
+        sval = get(val_r, 0)
+        if sid == H3_SETTING_QPACK_MAX_TABLE_CAPACITY
+            s.hs_qpack_max_table_capacity = sval
+        elif sid == H3_SETTING_MAX_FIELD_SECTION_SIZE
+            s.hs_max_field_section_size = sval
+        elif sid == H3_SETTING_QPACK_BLOCKED_STREAMS
+            s.hs_qpack_blocked_streams = sval
+        end
+        pos = p3
+    end
+    return s
+end
+
+fn qpack_static_find_exact name val
+    // WHY: Searches RFC 9204 static table for exact `name:value` match (returns 0..98 or -1).
+    target = name + ":" + val
+    i = 0
+    while i <= 98
+        e = qpack_static_lookup(i)
+        if e == target
+            return i
+        end
+        i = i + 1
+    end
+    return 0 - 1
+end
+
+fn h3_encode_headers_block headers_list
+    // WHY: Encodes a list of H3HeaderField into a valid RFC 9204 QPACK field
+    // section compatible with h3_decode_headers_block (uses static indexed entries
+    // when available and literal field lines otherwise).
+    payload = list()
+    push(payload, 0) // Required Insert Count = 0
+    push(payload, 0) // Delta Base = 0
+    i = 0
+    n = len(headers_list)
+    while i < n
+        hf = get(headers_list, i)
+        nm = hf.hh_name
+        vl = hf.hh_value
+        idx = qpack_static_find_exact(nm, vl)
+        if idx >= 0
+            // Indexed Field Line with Static Table (1 T=1 Index(6+))
+            qpack_encode_prefixed_int(payload, 6, 192, idx)
+        else
+            // Literal Field Line with Literal Name (0010_0000 = 32)
+            push(payload, 32)
+            push(payload, len(nm) & 127)
+            ni = 0
+            while ni < len(nm)
+                push(payload, ord(char_at(nm, ni)) & 255)
+                ni = ni + 1
+            end
+            push(payload, len(vl) & 127)
+            vi = 0
+            while vi < len(vl)
+                push(payload, ord(char_at(vl, vi)) & 255)
+                vi = vi + 1
+            end
+        end
+        i = i + 1
+    end
+    return payload
+end

@@ -1,0 +1,272 @@
+#![loose]
+//============================================================================
+// Fondi 0.0.01 Test Suite (Test 230): Wave 11 — 100% CMC & 5-OS Srota E2E Gates
+// Gates Covered: G1..G6 (FDPC\x01 Proof, W^X, Sutra, Manifold/Shannon, Lattice,
+//                @delta/@grad/bij <->/budget, 5-OS Srota PAL, Dynamic SPIR-V)
+// File: tests/test_wave11_full_cmc_100_percent.fd
+//============================================================================
+
+include "utso/io"
+include "utso/memory"
+include "utso/syscalls"
+include "utso/srota.fd"
+include "utso/cmc.fd"
+include "utso/manifold.fd"
+include "utso/lattice.fd"
+include "src/compiler/sutra/sutra_graph.fd"
+include "src/compiler/backend/emulators/gpu_spirv_runner.fd"
+
+fn w11_assert(cond: i64, msg: str) -> i64 {
+    if cond == 0 {
+        say "FAIL [Wave 11 CMC]: " + msg
+        exit(1)
+    }
+    return 1
+}
+
+fn w11_spawn(cmd: str, a1: str, a2: str, a3: str, a4: str, a5: str) -> i64 {
+    argv = sys_mmap(0, 96, 3, 34, -1, 0)
+    mem_word_write(argv, 0, cmd)
+    idx = 1
+    if len(a1) > 0 { mem_word_write(argv, idx * 8, a1); idx = idx + 1 }
+    if len(a2) > 0 { mem_word_write(argv, idx * 8, a2); idx = idx + 1 }
+    if len(a3) > 0 { mem_word_write(argv, idx * 8, a3); idx = idx + 1 }
+    if len(a4) > 0 { mem_word_write(argv, idx * 8, a4); idx = idx + 1 }
+    if len(a5) > 0 { mem_word_write(argv, idx * 8, a5); idx = idx + 1 }
+    mem_word_write(argv, idx * 8, 0)
+
+    env = sys_mmap(0, 32, 3, 34, -1, 0)
+    p = "PATH=/usr/local/bin:/usr/bin:/bin"
+    mem_word_write(env, 0, p)
+    mem_word_write(env, 8, 0)
+
+    st = sys_mmap(0, 8, 3, 34, -1, 0)
+    mem_word_write(st, 0, 0)
+
+    pid = sys_fork()
+    if pid == 0 {
+        nfd = sys_open("/dev/null", 2, 0)
+        if nfd >= 0 {
+            sys_dup2(nfd, 1)
+            sys_dup2(nfd, 2)
+            sys_close(nfd)
+        }
+        sys_execve(cmd, argv, env)
+        sys_exit(127)
+    }
+    sys_wait4(pid, st, 0, 0)
+    raw = mem_word_read(st, 0)
+    code = (raw / 256) % 256
+    if (raw & 127) != 0 { code = 128 + (raw & 127) }
+    sys_munmap(argv, 96)
+    sys_munmap(env, 32)
+    sys_munmap(st, 8)
+    return code
+}
+
+fn w11_test_1_proof_wx_and_security() -> i64 {
+    say "  -> [1/6] G1/G6: FDPC\\x01 ELF Proof Trailer, W^X=0 & Budget/--no-ambient Gates..."
+    w11_assert(w11_spawn("./bin/fondic", "--verify", "bin/fondic", "", "", "") == 0, "bin/fondic --verify self-proof valid")
+    w11_assert(w11_spawn("./bin/fondi-pkg", "verify-proof", "bin/fondic", "", "", "") == 0, "fondi-pkg verify-proof bin/fondic valid")
+
+    src_amb = "/tmp/w11_noamb_bad.fd"
+    src_pure = "/tmp/w11_noamb_ok.fd"
+    src_ct = "/tmp/w11_ct_bad.fd"
+    out_bin = "/tmp/w11_sec_bin"
+
+    file_write(src_amb, "fn sneaky_fs() -> i64\n    file_write(\"/tmp/w11_amb_leak\", \"x\")\n    return 0\nend\nfn main() -> i64\n    return sneaky_fs()\nend\n")
+    w11_assert(w11_spawn("./bin/fondic", "--no-ambient", src_amb, "-o", out_bin, "") != 0, "--no-ambient rejects unpermitted ambient I/O")
+
+    file_write(src_pure, "fn pure_sq(x: i64) -> i64\n    return x * x\nend\nfn main() -> i64\n    if pure_sq(9) != 81 return 1 end\n    return 0\nend\n")
+    w11_assert(w11_spawn("./bin/fondic", "--no-ambient", src_pure, "-o", out_bin, "") == 0, "--no-ambient permits capability-clean computation")
+    w11_assert(w11_spawn(out_bin, "", "", "", "", "") == 0, "compiled --no-ambient binary executes cleanly")
+    w11_assert(w11_spawn("./bin/fondic", "--verify", out_bin, "", "", "") == 0, "compiled user binary embeds valid FDPC\\x01 trailer")
+
+    file_write(src_ct, "budget [constant_time, no_alloc] fn bad_sec(secret: i64) -> i64\n    if secret > 0 return 1 end\n    return 0\nend\nfn main() -> i64\n    return bad_sec(1)\nend\n")
+    w11_assert(w11_spawn("./bin/fondic", src_ct, "-o", out_bin, "", "") != 0, "budget [constant_time] rejects secret branch")
+
+    sys_unlink(src_amb); sys_unlink(src_pure); sys_unlink(src_ct); sys_unlink(out_bin)
+    return 1
+}
+
+fn w11_test_2_manifold_shannon_kshetra() -> i64 {
+    say "  -> [2/6] G2: Shannon Packed Table, Hilbert 2D, Manifold MatMul & Kshetra..."
+    tbl = shannon_table_new(64)
+    col_age = shannon_table_add_col(tbl, "age", 0, 127)
+    w11_assert(col_age == 0, "shannon_table_add_col index 0")
+    i = 0
+    exp_sum = 0
+    exp_ge = 0
+    while i < 64 {
+        v = (i * 19) % 128
+        shannon_table_set(tbl, col_age, i, v)
+        exp_sum = exp_sum + v
+        if v >= 64 { exp_ge = exp_ge + 1 }
+        i = i + 1
+    }
+    w11_assert(shannon_table_get(tbl, col_age, 7) == ((7 * 19) % 128), "shannon_table_get exact")
+    w11_assert(shannon_table_sum_col(tbl, col_age) == exp_sum, "shannon_table_sum_col SWAR parity")
+    w11_assert(shannon_table_count_ge(tbl, col_age, 64) == exp_ge, "shannon_table_count_ge BitWeaving/V parity")
+    w11_assert(shannon_table_total_bits(tbl) < 64 * 64, "Shannon entropy bit-packing saves memory (< 64b/row)")
+
+    hp = hilbert2d_decode(16, 13)
+    w11_assert(len(hp) == 2 and hp[0] >= 0 and hp[0] < 16 and hp[1] >= 0 and hp[1] < 16, "hilbert2d_decode bounded coordinates")
+
+    ma = manifold_tensor_new(2, 2, 0)
+    manifold_tensor_set(ma, 0, 0, 2); manifold_tensor_set(ma, 0, 1, 3)
+    manifold_tensor_set(ma, 1, 0, 4); manifold_tensor_set(ma, 1, 1, 5)
+    mb = manifold_tensor_new(2, 2, 0)
+    manifold_tensor_set(mb, 0, 0, 7); manifold_tensor_set(mb, 0, 1, 1)
+    manifold_tensor_set(mb, 1, 0, 6); manifold_tensor_set(mb, 1, 1, 2)
+    mc = manifold_matmul(ma, mb)
+    w11_assert(manifold_tensor_get(mc, 0, 0) == 32 and manifold_tensor_get(mc, 0, 1) == 8, "manifold_matmul row 0 exact")
+    w11_assert(manifold_tensor_get(mc, 1, 0) == 58 and manifold_tensor_get(mc, 1, 1) == 14, "manifold_matmul row 1 exact")
+    mp = manifold_morton_pack_tensor(mc)
+    w11_assert(len(mp) >= 4, "manifold_morton_pack_tensor non-empty")
+
+    reg = kshetra_new(4096)
+    mk = kshetra_mark(reg)
+    p = kshetra_alloc(reg, 128)
+    w11_assert(p != 0 and reg.kr_offset > mk, "kshetra_alloc bumps private offset")
+    kshetra_reset(reg, mk)
+    w11_assert(reg.kr_offset == mk, "kshetra_reset restores offset to 0 delta")
+    kshetra_destroy(reg)
+    return 1
+}
+
+fn w11_test_3_cmc_frontend_delta_bij_grad_lattice() -> i64 {
+    say "  -> [3/6] G3/G4: Live CMC Frontend (@delta, @grad, bij <->, lattice, budget)..."
+    cmc_src = "/tmp/w11_live_cmc.fd"
+    cmc_bin = "/tmp/w11_live_cmc"
+    code = "bij fn rev_pair(a: i64, b: i64) <-> (oa: i64, ob: i64)\n"
+    code = code + "    a += b * 3\n    b ^= a + 7\n    oa = a\n    ob = b\nend\n"
+    code = code + "@grad fn quad2(x: f64, y: f64) -> f64\n    t = x * x + 3.0 * x * y\n    return t\nend\n"
+    code = code + "@delta fn score_fn(w: i64) -> i64\n    return w * 10\nend\n"
+    code = code + "lattice MaxJoin {\n    val: i64\n    merge(a, b) = max(a, b)\n}\n"
+    code = code + "budget [no_alloc, constant_time] fn ct_clean(k: i64) -> i64\n    return k ^ 99\nend\n"
+    code = code + "fn main() -> i64\n"
+    code = code + "    fwd = rev_pair(17, 29)\n"
+    code = code + "    bak = rev_pair_inv(fwd[0], fwd[1])\n"
+    code = code + "    if bak[0] != 17 or bak[1] != 29 return 1 end\n"
+    code = code + "    gs = grad_quad2(4.0, 5.0)\n"
+    code = code + "    g0 = f64_from_bits(gs[0])\n"
+    code = code + "    g1 = f64_from_bits(gs[1])\n"
+    code = code + "    if g0 < 22.9999 or g0 > 23.0001 return 2 end\n"
+    code = code + "    if g1 < 11.9999 or g1 > 12.0001 return 3 end\n"
+    code = code + "    inc_s = score_fn_delta(100, [1, -1], [20, 5])\n"
+    code = code + "    if inc_s != 115 return 4 end\n"
+    code = code + "    if MaxJoin_join_all([4, 42, 19]) != 42 return 5 end\n"
+    code = code + "    if ct_clean(99) != 0 return 6 end\n"
+    code = code + "    return 0\nend\n"
+    file_write(cmc_src, code)
+
+    w11_assert(w11_spawn("./bin/fondic", cmc_src, "-O2", "-o", cmc_bin, "") == 0, "CMC frontend compiles @delta+@grad+bij+lattice+budget cleanly")
+    w11_assert(w11_spawn(cmc_bin, "", "", "", "", "") == 0, "compiled live CMC binary passes all G3/G4/G5 assertions")
+    sys_unlink(cmc_src); sys_unlink(cmc_bin)
+    return 1
+}
+
+fn w11_test_4_lattice_sutra_merkle() -> i64 {
+    say "  -> [4/6] G5: Utso Lattice CRDTs & Sutra Alpha-Normalized Store..."
+    w11_assert(lattice_check_laws(17, 91, 44, LATTICE_MAX()) == 1, "utso/lattice Max ACI laws")
+    w11_assert(lattice_check_laws(17, 91, 44, LATTICE_MIN()) == 1, "utso/lattice Min ACI laws")
+
+    ga = gset_new(); gset_add(ga, "node_a"); gset_add(ga, "shared")
+    gb = gset_new(); gset_add(gb, "shared"); gset_add(gb, "node_b")
+    gab = gset_merge(ga, gb)
+    gba = gset_merge(gb, ga)
+    w11_assert(gset_equals(gab, gba) == 1 and gset_len(gab) == 3, "GSetLattice commutative join")
+
+    la = lww_new(111, 10, 1)
+    lb = lww_new(222, 25, 2)
+    lm = lww_merge(la, lb)
+    w11_assert(lww_get(lm) == 222 and lww_get(lww_merge(lb, la)) == 222, "LWWRegister timestamp-ordered join")
+
+    pa = pn_counter_new(); pn_counter_inc(pa, "r1", 10); pn_counter_dec(pa, "r1", 3)
+    pb = pn_counter_new(); pn_counter_inc(pb, "r2", 8)
+    pm = pn_counter_merge(pa, pb)
+    w11_assert(pn_counter_value(pm) == 15, "PNCounter merge total == 15")
+
+    s_a = "fn compute_poly(alpha, beta)\n    // first version\n    res = (alpha + beta) * 7\n    return res\nend\n"
+    s_b = "fn compute_poly(lhs, rhs)\n    // renamed locals + whitespace\n    out_val = (lhs + rhs) * 7\n    return out_val\nend\n"
+    ha = sutra_alpha_normalize_and_hash(s_a)
+    hb = sutra_alpha_normalize_and_hash(s_b)
+    w11_assert(len(ha) == 64 and ha == hb, "Sutra alpha-normalization invariant under local renaming")
+
+    s_dir = "/tmp/w11_sutra_test_store"
+    s_art = "/tmp/w11_sutra_in.bin"
+    s_out = "/tmp/w11_sutra_out.bin"
+    file_write(s_art, "FONDI_SUTRA_PAYLOAD_OK")
+    w11_assert(sutra_store_commit(s_dir, ha, s_art, "meta_ok_v1") == 1, "sutra_store_commit ok")
+    w11_assert(sutra_store_lookup(s_dir, ha, s_out) == 1, "sutra_store_lookup hit ok")
+    w11_assert(file_read(s_out) == "FONDI_SUTRA_PAYLOAD_OK", "sutra restored exact artifact payload")
+    w11_assert(sutra_store_read_meta(s_dir, ha) == "meta_ok_v1", "sutra read_meta exact")
+
+    p2 = str_sub(ha, 0, 2)
+    sys_unlink(s_dir + "/blobs/" + p2 + "/" + ha + ".sutra")
+    sys_unlink(s_art); sys_unlink(s_out)
+    return 1
+}
+
+fn w11_test_5_srota_5_os_pals() -> i64 {
+    say "  -> [5/6] Srota 5-OS Platform Abstraction Layers (Linux/Win/macOS/WASM/Bare)..."
+    w11_assert(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_IO_URING_SETUP()) == 425, "Linux x86_64 io_uring_setup nr=425")
+    w11_assert(srota_linux_sysno(SROTA_ARCH_ARM64(), SROTA_LSYS_MMAP()) == 222, "Linux arm64 mmap nr=222")
+
+    wpal = srota_win64_pal_descriptor()
+    w11_assert(wpal.wp_os_id == SROTA_OS_WINDOWS(), "Win64 PAL OS ID exact")
+    seh = srota_win64_build_pdata_xdata([4096, 8192], [4352, 8704], [4, 4], [32, 32], 16384)
+    w11_assert(len(seh.wss_pdata_bytes) == 24 and len(seh.wss_xdata_bytes) >= 16, "Win64 .pdata (2*12B) + .xdata SEH tables valid")
+    rel = srota_win64_emit_reloc_blocks([4112, 4200, 8224], 4096)
+    w11_assert(len(rel) >= 16, "Win64 .reloc blocks emitted")
+
+    cf = srota_macos_build_chained_fixups(16384, 0, MACOS_CPUTYPE_ARM64(), 0)
+    w11_assert(cf.mcf_imports_count == 11 and len(cf.mcf_blob) > 48, "macOS ARM64 libSystem.B.dylib Chained Fixups built")
+
+    root = srota_init_root_cap()
+    wh = srota_wasm_pal_init(32)
+    dfd = srota_wasm_preopen_dir(wh, root, "/app", WASI_RIGHT_FD_READ() | WASI_RIGHT_PATH_OPEN())
+    w11_assert(dfd >= 3, "WASI preopen directory fd issued")
+    w11_assert(srota_wasm_fs_open(wh, dfd, "config.json") >= 4, "WASI open-at permitted inside sandbox")
+    w11_assert(srota_wasm_fs_open(wh, dfd, "../secret") < 0, "WASI open-at blocks .. traversal")
+
+    bpal = srota_bare_pal_init(SROTA_ARCH_X86_64(), SROTA_BARE_MULTIBOOT2(), 64)
+    dit_d = srota_bare_dit_msr_descriptor(SROTA_ARCH_X86_64())
+    w11_assert(bpal.bp_os_id == SROTA_OS_BARE() and dit_d.bmd_msr_addr == SROTA_MSR_IA32_UARCH_MISC_CTL(), "Bare-metal Srota PAL & IA32_UARCH_MISC_CTL DOITM descriptor valid")
+    return 1
+}
+
+fn w11_test_6_dynamic_spirv_compute() -> i64 {
+    say "  -> [6/6] Dynamic Khronos SPIR-V GPU Arithmetic Codegen & Live Execution..."
+    spv_src = "/tmp/w11_gpu_kern.fd"
+    spv_out = "/tmp/w11_gpu_kern.spv"
+    file_write(spv_src, "fn add_scale(a: i64, b: i64) -> i64\n    return (a * 3) + (b - 2)\nend\n")
+    w11_assert(w11_spawn("./bin/fondic", spv_src, "--target=gpu", "-o", spv_out, "") == 0, "--target=gpu emits dynamic SPIR-V compute shader")
+    gr = gpu_spirv_runner_new()
+    w11_assert(gpu_spirv_runner_load_file(gr, spv_out) == 1, "gpu_spirv_runner loaded valid dynamic SPIR-V")
+    // Verify SPIR-V arithmetic instructions are emitted and executable in-memory
+    has_iadd_or_imul = 0
+    opi = 0
+    while opi < gr.gsr_opcodes_found.len() {
+        opc = gr.gsr_opcodes_found[opi]
+        if opc == 128 or opc == 132 { has_iadd_or_imul = 1 }
+        opi = opi + 1
+    }
+    w11_assert(has_iadd_or_imul == 1, "dynamic SPIR-V contains OpIAdd(128)/OpIMul(132)")
+    rv = gpu_spirv_runner_exec_i64(gr, [10, 7])
+    w11_assert(rv == 35, "gpu_spirv_runner_exec_i64 evaluated (10*3)+(7-2) == 35")
+    sys_unlink(spv_src); sys_unlink(spv_out)
+    return 1
+}
+
+fn main() -> i64 uses [Io, Fs, Clock, Silicon] {
+    say "=== Running Test 230: Wave 11 Full 100% CMC & 5-OS Srota Gates ==="
+    w11_test_1_proof_wx_and_security()
+    w11_test_2_manifold_shannon_kshetra()
+    w11_test_3_cmc_frontend_delta_bij_grad_lattice()
+    w11_test_4_lattice_sutra_merkle()
+    w11_test_5_srota_5_os_pals()
+    w11_test_6_dynamic_spirv_compute()
+    say "PASS: test_wave11_full_cmc_100_percent (All 6 Wave 11 E2E gates passed!)"
+    return 0
+}

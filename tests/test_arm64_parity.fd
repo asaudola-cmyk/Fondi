@@ -1,38 +1,50 @@
 #![loose]
 //==============================================================================
-// FONDI TEST SUITE: ARM64 EMITTER SILICON PARITY (tests/test_arm64_parity.fd)
-//Milestone: First 1.0.0 (প্রথম ১.০.০)
-//100% Pure Fondi — Zero Foreign Dependencies
+// FONDI TEST SUITE: ARM64 SYNTHESIZER SILICON PARITY (tests/test_arm64_parity.fd)
+// Migrated from legacy arm64_emitter.fd to canonical arm64/synthesizer.fd +
+// target_machine.fd + `./bin/fondic --target=arm64`.
 //==============================================================================
 
-include "src/compiler/arm64_emitter.fd"
+include "src/compiler/backend/targets/arm64/synthesizer.fd"
+include "src/compiler/backend/targets/target_machine.fd"
 include "utso/io.fd"
 
 fn main
-    say "=== FONDI ARM64 SILICON EMITTER PARITY TEST ==="
+    say "=== FONDI ARM64 SILICON SYNTHESIZER PARITY TEST ==="
 
-    bin_path = "/tmp/test_arm_bin"
-    // WHY: Use native ARM64 emitter to synthesize an autonomous ELF64 executable
-    // with entry point, registers, and Linux AArch64 syscalls.
-    ctx = arm64_ctx_new()
-    arm64_label_define(ctx, "_start")
-    arm64_emit_movz(ctx, ARM64_REG_X0, 42, 0)
-    arm64_emit_sys_exit(ctx, 0)
-    arm64_write_elf(ctx, bin_path)
+    tm_linux = target_machine_from_name("arm64")
+    tm_macos = target_machine_from_name("macos")
+    if tm_linux.arch_id != TARGET_ID_ARM64() or tm_macos.arch_id != TARGET_ID_ARM64()
+        say "FAIL: TargetMachine ARM64 profile mismatch"
+        exit(1)
+    end
 
-    if file_exists(bin_path) == 0
+    bin_path = "/tmp/s4_test_arm_parity.elf"
+    src_code = "fn main\n    x = 42\n    return x\n"
+    s = arm64_synth_compile_program(tokenize_source(src_code))
+    if s.a64_error_count != 0
+        say "FAIL: arm64_synth_compile_program reported errors"
+        exit(1)
+    end
+    ew = arm64_elf_emit_executable(s.synth_code, s.synth_rodata, bin_path)
+    if ew.ew_success != 1 or file_exists(bin_path) == 0
         say "FAIL: ARM64 binary not generated"
         exit(1)
+    end
 
-    // Read ELF magic: 0x7F 'E' 'L' 'F' (0x7F, 69, 76, 70)
     buf = malloc(64)
-    fd = file_open(bin_path, 0) // O_RDONLY
+    fd = file_open(bin_path, 0)
     if fd < 0
         say "FAIL: cannot open ARM64 binary"
         exit(1)
+    end
 
     n = file_read_fd(fd, buf, 64)
     file_close(fd)
+    if n < 64
+        say "FAIL: truncated ELF64 header"
+        exit(1)
+    end
 
     b0 = mem_byte_read(buf, 0)
     b1 = mem_byte_read(buf, 1)
@@ -42,17 +54,19 @@ fn main
     if b0 != 127 or b1 != 69 or b2 != 76 or b3 != 70
         say "FAIL: Invalid ELF magic header"
         exit(1)
+    end
     say " ELF Magic verified: 0x7F 'ELF'"
 
-    // e_machine at offset 18: 183 (0xB7) = EM_AARCH64
     mach_lo = mem_byte_read(buf, 18)
     mach_hi = mem_byte_read(buf, 19)
     e_machine = mach_lo + (mach_hi * 256)
     if e_machine != 183
         say "FAIL: Expected e_machine == 183 (AArch64), got: " + str(e_machine)
         exit(1)
+    end
     say " ARM64 Silicon Architecture verified: e_machine = 183 (EM_AARCH64)"
 
     free(buf, 64)
+    syscall(87, bin_path, 0, 0, 0, 0, 0)
     say "PASS: test_arm64_parity"
     return 0

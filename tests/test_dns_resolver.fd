@@ -5,7 +5,7 @@
 //Milestone: First 1.0.0 (প্রথম ১.০.০) | Zero Libc | Zero getaddrinfo
 //==============================================================================
 
-include "utso/net/dns_client.fd"
+include "utso/net/dns.fd"
 
 fn assert_true cond msg
     if cond == 0

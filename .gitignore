@@ -16,6 +16,8 @@ benchmarks/**/gateway_bin
 # Package manager dependencies
 /packages/
 .fondi-cache/
+.fondi_cache/
+.sutra/
 *.fdg
 *.lpo
 

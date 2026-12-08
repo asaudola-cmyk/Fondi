@@ -72,6 +72,8 @@ fn pass_unroll_single_loop fn_obj lp
     // without CFG duplication would flatten conditional paths unconditionally.
     lblocks = loop_get_blocks(lp)
     non_pre_cnt = 0
+    br_cnt = 0
+    ret_cnt = 0
     cbi = 0
     while cbi < len(lblocks)
         cbl = get(lblocks, cbi)
@@ -84,8 +86,13 @@ fn pass_unroll_single_loop fn_obj lp
             cii = 0
             while cii < len(cbb.instructions)
                 cinst = get(cbb.instructions, cii)
-                if cinst.op == OP_BR and cbl != latch_lbl and cbl != header_lbl
-                    return 0
+                if cinst.op == OP_BR
+                    br_cnt = br_cnt + 1
+                    if cbl != latch_lbl and cbl != header_lbl
+                        return 0
+                    end
+                elif cinst.op == OP_RET
+                    ret_cnt = ret_cnt + 1
                 end
                 if cinst.op == OP_PHI and cbl != header_lbl
                     return 0
@@ -95,8 +102,29 @@ fn pass_unroll_single_loop fn_obj lp
         end
         cbi = cbi + 1
     end
-    if non_pre_cnt > 2
+    if non_pre_cnt > 2 or br_cnt != 1 or ret_cnt != 0
         return 0
+    end
+    h_term = basic_block_get_terminator(header_bb)
+    if h_term == 0 or h_term.op != OP_BR or len(h_term.operands) < 1
+        return 0
+    end
+    if latch_lbl != header_lbl
+        l_term = basic_block_get_terminator(latch_bb)
+        if l_term == 0 or l_term.op != OP_JMP
+            return 0
+        end
+        h_cond = get(h_term.operands, 0)
+        hi_chk = 0
+        while hi_chk < len(header_bb.instructions)
+            hc = get(header_bb.instructions, hi_chk)
+            if hc != 0 and hc.op != OP_PHI and hc != h_term
+                if h_cond == 0 or hc != h_cond.def_inst
+                    return 0
+                end
+            end
+            hi_chk = hi_chk + 1
+        end
     end
 
     // Collect every header OP_PHI and its (preheader_val, latch_val) pair so loop-carried
@@ -193,6 +221,7 @@ fn pass_unroll_single_loop fn_obj lp
                             cloned_inst = ssa_instr_new(1, inst.op, cloned_res, unrolled_bb)
                             cloned_inst.extra_int = inst.extra_int
                             cloned_inst.extra_str = inst.extra_str
+                            cloned_inst.extra_list = inst.extra_list
 
                             oi = 0
                             while oi < len(inst.operands)
@@ -270,15 +299,29 @@ fn pass_unroll_single_loop fn_obj lp
                         ssa_value_remove_use(old_opnd, e_inst)
                         ssa_value_add_use(new_opnd, e_inst)
                 pi = pi + 1
+            ri_ep = 0
+            while ri_ep < len(e_inst.operands)
+                ssa_value_add_use(get(e_inst.operands, ri_ep), e_inst)
+                ri_ep = ri_ep + 1
+            end
         ei = ei + 1
 
-    // Remove old loop blocks
+    // Remove old loop blocks after detaching their operand def-use edges
     del_i = 0
     while del_i < len(loop_get_blocks(lp))
         del_lbl = get(loop_get_blocks(lp), del_i)
         if del_lbl != preheader_lbl
             del_bb = ir_function_find_block(fn_obj, del_lbl)
             if del_bb != 0
+                dii_u = 0
+                while dii_u < len(del_bb.instructions)
+                    du_inst = get(del_bb.instructions, dii_u)
+                    if du_inst != 0
+                        ssa_instr_remove_from_operands_use_lists(du_inst)
+                        du_inst.is_dead = 1
+                    end
+                    dii_u = dii_u + 1
+                end
                 ir_function_remove_block(fn_obj, del_bb)
         del_i = del_i + 1
 
@@ -290,7 +333,7 @@ fn pass_unroll_single_loop fn_obj lp
             sii = 0
             while sii < len(s_bb.instructions)
                 s_inst = get(s_bb.instructions, sii)
-                if s_inst != 0 and s_inst.is_dead == 0 and s_inst.op != OP_PHI
+                if s_inst != 0 and s_inst.is_dead == 0
                     soi = 0
                     while soi < len(s_inst.operands)
                         old_so = get(s_inst.operands, soi)
@@ -302,6 +345,11 @@ fn pass_unroll_single_loop fn_obj lp
                         end
                         soi = soi + 1
                     end
+                    ri_si = 0
+                    while ri_si < len(s_inst.operands)
+                        ssa_value_add_use(get(s_inst.operands, ri_si), s_inst)
+                        ri_si = ri_si + 1
+                    end
                 end
                 sii = sii + 1
             end
@@ -311,6 +359,315 @@ fn pass_unroll_single_loop fn_obj lp
 
     cfg_rebuild_edges(fn_obj)
     return 1
+end
+
+fn pass_unroll_is_pure_int_op op
+    if op == OP_ADD or op == OP_SUB or op == OP_MUL or op == OP_DIV or op == OP_MOD
+        return 1
+    end
+    if op == OP_AND or op == OP_OR or op == OP_XOR or op == OP_SHL or op == OP_SHR or op == OP_CMP or op == OP_CMP_DYN or op == OP_NEG or op == OP_COPY or op == OP_NOP
+        return 1
+    end
+    return 0
+end
+
+fn pass_unroll_dynamic_reduction fn_obj lp
+    // WHY: 4x strip-mines dynamic-bound scalar additive reduction loops with 2-way split
+    // accumulators (acc0, acc1) so independent IMUL/SAR/ADD latency chains execute in parallel
+    // while routing cleanly into the original scalar loop for the 0..3 remainder iterations.
+    if fn_obj == 0 or lp == 0 return 0 end
+    if loop_is_const_trip(lp) == 1 return 0 end
+    if lp.loop_preheader_lbl == "" or len(lp.loop_exit_lbls) != 1 return 0 end
+    if lp.loop_ind_var == 0 or lp.loop_ind_step_val != 1 return 0 end
+    if lp.loop_ind_init_ssa == 0 or lp.loop_ind_bound_val == 0 return 0 end
+    if lp.loop_ind_pred != CMP_SLT and lp.loop_ind_pred != CMP_SLE return 0 end
+
+    header_lbl = loop_get_header(lp)
+    latch_lbl = loop_get_latch(lp)
+    preheader_lbl = loop_get_preheader(lp)
+    exit_lbl = get(loop_get_exits(lp), 0)
+
+    header_bb = ir_function_find_block(fn_obj, header_lbl)
+    latch_bb = ir_function_find_block(fn_obj, latch_lbl)
+    preheader_bb = ir_function_find_block(fn_obj, preheader_lbl)
+    exit_bb = ir_function_find_block(fn_obj, exit_lbl)
+    if header_bb == 0 or latch_bb == 0 or preheader_bb == 0 or exit_bb == 0 return 0 end
+
+    p_term = basic_block_get_terminator(preheader_bb)
+    if p_term == 0 or (p_term.op != OP_JMP and p_term.op != OP_BR) return 0 end
+    if p_term.op == OP_BR return 0 end
+
+    hdr_term = basic_block_get_terminator(header_bb)
+    if hdr_term == 0 or hdr_term.op != OP_BR or len(hdr_term.extra_list) < 2 return 0 end
+    if get(hdr_term.extra_list, 1) != exit_lbl return 0 end
+    hdr_cond_val = ssa_instr_get_operand(hdr_term, 0)
+    if hdr_cond_val == 0 or hdr_cond_val.def_inst == 0 return 0 end
+    hdr_cmp_inst = hdr_cond_val.def_inst
+    if hdr_cmp_inst.op != OP_CMP and hdr_cmp_inst.op != OP_CMP_DYN return 0 end
+
+    // Reject if exit_bb has any PHI referencing loop blocks (post-loop value must flow cleanly via dominance)
+    ei_chk = 0
+    while ei_chk < len(exit_bb.instructions)
+        e_chk = get(exit_bb.instructions, ei_chk)
+        if e_chk != 0 and e_chk.op == OP_PHI
+            return 0
+        end
+        ei_chk = ei_chk + 1
+    end
+
+    // Require compact <= 2 block pure integer loop with no calls/loads/stores
+    lblocks = loop_get_blocks(lp)
+    non_pre_cnt = 0
+    cbi = 0
+    while cbi < len(lblocks)
+        cbl = get(lblocks, cbi)
+        if cbl != preheader_lbl
+            non_pre_cnt = non_pre_cnt + 1
+            cbb = ir_function_find_block(fn_obj, cbl)
+            if cbb == 0 return 0 end
+            cii = 0
+            while cii < len(cbb.instructions)
+                cinst = get(cbb.instructions, cii)
+                if cinst != 0 and cinst.is_dead == 0
+                    if cinst.op == OP_PHI
+                        if cbl != header_lbl return 0 end
+                    elif cinst.op == OP_BR
+                        if cbl != header_lbl return 0 end
+                    elif cinst.op == OP_JMP
+                        if cbl != latch_lbl return 0 end
+                    else
+                        if pass_unroll_is_pure_int_op(cinst.op) == 0 return 0 end
+                        if cinst.result != 0 and cinst.result.vtype != "i64" and cinst.result.vtype != "i64_int" and cinst.result.vtype != "bool"
+                            return 0
+                        end
+                    end
+                end
+                cii = cii + 1
+            end
+        end
+        cbi = cbi + 1
+    end
+    if non_pre_cnt > 2 return 0 end
+
+    // Collect strictly 2 header PHIs: ind_phi and acc_phi
+    ind_phi_inst = 0
+    acc_phi_inst = 0
+    ind_pre_val = 0
+    acc_pre_val = 0
+    acc_lat_val = 0
+    phi_total = 0
+    hpi = 0
+    while hpi < len(header_bb.instructions)
+        hp = get(header_bb.instructions, hpi)
+        if hp != 0 and hp.is_dead == 0 and hp.op == OP_PHI
+            phi_total = phi_total + 1
+            if hp.result == 0 or len(hp.operands) != 2 or len(hp.extra_list) != 2 return 0 end
+            pre_v = 0
+            lat_v = 0
+            pki = 0
+            while pki < 2
+                plbl = get(hp.extra_list, pki)
+                popv = get(hp.operands, pki)
+                if plbl == latch_lbl
+                    lat_v = popv
+                elif plbl == preheader_lbl
+                    pre_v = popv
+                end
+                pki = pki + 1
+            end
+            if pre_v == 0 or lat_v == 0 return 0 end
+            if hp.result == lp.loop_ind_var
+                ind_phi_inst = hp
+                ind_pre_val = pre_v
+            else
+                acc_phi_inst = hp
+                acc_pre_val = pre_v
+                acc_lat_val = lat_v
+            end
+        end
+        hpi = hpi + 1
+    end
+    if phi_total != 2 or ind_phi_inst == 0 or acc_phi_inst == 0 return 0 end
+
+    // Identify acc_update_inst: acc_latch = OP_ADD(acc_phi, term_val) or OP_ADD(term_val, acc_phi)
+    acc_update_inst = acc_lat_val.def_inst
+    if acc_update_inst == 0 or acc_update_inst.op != OP_ADD or len(acc_update_inst.operands) != 2 return 0 end
+    au0 = get(acc_update_inst.operands, 0)
+    au1 = get(acc_update_inst.operands, 1)
+    term_val = 0
+    if au0 == acc_phi_inst.result
+        term_val = au1
+    elif au1 == acc_phi_inst.result
+        term_val = au0
+    else
+        return 0
+    end
+
+    // Ensure acc_phi is never read inside the loop except by acc_update_inst
+    pass_order = [header_lbl]
+    if latch_lbl != header_lbl
+        push(pass_order, latch_lbl)
+    end
+    bi_u = 0
+    while bi_u < len(pass_order)
+        ubb = ir_function_find_block(fn_obj, get(pass_order, bi_u))
+        ii_u = 0
+        while ii_u < len(ubb.instructions)
+            iu = get(ubb.instructions, ii_u)
+            if iu != 0 and iu.is_dead == 0 and iu != acc_update_inst
+                oi_u = 0
+                while oi_u < len(iu.operands)
+                    if get(iu.operands, oi_u) == acc_phi_inst.result return 0 end
+                    oi_u = oi_u + 1
+                end
+            end
+            ii_u = ii_u + 1
+        end
+        bi_u = bi_u + 1
+    end
+
+    ind_step_ssa = lp.loop_ind_step_ssa
+    if ind_step_ssa == 0 return 0 end
+    ind_step_inst = ind_step_ssa.def_inst
+
+    // Construct 4x strip-mined pre-loop blocks
+    u4_hdr = ir_function_create_block(fn_obj, header_lbl + "_u4_hdr")
+    u4_body = ir_function_create_block(fn_obj, header_lbl + "_u4_body")
+    u4_merge = ir_function_create_block(fn_obj, header_lbl + "_u4_merge")
+
+    // Preheader: fb = bound - 3; jmp u4_hdr
+    list_pop(preheader_bb.instructions)
+    fb_val = fn_obj.new_val("i64")
+    c3 = ssa_value_new_const(3, "i64")
+    basic_block_append_inst(preheader_bb, ir_build_binop(1, OP_SUB, fb_val, lp.loop_ind_bound_val, c3))
+    p_term.extra_str = u4_hdr.label
+    basic_block_append_inst(preheader_bb, p_term)
+
+    // u4_hdr PHIs and branch
+    i_fast = fn_obj.new_val("i64")
+    acc0 = fn_obj.new_val("i64")
+    acc1 = fn_obj.new_val("i64")
+    i_next = fn_obj.new_val("i64")
+    acc0_next = fn_obj.new_val("i64")
+    acc1_next = fn_obj.new_val("i64")
+    zero_c = ssa_value_new_const(0, "i64")
+
+    basic_block_append_inst(u4_hdr, ir_build_phi(1, i_fast, [ind_pre_val, i_next], [preheader_lbl, u4_body.label]))
+    basic_block_append_inst(u4_hdr, ir_build_phi(1, acc0, [acc_pre_val, acc0_next], [preheader_lbl, u4_body.label]))
+    basic_block_append_inst(u4_hdr, ir_build_phi(1, acc1, [zero_c, acc1_next], [preheader_lbl, u4_body.label]))
+    u4_cond = fn_obj.new_val("i64")
+    basic_block_append_inst(u4_hdr, ir_build_cmp(1, lp.loop_ind_pred, u4_cond, i_fast, fb_val))
+    basic_block_append_inst(u4_hdr, ir_build_br(1, u4_cond, u4_body.label, u4_merge.label))
+
+    // u4_body: compute i1, i2, i3 and 4 independent body lanes
+    i1 = fn_obj.new_val("i64")
+    i2 = fn_obj.new_val("i64")
+    i3 = fn_obj.new_val("i64")
+    c1 = ssa_value_new_const(1, "i64")
+    c2 = ssa_value_new_const(2, "i64")
+    basic_block_append_inst(u4_body, ir_build_binop(1, OP_ADD, i1, i_fast, c1))
+    basic_block_append_inst(u4_body, ir_build_binop(1, OP_ADD, i2, i_fast, c2))
+    basic_block_append_inst(u4_body, ir_build_binop(1, OP_ADD, i3, i_fast, c3))
+    i_lanes = [i_fast, i1, i2, i3]
+
+    is_nonneg_iv = 0
+    if ind_pre_val.val_kind == VAL_KIND_CONST and ind_pre_val.const_val >= 0
+        is_nonneg_iv = 1
+    end
+
+    terms = list()
+    lane = 0
+    while lane < 4
+        vmap = value_map_new()
+        value_map_set(vmap, lp.loop_ind_var, get(i_lanes, lane))
+        bi = 0
+        while bi < len(pass_order)
+            bb = ir_function_find_block(fn_obj, get(pass_order, bi))
+            ii = 0
+            while ii < len(bb.instructions)
+                inst = get(bb.instructions, ii)
+                if inst != 0 and inst.is_dead == 0 and inst.op != OP_PHI and inst.op != OP_BR and inst.op != OP_JMP and inst != hdr_cmp_inst and inst != ind_step_inst and inst != acc_update_inst
+                    cloned_res = 0
+                    if inst.result != 0
+                        cloned_res = fn_obj.new_val(inst.result.vtype)
+                        value_map_set(vmap, inst.result, cloned_res)
+                    end
+                    cloned_inst = ssa_instr_new(1, inst.op, cloned_res, u4_body)
+                    cloned_inst.extra_int = inst.extra_int
+                    cloned_inst.extra_str = inst.extra_str
+                    cloned_inst.extra_list = inst.extra_list
+                    oi = 0
+                    while oi < len(inst.operands)
+                        mapped_opnd = value_map_get(vmap, get(inst.operands, oi))
+                        push(cloned_inst.operands, mapped_opnd)
+                        ssa_value_add_use(mapped_opnd, cloned_inst)
+                        oi = oi + 1
+                    end
+                    if is_nonneg_iv == 1 and (cloned_inst.op == OP_MOD or cloned_inst.op == OP_DIV) and len(cloned_inst.operands) == 2
+                        d_rhs = get(cloned_inst.operands, 1)
+                        if d_rhs != 0 and d_rhs.val_kind == VAL_KIND_CONST and d_rhs.const_val > 0
+                            cloned_inst.extra_int = cloned_inst.extra_int | INST_FLAG_NONNEG | INST_FLAG_NO_DIV0
+                        end
+                    end
+                    push(u4_body.instructions, cloned_inst)
+                end
+                ii = ii + 1
+            end
+            bi = bi + 1
+        end
+        push(terms, value_map_get(vmap, term_val))
+        lane = lane + 1
+    end
+
+    a0_mid = fn_obj.new_val("i64")
+    a1_mid = fn_obj.new_val("i64")
+    basic_block_append_inst(u4_body, ir_build_binop(1, OP_ADD, a0_mid, acc0, get(terms, 0)))
+    basic_block_append_inst(u4_body, ir_build_binop(1, OP_ADD, acc0_next, a0_mid, get(terms, 2)))
+    basic_block_append_inst(u4_body, ir_build_binop(1, OP_ADD, a1_mid, acc1, get(terms, 1)))
+    basic_block_append_inst(u4_body, ir_build_binop(1, OP_ADD, acc1_next, a1_mid, get(terms, 3)))
+
+    c4 = ssa_value_new_const(4, "i64")
+    basic_block_append_inst(u4_body, ir_build_binop(1, OP_ADD, i_next, i_fast, c4))
+    basic_block_append_inst(u4_body, ir_build_jmp(1, u4_hdr.label))
+
+    // u4_merge: acc_merged = acc0 + acc1; jmp header_lbl
+    acc_merged = fn_obj.new_val("i64")
+    basic_block_append_inst(u4_merge, ir_build_binop(1, OP_ADD, acc_merged, acc0, acc1))
+    basic_block_append_inst(u4_merge, ir_build_jmp(1, header_lbl))
+
+    // Reroute header PHIs preheader slot to u4_merge
+    pki = 0
+    while pki < 2
+        if get(ind_phi_inst.extra_list, pki) == preheader_lbl
+            old_iv = get(ind_phi_inst.operands, pki)
+            list_set(ind_phi_inst.operands, pki, i_fast)
+            list_set(ind_phi_inst.extra_list, pki, u4_merge.label)
+            ssa_value_remove_use(old_iv, ind_phi_inst)
+            ssa_value_add_use(i_fast, ind_phi_inst)
+        end
+        if get(acc_phi_inst.extra_list, pki) == preheader_lbl
+            old_av = get(acc_phi_inst.operands, pki)
+            list_set(acc_phi_inst.operands, pki, acc_merged)
+            list_set(acc_phi_inst.extra_list, pki, u4_merge.label)
+            ssa_value_remove_use(old_av, acc_phi_inst)
+            ssa_value_add_use(acc_merged, acc_phi_inst)
+        end
+        pki = pki + 1
+    end
+    ri_ip = 0
+    while ri_ip < len(ind_phi_inst.operands)
+        ssa_value_add_use(get(ind_phi_inst.operands, ri_ip), ind_phi_inst)
+        ri_ip = ri_ip + 1
+    end
+    ri_ap = 0
+    while ri_ap < len(acc_phi_inst.operands)
+        ssa_value_add_use(get(acc_phi_inst.operands, ri_ap), acc_phi_inst)
+        ri_ap = ri_ap + 1
+    end
+
+    cfg_rebuild_edges(fn_obj)
+    return 1
+end
 
 //── 3. Main Loop Unrolling Pass ───────────────────────────────────────────────
 
@@ -330,6 +687,12 @@ fn pass_unroll_run fn_obj
         if loop_is_const_trip(lp) == 1
             if pass_unroll_single_loop(fn_obj, lp) == 1
                 unrolled_total = unrolled_total + 1
+            end
+        else
+            if pass_unroll_dynamic_reduction(fn_obj, lp) == 1
+                unrolled_total = unrolled_total + 1
+            end
+        end
         li = li + 1
 
     return unrolled_total

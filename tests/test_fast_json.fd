@@ -8,7 +8,7 @@
 //     production server reactor lifecycle.
 //==============================================================================
 
-include "utso/core/json_fast.fd"
+include "utso/core/json.fd"
 include "utso/net/server_production.fd"
 
 say "========================================================"

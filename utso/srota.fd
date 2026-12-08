@@ -2,6 +2,7 @@
 // Fondi 0.0.01 Standard Library — Srota HAL Gateway Module
 // Module: utso/srota.fd
 //============================================================================
-// WHY: Single-import gateway exposing the 32-operation Srota capability HAL.
+// WHY: Single-import gateway exposing the canonical 32-operation Srota
+// capability HAL and all 5 OS Platform Abstraction Layers (`src/srota/*`).
 
 include "utso/srota/srota.fd"

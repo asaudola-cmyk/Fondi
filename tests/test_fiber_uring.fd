@@ -2,7 +2,7 @@
 //==============================================================================
 // FONDI TEST SUITE: M:N QUANTUM FIBER SCHEDULER & IO_URING REACTOR
 //File: tests/test_fiber_uring.fd
-//Module Under Test: src/runtime/async/fiber_uring.fd
+//Module Under Test: utso/io/uring.fd (Unified Fiber & io_uring Reactor)
 //100% Pure Fondi Implementation — Zero External / C Dependencies
 //==============================================================================
 //WHY: Validates the seamless harmonization and integration of user-space
@@ -11,7 +11,8 @@
 //silicon descriptor register/state synchronization, CQE event reaping,
 //multi-fiber concurrency, and safe resource reclamation.
 
-import "src/runtime/async/fiber_uring.fd"
+import "utso/io/uring.fd"
+import "utso/std/flow.fd"
 import "src/runtime/async/coroutine.fd"
 import "src/runtime/async/event_loop.fd"
 import "src/runtime/async/scheduler.fd"

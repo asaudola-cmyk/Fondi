@@ -208,7 +208,10 @@ fn SSAValue.is_used self
 //Returns 1 if this value is an immediate constant
 fn ssa_value_is_const val
     if val == 0 return 0
-    return val.kind == VAL_KIND_CONST
+    if val.val_kind == VAL_KIND_CONST or val.kind == VAL_KIND_CONST
+        return 1
+    end
+    return 0
 
 fn SSAValue.is_const self
     return ssa_value_is_const(self)
@@ -253,8 +256,9 @@ fn replace_all_uses_with old_val new_val
 //Formats value identifier for human-readable IR dumps
 fn ssa_value_to_str val
     if val == 0 return "<nil>"
-    if val.kind == VAL_KIND_CONST
+    if val.val_kind == VAL_KIND_CONST or val.kind == VAL_KIND_CONST
         return str(val.const_val)
+    end
     return val.id
 
 fn SSAValue.to_str self

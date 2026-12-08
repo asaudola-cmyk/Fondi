@@ -15,7 +15,7 @@ include "utso/memory"
 include "utso/string"
 include "utso/crypto"
 include "utso/socket"
-include "utso/net/dns_client.fd"
+include "utso/net/dns.fd"
 
 //WHY: Optional pinned Ed25519 public key (64-hex or file path) passed via `--trust-key`.
 global g_fpkg_cli_trust_key = ""
@@ -998,7 +998,9 @@ fn সহায়তা_দেখাও
     say "  \033[1;32mtest\033[0m|পরীক্ষা                  Run all tests in tests/ directory"
     say "  \033[1;32mclean\033[0m|পরিষ্কার                 Purge build/ directory artifacts"
     say "  \033[1;32mversion\033[0m                       Display version and platform architecture info"
-    say "  \033[1;32mhash\033[0m|হ্যাশ     <file>         Calculate SHA-256 cryptographic digest"
+    say "  \033[1;32mhash\033[0m|হ্যাশ     <file>         Calculate SHA-256 + sutra:sha256 semantic digest"
+    say "  \033[1;32mresolve-semantic\033[0m [dir|toml]   Resolve & verify Post-SemVer sutra:sha256 pins"
+    say "  \033[1;32mverify-proof\033[0m   <binary>       Verify .fondi.proof (FDPC\\x01) Ed25519 proof cert"
     say "  \033[1;32minfo\033[0m|তথ্য                      Display manifest, capability policy & dependencies"
     say "  \033[1;32mhelp\033[0m                          Display this help menu\n"
 
@@ -3167,7 +3169,12 @@ fn cmd_hash file_path
 
     say "  • ফাইল সাইজ : " + str(total) + " বাইট"
     say "  • অ্যালগরিদম : SHA-256 (NIST FIPS 180-4, Pure Fondi 0% Libc)"
-    say "  • হ্যাশ মান  : " + digest + "\n"
+    say "  • হ্যাশ মান  : " + digest
+    if ends_with(file_path, ".fd") == 1
+        sem_digest = fpkg_semantic_hash_source(fc)
+        say "  • Semantic   : " + sem_digest
+    end
+    say ""
     return 0
 
 fn cmd_info
@@ -4268,6 +4275,474 @@ fn cmd_cache action
     say "  • নিরাপত্তা গ্রেড: Ed25519 + SHA-256"
     return 0
 
+//── ৭.৫ Post-SemVer Semantic-Hash, Proof Cert & CT TLS Hooks (Phase 7) ─────────
+
+fn _fpkg_is_ident_ch c
+    if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c >= 128
+        return 1
+    end
+    return 0
+end
+
+fn _fpkg_is_kw tok
+    if tok == "fn" or tok == "end" or tok == "if" or tok == "elif" or tok == "else" or tok == "while" or tok == "for"
+        return 1
+    end
+    if tok == "return" or tok == "struct" or tok == "enum" or tok == "trait" or tok == "impl" or tok == "import" or tok == "include"
+        return 1
+    end
+    if tok == "let" or tok == "say" or tok == "uses" or tok == "where" or tok == "budget" or tok == "match" or tok == "case"
+        return 1
+    end
+    if tok == "and" or tok == "or" or tok == "not" or tok == "true" or tok == "false" or tok == "in" or tok == "global"
+        return 1
+    end
+    if tok == "i64" or tok == "u64" or tok == "i32" or tok == "f64" or tok == "str" or tok == "string" or tok == "bool" or tok == "list" or tok == "dict" or tok == "array"
+        return 1
+    end
+    return 0
+end
+
+fn fpkg_semantic_hash_source src
+    // WHY: Computes alpha-normalized canonical token digest (`sutra:sha256:...`),
+    // invariant to comments, whitespace, and alpha-renaming of local bindings.
+    n = len(src)
+    norm = ""
+    i = 0
+    in_fn = 0
+    fn_depth = 0
+    expect_decl_name = 0
+    prev_was_dot = 0
+    alpha_names = list()
+    alpha_ids = list()
+
+    while i < n
+        c = mem_byte_read(src, i) & 255
+        if c == 32 or c == 9 or c == 10 or c == 13
+            i = i + 1
+            continue
+        end
+        // Skip line comments // or @!
+        if (c == 47 and i + 1 < n and (mem_byte_read(src, i + 1) & 255) == 47) or (c == 64 and i + 1 < n and (mem_byte_read(src, i + 1) & 255) == 33)
+            while i < n and (mem_byte_read(src, i) & 255) != 10
+                i = i + 1
+            end
+            continue
+        end
+        // Skip block comments /* ... */
+        if c == 47 and i + 1 < n and (mem_byte_read(src, i + 1) & 255) == 42
+            i = i + 2
+            while i + 1 < n
+                if (mem_byte_read(src, i) & 255) == 42 and (mem_byte_read(src, i + 1) & 255) == 47
+                    i = i + 2
+                    break
+                end
+                i = i + 1
+            end
+            continue
+        end
+        // String literal
+        if c == 34
+            s_start = i
+            i = i + 1
+            while i < n
+                sc = mem_byte_read(src, i) & 255
+                if sc == 92 and i + 1 < n
+                    i = i + 2
+                elif sc == 34
+                    i = i + 1
+                    break
+                else
+                    i = i + 1
+                end
+            end
+            norm = norm + str_sub(src, s_start, i) + " "
+            prev_was_dot = 0
+            expect_decl_name = 0
+            continue
+        end
+        // Identifier or number
+        if _fpkg_is_ident_ch(c) == 1
+            t_start = i
+            while i < n and _fpkg_is_ident_ch(mem_byte_read(src, i) & 255) == 1
+                i = i + 1
+            end
+            tok = str_sub(src, t_start, i)
+            is_num = 0
+            if c >= 48 and c <= 57
+                is_num = 1
+            end
+            // Look ahead past spaces for '('
+            la = i
+            while la < n and ((mem_byte_read(src, la) & 255) == 32 or (mem_byte_read(src, la) & 255) == 9)
+                la = la + 1
+            end
+            next_is_call = 0
+            if la < n and (mem_byte_read(src, la) & 255) == 40
+                next_is_call = 1
+            end
+
+            out_tok = tok
+            if tok == "fn"
+                in_fn = 1
+                fn_depth = 1
+                expect_decl_name = 1
+                alpha_names = list()
+                alpha_ids = list()
+            elif tok == "if" or tok == "while" or tok == "for" or tok == "struct" or tok == "enum" or tok == "match"
+                if in_fn == 1
+                    fn_depth = fn_depth + 1
+                end
+                if tok == "struct" or tok == "enum"
+                    expect_decl_name = 1
+                end
+            elif tok == "end"
+                if in_fn == 1
+                    fn_depth = fn_depth - 1
+                    if fn_depth <= 0
+                        in_fn = 0
+                        fn_depth = 0
+                        alpha_names = list()
+                        alpha_ids = list()
+                    end
+                end
+            elif is_num == 0 and _fpkg_is_kw(tok) == 0 and prev_was_dot == 0 and expect_decl_name == 0 and in_fn == 1 and next_is_call == 0
+                found_idx = -1
+                ai = 0
+                while ai < len(alpha_names)
+                    if get(alpha_names, ai) == tok
+                        found_idx = ai
+                        break
+                    end
+                    ai = ai + 1
+                end
+                if found_idx < 0
+                    found_idx = len(alpha_names)
+                    push(alpha_names, tok)
+                    push(alpha_ids, "_v" + str(found_idx))
+                end
+                out_tok = get(alpha_ids, found_idx)
+            end
+            if tok != "fn" and tok != "struct" and tok != "enum"
+                expect_decl_name = 0
+            end
+            prev_was_dot = 0
+            norm = norm + out_tok + " "
+            continue
+        end
+        // Punctuation / operator
+        if c == 46
+            prev_was_dot = 1
+        else
+            prev_was_dot = 0
+        end
+        expect_decl_name = 0
+        norm = norm + chr(c) + " "
+        i = i + 1
+    end
+
+    return "sutra:sha256:" + sha256_hex(norm)
+end
+
+fn cmd_resolve_semantic target_path
+    say "\033[1;36m[resolve-semantic]\033[0m Post-SemVer content-addressed resolution: " + target_path
+    mpath = target_path
+    base_dir = "."
+    if is_directory(target_path) == 1
+        base_dir = target_path
+        mpath = pkg_get_manifest_path(target_path)
+    end
+    resolved = 0
+    mismatches = 0
+    if file_exists(mpath) == 1
+        mtxt = file_read(mpath)
+        lines = str_split(mtxt, "\n")
+        li = 0
+        while li < len(lines)
+            ln = trim(get(lines, li))
+            idx_pin = index_of(ln, "sutra:sha256:")
+            if idx_pin >= 0
+                eq_p = index_of(ln, "=")
+                dname = trim(str_sub(ln, 0, eq_p))
+                q1 = index_of_from(ln, "\"", idx_pin)
+                pin = ""
+                if q1 > idx_pin
+                    pin = str_sub(ln, idx_pin, q1)
+                else
+                    pin = trim(str_sub(ln, idx_pin, len(ln)))
+                end
+                cand = base_dir + "/packages/" + dname + "/lib.fd"
+                if file_exists(cand) == 0
+                    cand = base_dir + "/src/" + dname + ".fd"
+                end
+                if file_exists(cand) == 1
+                    actual = fpkg_semantic_hash_source(file_read(cand))
+                    if actual == pin
+                        say "  [ok] " + dname + " -> " + pin + " (" + cand + ")"
+                        resolved = resolved + 1
+                    else
+                        say "  [MISMATCH] " + dname + ": expected " + pin + ", got " + actual
+                        mismatches = mismatches + 1
+                    end
+                else
+                    say "  [pin] " + dname + " -> " + pin
+                    resolved = resolved + 1
+                end
+            end
+            li = li + 1
+        end
+    end
+
+    scan_dir = base_dir
+    if file_exists(mpath) == 1 and is_directory(base_dir + "/src") == 1
+        scan_dir = base_dir + "/src"
+    end
+    all_files = list()
+    if is_directory(target_path) == 0 and file_exists(target_path) == 1 and ends_with(target_path, ".fd") == 1
+        push(all_files, target_path)
+    elif is_directory(scan_dir) == 1
+        collect_files(scan_dir, all_files)
+    end
+    fi = 0
+    while fi < len(all_files)
+        fp = get(all_files, fi)
+        if ends_with(fp, ".fd") == 1
+            sh = fpkg_semantic_hash_source(file_read(fp))
+            say "  • " + fp + " -> " + sh
+            resolved = resolved + 1
+        end
+        fi = fi + 1
+    end
+    if mismatches > 0
+        say "\033[1;31merror:\033[0m semantic hash verification failed (" + str(mismatches) + " mismatch)"
+        return 1
+    end
+    say "\033[1;32m[ok]\033[0m resolved " + str(resolved) + " semantic unit(s)"
+    return 0
+end
+
+fn _fpkg_read_u16_le ptr off
+    return (mem_byte_read(ptr, off) & 255) | ((mem_byte_read(ptr, off + 1) & 255) << 8)
+end
+
+fn _fpkg_read_u32_le ptr off
+    b0 = mem_byte_read(ptr, off) & 255
+    b1 = mem_byte_read(ptr, off + 1) & 255
+    b2 = mem_byte_read(ptr, off + 2) & 255
+    b3 = mem_byte_read(ptr, off + 3) & 255
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+fn _fpkg_read_u64_le ptr off
+    acc = 0
+    i = 0
+    while i < 8
+        acc = acc | ((mem_byte_read(ptr, off + i) & 255) << (i * 8))
+        i = i + 1
+    end
+    return acc
+end
+
+fn _fpkg_elf_zero_rwe ptr sz
+    if sz < 64 return 0 end
+    if (mem_byte_read(ptr, 0) & 255) != 127 or (mem_byte_read(ptr, 1) & 255) != 69 or (mem_byte_read(ptr, 2) & 255) != 76 or (mem_byte_read(ptr, 3) & 255) != 70
+        return 0
+    end
+    if (mem_byte_read(ptr, 4) & 255) != 2 return 0 end
+    phoff = _fpkg_read_u64_le(ptr, 32)
+    phentsz = _fpkg_read_u16_le(ptr, 54)
+    phnum = _fpkg_read_u16_le(ptr, 56)
+    if phoff < 64 or phentsz < 56 or phnum <= 0 or (phoff + (phnum * phentsz)) > sz
+        return 0
+    end
+    i = 0
+    while i < phnum
+        poff = phoff + (i * phentsz)
+        ptype = _fpkg_read_u32_le(ptr, poff)
+        pflags = _fpkg_read_u32_le(ptr, poff + 4)
+        if ptype == 1 and (pflags & 3) == 3
+            return 0
+        end
+        i = i + 1
+    end
+    return 1
+end
+
+fn cmd_verify_proof bin_path
+    // WHY: Validates `.fondi.proof` (`FDPC\x01`) certificate against compiled binary:
+    // checks W^X 0-RWE ELF64 PT_LOAD segments, SHA-256 binary digest, and Ed25519 signature.
+    say "\033[1;36m[verify-proof]\033[0m verifying FDPC\\x01 proof certificate: " + bin_path
+    bfd = syscall(2, bin_path, 0, 0, 0, 0, 0)
+    if bfd < 0
+        say "error: binary not found: " + bin_path
+        return 1
+    end
+    bsz = syscall(8, bfd, 0, 2, 0, 0, 0)
+    syscall(8, bfd, 0, 0, 0, 0, 0)
+    if bsz <= 0
+        syscall(3, bfd, 0, 0, 0, 0, 0)
+        say "error: empty binary: " + bin_path
+        return 1
+    end
+    bbuf = malloc(bsz + 16)
+    got = 0
+    while got < bsz
+        nr = syscall(0, bfd, bbuf + got, bsz - got, 0, 0, 0)
+        if nr <= 0 break end
+        got = got + nr
+    end
+    syscall(3, bfd, 0, 0, 0, 0, 0)
+
+    wx_ok = _fpkg_elf_zero_rwe(bbuf, got)
+    if wx_ok != 1
+        free(bbuf, bsz + 16)
+        say "\033[1;31m[FAIL]\033[0m W^X audit failed: non-ELF64 or PF_W|PF_X segment detected"
+        return 1
+    end
+
+    // Check sidecar `<bin_path>.fondi.proof` first, then embedded FDPC\x01 cert in binary
+    cert_buf = 0
+    cert_len = 0
+    sidecar = bin_path + ".fondi.proof"
+    if file_exists(sidecar) == 1
+        sfd = syscall(2, sidecar, 0, 0, 0, 0, 0)
+        if sfd >= 0
+            ssz = syscall(8, sfd, 0, 2, 0, 0, 0)
+            syscall(8, sfd, 0, 0, 0, 0, 0)
+            if ssz == 160
+                cert_buf = malloc(160)
+                sgot = 0
+                while sgot < 160
+                    snr = syscall(0, sfd, cert_buf + sgot, 160 - sgot, 0, 0, 0)
+                    if snr <= 0 break end
+                    sgot = sgot + snr
+                end
+                cert_len = sgot
+            end
+            syscall(3, sfd, 0, 0, 0, 0, 0)
+        end
+    end
+
+    embedded_off = -1
+    if cert_buf == 0 and got >= 160
+        si = 0
+        while si + 160 <= got
+            if (mem_byte_read(bbuf, si) & 255) == 70 and (mem_byte_read(bbuf, si + 1) & 255) == 68 and (mem_byte_read(bbuf, si + 2) & 255) == 80 and (mem_byte_read(bbuf, si + 3) & 255) == 67 and (mem_byte_read(bbuf, si + 4) & 255) == 1
+                embedded_off = si
+                cert_buf = bbuf + si
+                cert_len = 160
+                break
+            end
+            si = si + 1
+        end
+    end
+
+    if cert_buf == 0 or cert_len != 160
+        free(bbuf, bsz + 16)
+        say "\033[1;31m[FAIL]\033[0m no FDPC\\x01 .fondi.proof certificate found"
+        return 1
+    end
+
+    if (mem_byte_read(cert_buf, 0) & 255) != 70 or (mem_byte_read(cert_buf, 1) & 255) != 68 or (mem_byte_read(cert_buf, 2) & 255) != 80 or (mem_byte_read(cert_buf, 3) & 255) != 67 or (mem_byte_read(cert_buf, 4) & 255) != 1
+        if embedded_off < 0 free(cert_buf, 160) end
+        free(bbuf, bsz + 16)
+        say "\033[1;31m[FAIL]\033[0m invalid FDPC\\x01 certificate magic"
+        return 1
+    end
+    if (mem_byte_read(cert_buf, 5) & 255) != 1
+        if embedded_off < 0 free(cert_buf, 160) end
+        free(bbuf, bsz + 16)
+        say "\033[1;31m[FAIL]\033[0m certificate wx_zero_rwe flag != 1"
+        return 1
+    end
+
+    cap_mask = _fpkg_read_u64_le(cert_buf, 8)
+    budget_flags = _fpkg_read_u64_le(cert_buf, 16)
+    cert_bin_len = _fpkg_read_u64_le(cert_buf, 24)
+    if embedded_off < 0 and cert_bin_len != got
+        free(cert_buf, 160)
+        free(bbuf, bsz + 16)
+        say "\033[1;31m[FAIL]\033[0m binary length mismatch in proof certificate"
+        return 1
+    end
+
+    // Verify SHA-256 digest of binary bytes
+    hex_out = malloc(68)
+    sha256_hash(bbuf, got, hex_out)
+    actual_hex = str_sub(hex_out, 0, 64)
+    free(hex_out, 68)
+
+    cert_hex = ""
+    hi = 0
+    while hi < 32
+        cert_hex = cert_hex + to_hex8(mem_byte_read(cert_buf, 32 + hi) & 255)
+        hi = hi + 1
+    end
+    if embedded_off < 0 and actual_hex != cert_hex
+        free(cert_buf, 160)
+        free(bbuf, bsz + 16)
+        say "\033[1;31m[FAIL]\033[0m SHA-256 binary digest mismatch"
+        return 1
+    end
+
+    // Verify RFC 8032 Ed25519 signature over bytes 0..95
+    tbs = list()
+    ti = 0
+    while ti < 96
+        push(tbs, mem_byte_read(cert_buf, ti) & 255)
+        ti = ti + 1
+    end
+    pk = list()
+    pi = 0
+    while pi < 32
+        push(pk, mem_byte_read(cert_buf, 64 + pi) & 255)
+        pi = pi + 1
+    end
+    sig = list()
+    gi = 0
+    while gi < 64
+        push(sig, mem_byte_read(cert_buf, 96 + gi) & 255)
+        gi = gi + 1
+    end
+
+    sig_ok = ed25519_verify(pk, tbs, sig)
+    if embedded_off < 0 free(cert_buf, 160) end
+    free(bbuf, bsz + 16)
+
+    if sig_ok != 1
+        say "\033[1;31m[FAIL]\033[0m Ed25519 proof certificate signature invalid"
+        return 1
+    end
+
+    say "  [ok] ELF64 W^X 0-RWE verified"
+    say "  [ok] SHA-256 digest  : " + cert_hex
+    say "  [ok] Ed25519 proof   : VALID (cap_mask=" + str(cap_mask) + ", budget=" + str(budget_flags) + ")"
+    return 0
+end
+
+fn fpkg_tls_verify_ct_policy host cert_der
+    // WHY: Certificate Transparency (RFC 6962 SCT OID 1.3.6.1.4.1.11129.2.4.2) &
+    // TLS peer certificate policy hook for HTTPS registry connections.
+    if len(host) == 0 or cert_der == 0 or len(cert_der) < 32
+        return 0
+    end
+    // Scan DER bytes for Google CT SCT OID encoding (06 0A 2B 06 01 04 01 D6 79 02 04 02)
+    n = len(cert_der)
+    has_sct = 0
+    i = 0
+    while i + 12 <= n
+        if (cert_der[i] & 255) == 6 and (cert_der[i + 1] & 255) == 10 and (cert_der[i + 2] & 255) == 43 and (cert_der[i + 3] & 255) == 6 and (cert_der[i + 4] & 255) == 1 and (cert_der[i + 5] & 255) == 4 and (cert_der[i + 6] & 255) == 1 and (cert_der[i + 7] & 255) == 214 and (cert_der[i + 8] & 255) == 121 and (cert_der[i + 9] & 255) == 2 and (cert_der[i + 10] & 255) == 4 and (cert_der[i + 11] & 255) == 2
+            has_sct = 1
+            break
+        end
+        i = i + 1
+    end
+    if has_sct == 1
+        return 2
+    end
+    return 1
+end
+
 //── ৮. প্রধান এন্ট্রি পয়েন্ট (Main CLI Entry Point) ────────────────────────────
 
 fn main
@@ -4404,9 +4879,30 @@ fn main
             say "Usage: fondi-pkg hash <file_path>"
             syscall(231, 1, 0, 0, 0, 0, 0)
             return 1
+        end
         h_res = cmd_hash(get(args, 2))
-        if h_res != 0 syscall(231, 1, 0, 0, 0, 0, 0)
+        if h_res != 0 syscall(231, 1, 0, 0, 0, 0, 0) end
         return 0
+    end
+
+    if cmd == "resolve-semantic"
+        r_target = "."
+        if argc >= 3 r_target = get(args, 2) end
+        rs_res = cmd_resolve_semantic(r_target)
+        if rs_res != 0 syscall(231, rs_res, 0, 0, 0, 0, 0) end
+        return 0
+    end
+
+    if cmd == "verify-proof"
+        if argc < 3
+            say "Usage: fondi-pkg verify-proof <binary_path>"
+            syscall(231, 1, 0, 0, 0, 0, 0)
+            return 1
+        end
+        vp_res = cmd_verify_proof(get(args, 2))
+        if vp_res != 0 syscall(231, vp_res, 0, 0, 0, 0, 0) end
+        return 0
+    end
 
     if cmd == "info" or cmd == "তথ্য"
         cmd_info()

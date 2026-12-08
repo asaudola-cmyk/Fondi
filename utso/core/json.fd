@@ -1,9 +1,13 @@
+#![loose]
 //==============================================================================
-// ফন্দি ০.০.০১ িক জেসন লাইব্রেরি (Pure Fondi First 1.0.0 JSON Engine)
-// Zero Libc | Zero External Dependencies | Complete Bilingual Support
+// ফন্দি ০.০.০১ ইউনিক জেসন লাইব্রেরি (Canonical Unified JSON Engine)
+// Module: utso/core/json.fd
+// Zero Libc | Zero External Dependencies | Zero-Copy Fast AST + DOM + JsonVal
 //==============================================================================
-//WHY: আধুনিক ওয়েব এপিআই, মাইক্রোসার্ভিস ও এলএসপি প্রোটোকলের জন্য উচ্চগতির এবং
-//সম্পূর্ণ সুরক্ষিত জেসন পার্সিং ও সিরিয়ালাইজেশন অত্যন্ত আবশ্যকীয়।
+//WHY: Consolidates legacy DOM JSON, Zero-Copy `fast_json_*` slice AST, and
+//     algebraic `JsonVal` APIs into a single canonical `utso/core/json.fd`.
+
+include "utso/core/hashmap.fd"
 
 //── জেসন ডেটা টাইপ ধ্রুবক (JSON Value Types) ─────────────────────────────────
 JSON_NULL   = 0
@@ -774,3 +778,1402 @@ fn json_parse src
         return 0
     pos_ref = list(0)
     return json_parse_val_at(src, pos_ref)
+
+
+//==============================================================================
+// PART 2: ZERO-COPY IN-PLACE FAST JSON ENGINE (Merged from json_fast.fd)
+//==============================================================================
+
+FAST_JSON_NULL   = 0
+FAST_JSON_BOOL   = 1
+FAST_JSON_INT    = 2
+FAST_JSON_STR    = 3
+FAST_JSON_ARRAY  = 4
+FAST_JSON_OBJECT = 5
+FAST_JSON_FLOAT  = 6
+
+fn _fj_raw_ptr x
+    return x
+end
+
+fn fast_json_slice s start stop
+    slen = len(s)
+    if start < 0 start = 0 end
+    if stop > slen stop = slen end
+    if start >= stop return "" end
+    sp = _fj_raw_ptr(s)
+    return bytes_to_str(sp + start, stop - start)
+end
+
+fn fast_json_parse_f64 raw
+    n = len(raw)
+    if n == 0 return 0.0 end
+    p = 0
+    neg = 0
+    if mem_read_byte(raw, p) == 45
+        neg = 1
+        p = p + 1
+    elif mem_read_byte(raw, p) == 43
+        p = p + 1
+    end
+    res = 0.0
+    while p < n
+        c = mem_read_byte(raw, p)
+        if c >= 48 and c <= 57
+            res = (res * 10.0) + (c - 48)
+            p = p + 1
+        else
+            break
+        end
+    end
+    if p < n and mem_read_byte(raw, p) == 46
+        p = p + 1
+        frac = 0.1
+        while p < n
+            c = mem_read_byte(raw, p)
+            if c >= 48 and c <= 57
+                res = res + ((c - 48) * frac)
+                frac = frac * 0.1
+                p = p + 1
+            else
+                break
+            end
+        end
+    end
+    if p < n and (mem_read_byte(raw, p) == 101 or mem_read_byte(raw, p) == 69)
+        p = p + 1
+        eneg = 0
+        if p < n and mem_read_byte(raw, p) == 45
+            eneg = 1
+            p = p + 1
+        elif p < n and mem_read_byte(raw, p) == 43
+            p = p + 1
+        end
+        exp = 0
+        while p < n
+            c = mem_read_byte(raw, p)
+            if c >= 48 and c <= 57
+                exp = (exp * 10) + (c - 48)
+                p = p + 1
+            else
+                break
+            end
+        end
+        if exp > 308 exp = 308 end
+        ei = 0
+        while ei < exp
+            if eneg == 1
+                res = res * 0.1
+            else
+                res = res * 10.0
+            end
+            ei = ei + 1
+        end
+    end
+    if neg == 1
+        res = 0.0 - res
+    end
+    return res
+end
+
+fn fast_json_hex4 s off
+    if off + 4 > len(s)
+        return 0 - 1
+    end
+    acc = 0
+    k = 0
+    while k < 4
+        c = mem_read_byte(s, off + k)
+        d = 0 - 1
+        if c >= 48 and c <= 57
+            d = c - 48
+        elif c >= 65 and c <= 70
+            d = c - 55
+        elif c >= 97 and c <= 102
+            d = c - 87
+        else
+            return 0 - 1
+        end
+        acc = (acc * 16) + d
+        k = k + 1
+    end
+    return acc
+end
+
+fn _fast_json_buf_write_cp buf cp
+    if cp < 0 or cp > 1114111
+        buf_write_byte(buf, 239)
+        buf_write_byte(buf, 191)
+        buf_write_byte(buf, 189)
+        return 0
+    end
+    if cp <= 127
+        buf_write_byte(buf, cp)
+        return 0
+    end
+    if cp <= 2047
+        buf_write_byte(buf, 192 + (cp / 64))
+        buf_write_byte(buf, 128 + (cp % 64))
+        return 0
+    end
+    if cp <= 65535
+        buf_write_byte(buf, 224 + (cp / 4096))
+        buf_write_byte(buf, 128 + ((cp / 64) % 64))
+        buf_write_byte(buf, 128 + (cp % 64))
+        return 0
+    end
+    buf_write_byte(buf, 240 + (cp / 262144))
+    buf_write_byte(buf, 128 + ((cp / 4096) % 64))
+    buf_write_byte(buf, 128 + ((cp / 64) % 64))
+    buf_write_byte(buf, 128 + (cp % 64))
+    return 0
+end
+
+fn fast_json_encode_cp cp
+    b = buf_new(8)
+    _fast_json_buf_write_cp(b, cp)
+    out = buf_to_str(b)
+    buf_free(b)
+    return out
+end
+
+fn _fast_json_hex_digit d
+    if d < 10 return 48 + d end
+    return 87 + d
+end
+
+fn fast_json_escape_into buf s
+    slen = len(s)
+    i = 0
+    while i < slen
+        b = mem_read_byte(s, i)
+        if b == 34
+            buf_write_byte(buf, 92)
+            buf_write_byte(buf, 34)
+        elif b == 92
+            buf_write_byte(buf, 92)
+            buf_write_byte(buf, 92)
+        elif b == 8
+            buf_write_byte(buf, 92)
+            buf_write_byte(buf, 98)
+        elif b == 12
+            buf_write_byte(buf, 92)
+            buf_write_byte(buf, 102)
+        elif b == 10
+            buf_write_byte(buf, 92)
+            buf_write_byte(buf, 110)
+        elif b == 13
+            buf_write_byte(buf, 92)
+            buf_write_byte(buf, 114)
+        elif b == 9
+            buf_write_byte(buf, 92)
+            buf_write_byte(buf, 116)
+        elif b < 32
+            buf_write_str(buf, "\\u00")
+            buf_write_byte(buf, _fast_json_hex_digit((b >> 4) & 15))
+            buf_write_byte(buf, _fast_json_hex_digit(b & 15))
+        else
+            buf_write_byte(buf, b)
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+fn fast_json_escape s
+    b = buf_new(len(s) + 16)
+    fast_json_escape_into(b, s)
+    out = buf_to_str(b)
+    buf_free(b)
+    return out
+end
+
+fn fast_json_unescape s
+    slen = len(s)
+    if slen == 0 return "" end
+    b = buf_new(slen + 8)
+    i = 0
+    while i < slen
+        c = mem_read_byte(s, i)
+        if c == 92 and i + 1 < slen
+            nc = mem_read_byte(s, i + 1)
+            if nc == 34
+                buf_write_byte(b, 34)
+                i = i + 2
+            elif nc == 92
+                buf_write_byte(b, 92)
+                i = i + 2
+            elif nc == 47
+                buf_write_byte(b, 47)
+                i = i + 2
+            elif nc == 98
+                buf_write_byte(b, 8)
+                i = i + 2
+            elif nc == 102
+                buf_write_byte(b, 12)
+                i = i + 2
+            elif nc == 110
+                buf_write_byte(b, 10)
+                i = i + 2
+            elif nc == 116
+                buf_write_byte(b, 9)
+                i = i + 2
+            elif nc == 114
+                buf_write_byte(b, 13)
+                i = i + 2
+            elif nc == 117
+                if i + 5 < slen
+                    u_val = fast_json_hex4(s, i + 2)
+                    if u_val >= 0
+                        if u_val >= 55296 and u_val <= 56319 and i + 11 < slen and mem_read_byte(s, i + 6) == 92 and mem_read_byte(s, i + 7) == 117
+                            lo_val = fast_json_hex4(s, i + 8)
+                            if lo_val >= 56320 and lo_val <= 57343
+                                full_cp = 65536 + ((u_val - 55296) * 1024) + (lo_val - 56320)
+                                _fast_json_buf_write_cp(b, full_cp)
+                                i = i + 12
+                                continue
+                            end
+                        end
+                        _fast_json_buf_write_cp(b, u_val)
+                        i = i + 6
+                    else
+                        _fast_json_buf_write_cp(b, 65533)
+                        i = i + 2
+                    end
+                else
+                    _fast_json_buf_write_cp(b, 65533)
+                    i = i + 2
+                end
+            else
+                buf_write_byte(b, nc)
+                i = i + 2
+            end
+        else
+            buf_write_byte(b, c)
+            i = i + 1
+        end
+    end
+    out = buf_to_str(b)
+    buf_free(b)
+    return out
+end
+
+fn fast_json_doc_new src
+    doc = list()
+    push(doc, src)
+    push(doc, list())
+    push(doc, 0 - 1)
+    return doc
+end
+
+fn fast_json_add_node doc ty start_idx end_idx int_val payload
+    nodes = get(doc, 1)
+    node = list()
+    push(node, ty)
+    push(node, start_idx)
+    push(node, end_idx)
+    push(node, int_val)
+    push(node, payload)
+    idx = len(nodes)
+    push(nodes, node)
+    return idx
+end
+
+fn fast_json_skip_ws src p slen
+    while p < slen
+        c = char_at(src, p)
+        if c == " " or c == "\t" or c == "\n" or c == "\r"
+            p = p + 1
+        else
+            return p
+        end
+    end
+    return slen
+end
+
+fn fast_json_parse_val doc pos_ref
+    src = get(doc, 0)
+    slen = len(src)
+    p = fast_json_skip_ws(src, get(pos_ref, 0), slen)
+    if p >= slen
+        list_set(pos_ref, 0, p)
+        return 0 - 1
+    end
+
+    c = char_at(src, p)
+
+    if c == "\""
+        p = p + 1
+        start_p = p
+        while p < slen
+            sc = mem_read_byte(src, p)
+            if sc == 92
+                if p + 1 < slen
+                    p = p + 2
+                else
+                    p = p + 1
+                end
+            elif sc == 34
+                break
+            else
+                p = p + 1
+            end
+        end
+        end_p = p
+        if p < slen and mem_read_byte(src, p) == 34
+            p = p + 1
+        end
+        list_set(pos_ref, 0, p)
+        return fast_json_add_node(doc, FAST_JSON_STR, start_p, end_p, 0, "")
+    end
+
+    if c == "{"
+        p = p + 1
+        keys = list()
+        vals = list()
+        while p < slen
+            p = fast_json_skip_ws(src, p, slen)
+            if p >= slen break end
+            if mem_read_byte(src, p) == 125
+                p = p + 1
+                break
+            end
+
+            if mem_read_byte(src, p) != 34
+                break
+            end
+            p = p + 1
+            k_start = p
+            k_has_esc = 0
+            while p < slen
+                sc = mem_read_byte(src, p)
+                if sc == 92
+                    k_has_esc = 1
+                    if p + 1 < slen
+                        p = p + 2
+                    else
+                        p = p + 1
+                    end
+                elif sc == 34
+                    break
+                else
+                    p = p + 1
+                end
+            end
+            k_end = p
+            if p < slen and mem_read_byte(src, p) == 34
+                p = p + 1
+            end
+            key_str = fast_json_slice(src, k_start, k_end)
+            if k_has_esc == 1
+                key_str = fast_json_unescape(key_str)
+            end
+            push(keys, key_str)
+
+            p = fast_json_skip_ws(src, p, slen)
+            if p < slen and char_at(src, p) == ":"
+                p = p + 1
+            end
+
+            list_set(pos_ref, 0, p)
+            val_idx = fast_json_parse_val(doc, pos_ref)
+            push(vals, val_idx)
+            p = get(pos_ref, 0)
+
+            p = fast_json_skip_ws(src, p, slen)
+            if p < slen and char_at(src, p) == ","
+                p = p + 1
+            elif p < slen and char_at(src, p) == "}"
+                p = p + 1
+                break
+            else
+                break
+            end
+        end
+
+        list_set(pos_ref, 0, p)
+        idx_map = 0
+        if len(keys) >= 8
+            idx_map = dict_new(len(keys) * 2)
+            ki_m = 0
+            while ki_m < len(keys)
+                dict_set(idx_map, get(keys, ki_m), get(vals, ki_m) + 1)
+                ki_m = ki_m + 1
+            end
+        end
+        payload = list(keys, vals, idx_map)
+        return fast_json_add_node(doc, FAST_JSON_OBJECT, 0, 0, 0, payload)
+    end
+
+    if c == "["
+        p = p + 1
+        items = list()
+        while p < slen
+            p = fast_json_skip_ws(src, p, slen)
+            if p >= slen break end
+            if char_at(src, p) == "]"
+                p = p + 1
+                break
+            end
+
+            list_set(pos_ref, 0, p)
+            item_idx = fast_json_parse_val(doc, pos_ref)
+            push(items, item_idx)
+            p = get(pos_ref, 0)
+
+            p = fast_json_skip_ws(src, p, slen)
+            if p < slen and char_at(src, p) == ","
+                p = p + 1
+            elif p < slen and char_at(src, p) == "]"
+                p = p + 1
+                break
+            else
+                break
+            end
+        end
+
+        list_set(pos_ref, 0, p)
+        return fast_json_add_node(doc, FAST_JSON_ARRAY, 0, 0, 0, items)
+    end
+
+    if c == "t" and p + 4 <= slen and fast_json_slice(src, p, p + 4) == "true"
+        list_set(pos_ref, 0, p + 4)
+        return fast_json_add_node(doc, FAST_JSON_BOOL, p, p + 4, 1, "")
+    end
+    if c == "f" and p + 5 <= slen and fast_json_slice(src, p, p + 5) == "false"
+        list_set(pos_ref, 0, p + 5)
+        return fast_json_add_node(doc, FAST_JSON_BOOL, p, p + 5, 0, "")
+    end
+
+    if c == "n" and p + 4 <= slen and fast_json_slice(src, p, p + 4) == "null"
+        list_set(pos_ref, 0, p + 4)
+        return fast_json_add_node(doc, FAST_JSON_NULL, p, p + 4, 0, "")
+    end
+
+    num_start = p
+    is_neg = 0
+    if c == "-"
+        is_neg = 1
+        p = p + 1
+    end
+
+    if p < slen
+        code = ord(char_at(src, p))
+        if code >= 48 and code <= 57
+            num_val = 0
+            while p < slen
+                nc = ord(char_at(src, p))
+                if nc >= 48 and nc <= 57
+                    num_val = (num_val * 10) - (nc - 48)
+                    p = p + 1
+                else
+                    break
+                end
+            end
+            if is_neg == 0
+                num_val = 0 - num_val
+            end
+            is_flt = 0
+            if p < slen and mem_read_byte(src, p) == 46
+                is_flt = 1
+                p = p + 1
+                while p < slen
+                    fc = mem_read_byte(src, p)
+                    if fc >= 48 and fc <= 57
+                        p = p + 1
+                    else
+                        break
+                    end
+                end
+            end
+            if p < slen and (mem_read_byte(src, p) == 101 or mem_read_byte(src, p) == 69)
+                is_flt = 1
+                p = p + 1
+                if p < slen and (mem_read_byte(src, p) == 43 or mem_read_byte(src, p) == 45)
+                    p = p + 1
+                end
+                while p < slen
+                    ec = mem_read_byte(src, p)
+                    if ec >= 48 and ec <= 57
+                        p = p + 1
+                    else
+                        break
+                    end
+                end
+            end
+            list_set(pos_ref, 0, p)
+            raw_num = fast_json_slice(src, num_start, p)
+            if is_flt == 1
+                f_val = fast_json_parse_f64(raw_num)
+                return fast_json_add_node(doc, FAST_JSON_FLOAT, num_start, p, f_val, raw_num)
+            end
+            return fast_json_add_node(doc, FAST_JSON_INT, num_start, p, num_val, raw_num)
+        end
+    end
+
+    list_set(pos_ref, 0, p + 1)
+    return 0 - 1
+end
+
+fn fast_json_parse src
+    doc = fast_json_doc_new(src)
+    pos_ref = list(0)
+    root_idx = fast_json_parse_val(doc, pos_ref)
+    list_set(doc, 2, root_idx)
+    return doc
+end
+
+fn fast_json_root doc
+    return get(doc, 2)
+end
+
+fn fast_json_node_type doc idx
+    if idx < 0 return 0 - 1 end
+    nodes = get(doc, 1)
+    if idx >= len(nodes) return 0 - 1 end
+    node = get(nodes, idx)
+    return get(node, 0)
+end
+
+fn fast_json_get doc obj_idx key
+    if obj_idx < 0 return 0 - 1 end
+    nodes = get(doc, 1)
+    if obj_idx >= len(nodes) return 0 - 1 end
+    node = get(nodes, obj_idx)
+    if get(node, 0) != FAST_JSON_OBJECT return 0 - 1 end
+
+    payload = get(node, 4)
+    if len(payload) >= 3
+        idx_map = get(payload, 2)
+        if idx_map != 0
+            hit = dict_get(idx_map, key)
+            if hit > 0
+                return hit - 1
+            end
+            return 0 - 1
+        end
+    end
+    keys = get(payload, 0)
+    vals = get(payload, 1)
+
+    i = 0
+    klen = len(keys)
+    while i < klen
+        if get(keys, i) == key
+            return get(vals, i)
+        end
+        i = i + 1
+    end
+    return 0 - 1
+end
+
+fn fast_json_get_str doc idx
+    if idx < 0 return "" end
+    nodes = get(doc, 1)
+    if idx >= len(nodes) return "" end
+    node = get(nodes, idx)
+    if get(node, 0) != FAST_JSON_STR return "" end
+    src = get(doc, 0)
+    raw = fast_json_slice(src, get(node, 1), get(node, 2))
+    return fast_json_unescape(raw)
+end
+
+fn fast_json_get_int doc idx
+    if idx < 0 return 0 end
+    nodes = get(doc, 1)
+    if idx >= len(nodes) return 0 end
+    node = get(nodes, idx)
+    if get(node, 0) != FAST_JSON_INT return 0 end
+    return get(node, 3)
+end
+
+fn fast_json_get_bool doc idx
+    if idx < 0 return 0 end
+    nodes = get(doc, 1)
+    if idx >= len(nodes) return 0 end
+    node = get(nodes, idx)
+    if get(node, 0) != FAST_JSON_BOOL return 0 end
+    return get(node, 3)
+end
+
+fn fast_json_is_null doc idx
+    if idx < 0 return 1 end
+    nodes = get(doc, 1)
+    if idx >= len(nodes) return 1 end
+    node = get(nodes, idx)
+    if get(node, 0) == FAST_JSON_NULL return 1 end
+    return 0
+end
+
+fn fast_json_arr_len doc idx
+    if idx < 0 return 0 end
+    nodes = get(doc, 1)
+    if idx >= len(nodes) return 0 end
+    node = get(nodes, idx)
+    if get(node, 0) != FAST_JSON_ARRAY return 0 end
+    items = get(node, 4)
+    return len(items)
+end
+
+fn fast_json_arr_get doc idx arr_i
+    if idx < 0 return 0 - 1 end
+    nodes = get(doc, 1)
+    if idx >= len(nodes) return 0 - 1 end
+    node = get(nodes, idx)
+    if get(node, 0) != FAST_JSON_ARRAY return 0 - 1 end
+    items = get(node, 4)
+    if arr_i < 0 or arr_i >= len(items) return 0 - 1 end
+    return get(items, arr_i)
+end
+
+fn fast_json_path doc root_idx path_str
+    cur_idx = root_idx
+    p = 0
+    plen = len(path_str)
+    while p < plen and cur_idx >= 0
+        seg_start = p
+        while p < plen and char_at(path_str, p) != "."
+            p = p + 1
+        end
+        seg = fast_json_slice(path_str, seg_start, p)
+        if p < plen and char_at(path_str, p) == "."
+            p = p + 1
+        end
+
+        ty = fast_json_node_type(doc, cur_idx)
+        if ty == FAST_JSON_OBJECT
+            cur_idx = fast_json_get(doc, cur_idx, seg)
+        elif ty == FAST_JSON_ARRAY
+            arr_i = 0
+            si = 0
+            while si < len(seg)
+                sc = ord(char_at(seg, si))
+                if sc >= 48 and sc <= 57
+                    arr_i = (arr_i * 10) + (sc - 48)
+                end
+                si = si + 1
+            end
+            cur_idx = fast_json_arr_get(doc, cur_idx, arr_i)
+        else
+            return 0 - 1
+        end
+    end
+    return cur_idx
+end
+
+fn fast_json_as_float doc idx
+    if idx < 0 return 0.0 end
+    nodes = get(doc, 1)
+    if idx >= len(nodes) return 0.0 end
+    node = get(nodes, idx)
+    ty = get(node, 0)
+    if ty == FAST_JSON_FLOAT
+        return get(node, 3)
+    end
+    if ty == FAST_JSON_INT
+        return fast_json_parse_f64(str(get(node, 3)))
+    end
+    return 0.0
+end
+
+fn _fast_json_stringify_into doc idx buf
+    if idx < 0
+        buf_write_str(buf, "null")
+        return 0
+    end
+    nodes = get(doc, 1)
+    if idx >= len(nodes)
+        buf_write_str(buf, "null")
+        return 0
+    end
+    node = get(nodes, idx)
+    ty = get(node, 0)
+
+    if ty == FAST_JSON_NULL
+        buf_write_str(buf, "null")
+        return 0
+    end
+    if ty == FAST_JSON_BOOL
+        if get(node, 3) == 1
+            buf_write_str(buf, "true")
+        else
+            buf_write_str(buf, "false")
+        end
+        return 0
+    end
+    if ty == FAST_JSON_INT
+        buf_write_str(buf, str(get(node, 3)))
+        return 0
+    end
+    if ty == FAST_JSON_FLOAT
+        raw_f = get(node, 4)
+        if len(raw_f) > 0
+            buf_write_str(buf, raw_f)
+        else
+            buf_write_str(buf, float_to_str(get(node, 3)))
+        end
+        return 0
+    end
+    if ty == FAST_JSON_STR
+        src = get(doc, 0)
+        raw_s = fast_json_slice(src, get(node, 1), get(node, 2))
+        un = fast_json_unescape(raw_s)
+        buf_write_byte(buf, 34)
+        fast_json_escape_into(buf, un)
+        buf_write_byte(buf, 34)
+        return 0
+    end
+    if ty == FAST_JSON_ARRAY
+        items = get(node, 4)
+        buf_write_byte(buf, 91)
+        i = 0
+        ilen = len(items)
+        while i < ilen
+            if i > 0 buf_write_byte(buf, 44) end
+            _fast_json_stringify_into(doc, get(items, i), buf)
+            i = i + 1
+        end
+        buf_write_byte(buf, 93)
+        return 0
+    end
+    if ty == FAST_JSON_OBJECT
+        payload = get(node, 4)
+        keys = get(payload, 0)
+        vals = get(payload, 1)
+        buf_write_byte(buf, 123)
+        i = 0
+        klen = len(keys)
+        while i < klen
+            if i > 0 buf_write_byte(buf, 44) end
+            buf_write_byte(buf, 34)
+            fast_json_escape_into(buf, get(keys, i))
+            buf_write_str(buf, "\":")
+            _fast_json_stringify_into(doc, get(vals, i), buf)
+            i = i + 1
+        end
+        buf_write_byte(buf, 125)
+        return 0
+    end
+    buf_write_str(buf, "null")
+    return 0
+end
+
+fn fast_json_stringify doc idx
+    b = buf_new(128)
+    _fast_json_stringify_into(doc, idx, b)
+    out = buf_to_str(b)
+    buf_free(b)
+    return out
+end
+
+//==============================================================================
+// PART 3: ALGEBRAIC JsonVal API & UNIFIED LOOKUP HELPERS (Merged from std/json)
+//==============================================================================
+
+struct JsonVal
+    jv_kind: i64
+    jv_bool: i64
+    jv_int: i64
+    jv_str: str
+    jv_arr: list
+    jv_keys: list
+    jv_vals: list
+    jv_err: str
+end
+
+fn json_val_empty() -> JsonVal
+    v = JsonVal()
+    v.jv_kind = 0
+    v.jv_bool = 0
+    v.jv_int = 0
+    v.jv_str = ""
+    v.jv_arr = list()
+    v.jv_keys = list()
+    v.jv_vals = list()
+    v.jv_err = ""
+    return v
+end
+
+fn json_val_err(msg: str) -> JsonVal
+    v = json_val_empty()
+    v.jv_kind = -1
+    v.jv_err = msg
+    return v
+end
+
+fn json_val_bool(b: i64) -> JsonVal
+    v = json_val_empty()
+    v.jv_kind = 1
+    if b != 0
+        v.jv_bool = 1
+    end
+    return v
+end
+
+fn json_val_int(n: i64) -> JsonVal
+    v = json_val_empty()
+    v.jv_kind = 2
+    v.jv_int = n
+    return v
+end
+
+fn json_val_str(s: str) -> JsonVal
+    v = json_val_empty()
+    v.jv_kind = 3
+    v.jv_str = s
+    return v
+end
+
+fn json_val_array(items: list) -> JsonVal
+    v = json_val_empty()
+    v.jv_kind = 4
+    v.jv_arr = items
+    return v
+end
+
+fn json_val_object(ks: list, vs: list) -> JsonVal
+    v = json_val_empty()
+    v.jv_kind = 5
+    v.jv_keys = ks
+    v.jv_vals = vs
+    return v
+end
+
+fn _json_skip_ws(src: str, pos: i64, n: i64) -> i64
+    p = pos
+    while p < n
+        c = mem_byte_read(src, p) & 255
+        if c == 32 or c == 9 or c == 10 or c == 13
+            p = p + 1
+        else
+            break
+        end
+    end
+    return p
+end
+
+fn _json_hex_val(c: i64) -> i64
+    if c >= 48 and c <= 57
+        return c - 48
+    end
+    if c >= 65 and c <= 70
+        return 10 + (c - 65)
+    end
+    if c >= 97 and c <= 102
+        return 10 + (c - 97)
+    end
+    return -1
+end
+
+fn _json_append_utf8(out: i64, cp: i64) -> i64
+    if cp < 128
+        buf_write_byte(out, cp)
+    elif cp < 2048
+        buf_write_byte(out, 192 | (cp >> 6))
+        buf_write_byte(out, 128 | (cp & 63))
+    else
+        buf_write_byte(out, 224 | (cp >> 12))
+        buf_write_byte(out, 128 | ((cp >> 6) & 63))
+        buf_write_byte(out, 128 | (cp & 63))
+    end
+    return 0
+end
+
+fn _json_parse_string(src: str, pos_box: list, n: i64) -> str
+    p = pos_box[0]
+    if p >= n or (mem_byte_read(src, p) & 255) != 34
+        list_set(pos_box, 1, 1)
+        return ""
+    end
+    p = p + 1
+    out = buf_new(32)
+    while p < n
+        c = mem_byte_read(src, p) & 255
+        if c == 34
+            list_set(pos_box, 0, p + 1)
+            res = buf_to_str(out)
+            buf_free(out)
+            return res
+        end
+        if c == 92
+            p = p + 1
+            if p >= n
+                break
+            end
+            esc = mem_byte_read(src, p) & 255
+            if esc == 34 or esc == 92 or esc == 47
+                buf_write_byte(out, esc)
+            elif esc == 98
+                buf_write_byte(out, 8)
+            elif esc == 102
+                buf_write_byte(out, 12)
+            elif esc == 110
+                buf_write_byte(out, 10)
+            elif esc == 114
+                buf_write_byte(out, 13)
+            elif esc == 116
+                buf_write_byte(out, 9)
+            elif esc == 117 and p + 4 < n
+                h0 = _json_hex_val(mem_byte_read(src, p + 1) & 255)
+                h1 = _json_hex_val(mem_byte_read(src, p + 2) & 255)
+                h2 = _json_hex_val(mem_byte_read(src, p + 3) & 255)
+                h3 = _json_hex_val(mem_byte_read(src, p + 4) & 255)
+                if h0 >= 0 and h1 >= 0 and h2 >= 0 and h3 >= 0
+                    cp = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+                    _json_append_utf8(out, cp)
+                    p = p + 4
+                else
+                    buf_free(out)
+                    list_set(pos_box, 1, 1)
+                    return ""
+                end
+            else
+                buf_free(out)
+                list_set(pos_box, 1, 1)
+                return ""
+            end
+            p = p + 1
+        else
+            buf_write_byte(out, c)
+            p = p + 1
+        end
+    end
+    buf_free(out)
+    list_set(pos_box, 1, 1)
+    return ""
+end
+
+fn _json_parse_value(src: str, pos_box: list, n: i64, depth: i64) -> JsonVal
+    if depth > 128
+        return json_val_err("json max recursion depth exceeded")
+    end
+    p = _json_skip_ws(src, pos_box[0], n)
+    list_set(pos_box, 0, p)
+    if p >= n
+        return json_val_err("unexpected end of json")
+    end
+    c = mem_byte_read(src, p) & 255
+    if c == 123
+        p = _json_skip_ws(src, p + 1, n)
+        list_set(pos_box, 0, p)
+        ks = list()
+        vs = list()
+        if p < n and (mem_byte_read(src, p) & 255) == 125
+            list_set(pos_box, 0, p + 1)
+            return json_val_object(ks, vs)
+        end
+        while 1 == 1
+            p = _json_skip_ws(src, pos_box[0], n)
+            list_set(pos_box, 0, p)
+            if p >= n or (mem_byte_read(src, p) & 255) != 34
+                return json_val_err("expected object key string")
+            end
+            list_set(pos_box, 1, 0)
+            k = _json_parse_string(src, pos_box, n)
+            if pos_box[1] != 0
+                return json_val_err("invalid object key string")
+            end
+            p = _json_skip_ws(src, pos_box[0], n)
+            if p >= n or (mem_byte_read(src, p) & 255) != 58
+                return json_val_err("expected ':' after object key")
+            end
+            list_set(pos_box, 0, p + 1)
+            val = _json_parse_value(src, pos_box, n, depth + 1)
+            if val.jv_kind < 0
+                return val
+            end
+            push(ks, k)
+            push(vs, val)
+            p = _json_skip_ws(src, pos_box[0], n)
+            if p >= n
+                return json_val_err("unterminated json object")
+            end
+            sep = mem_byte_read(src, p) & 255
+            if sep == 44
+                list_set(pos_box, 0, p + 1)
+            elif sep == 125
+                list_set(pos_box, 0, p + 1)
+                return json_val_object(ks, vs)
+            else
+                return json_val_err("expected ',' or '}' in object")
+            end
+        end
+    elif c == 91
+        p = _json_skip_ws(src, p + 1, n)
+        list_set(pos_box, 0, p)
+        items = list()
+        if p < n and (mem_byte_read(src, p) & 255) == 93
+            list_set(pos_box, 0, p + 1)
+            return json_val_array(items)
+        end
+        while 1 == 1
+            el = _json_parse_value(src, pos_box, n, depth + 1)
+            if el.jv_kind < 0
+                return el
+            end
+            push(items, el)
+            p = _json_skip_ws(src, pos_box[0], n)
+            if p >= n
+                return json_val_err("unterminated json array")
+            end
+            sep = mem_byte_read(src, p) & 255
+            if sep == 44
+                list_set(pos_box, 0, p + 1)
+            elif sep == 93
+                list_set(pos_box, 0, p + 1)
+                return json_val_array(items)
+            else
+                return json_val_err("expected ',' or ']' in array")
+            end
+        end
+    elif c == 34
+        list_set(pos_box, 1, 0)
+        s = _json_parse_string(src, pos_box, n)
+        if pos_box[1] != 0
+            return json_val_err("unterminated json string")
+        end
+        return json_val_str(s)
+    elif c == 116 and p + 4 <= n and str_sub(src, p, p + 4) == "true"
+        list_set(pos_box, 0, p + 4)
+        return json_val_bool(1)
+    elif c == 102 and p + 5 <= n and str_sub(src, p, p + 5) == "false"
+        list_set(pos_box, 0, p + 5)
+        return json_val_bool(0)
+    elif c == 110 and p + 4 <= n and str_sub(src, p, p + 4) == "null"
+        list_set(pos_box, 0, p + 4)
+        return json_val_empty()
+    elif c == 45 or (c >= 48 and c <= 57)
+        neg = 0
+        if c == 45
+            neg = 1
+            p = p + 1
+        end
+        if p >= n
+            return json_val_err("invalid json number")
+        end
+        d0 = mem_byte_read(src, p) & 255
+        if d0 < 48 or d0 > 57
+            return json_val_err("invalid json number")
+        end
+        num = 0
+        while p < n
+            dc = mem_byte_read(src, p) & 255
+            if dc >= 48 and dc <= 57
+                num = (num * 10) + (dc - 48)
+                p = p + 1
+            else
+                break
+            end
+        end
+        if p < n and (mem_byte_read(src, p) & 255) == 46
+            p = p + 1
+            while p < n
+                fc = mem_byte_read(src, p) & 255
+                if fc >= 48 and fc <= 57
+                    p = p + 1
+                else
+                    break
+                end
+            end
+        end
+        if p < n
+            ec = mem_byte_read(src, p) & 255
+            if ec == 101 or ec == 69
+                p = p + 1
+                if p < n
+                    sc = mem_byte_read(src, p) & 255
+                    if sc == 43 or sc == 45
+                        p = p + 1
+                    end
+                end
+                while p < n
+                    xc = mem_byte_read(src, p) & 255
+                    if xc >= 48 and xc <= 57
+                        p = p + 1
+                    else
+                        break
+                    end
+                end
+            end
+        end
+        if neg == 1
+            num = 0 - num
+        end
+        list_set(pos_box, 0, p)
+        return json_val_int(num)
+    end
+    return json_val_err("unexpected token in json")
+end
+
+fn json_val_parse(src: str) -> JsonVal
+    n = len(src)
+    if n == 0
+        return json_val_err("empty json input")
+    end
+    pos_box = [0, 0]
+    v = _json_parse_value(src, pos_box, n, 0)
+    if v.jv_kind < 0
+        return v
+    end
+    rem = _json_skip_ws(src, pos_box[0], n)
+    if rem < n
+        return json_val_err("trailing characters after json value")
+    end
+    return v
+end
+
+fn _json_is_val_struct(obj) -> i64
+    // WHY: Discriminates algebraic JsonVal structs from FondiArray lists in O(1):
+    // FondiArray stores capacity >= 4 at offset 8 and data_ptr >= 65536 at offset 16,
+    // whereas JsonVal stores jv_bool (0/1) at offset 8 and jv_int at offset 16.
+    if obj == 0 or obj < 65536
+        return 0
+    end
+    k = mem_read(obj, 0)
+    b = mem_read(obj, 8)
+    n = mem_read(obj, 16)
+    if k >= -1 and k <= 5
+        if k != 1 and k != 2 and b == 0 and n == 0
+            return 1
+        end
+        if k == 1 and n == 0 and (b == 0 or b == 1)
+            return 1
+        end
+        if k == 2 and b == 0
+            return 1
+        end
+    end
+    return 0
+end
+
+fn _json_wrap_entry_val(v) -> JsonVal
+    if v == 0
+        return json_val_int(0)
+    end
+    if is_str(v) == 1
+        return json_val_str(v)
+    end
+    if _json_is_val_struct(v) == 1
+        return v
+    end
+    if v >= 65536 and mem_read(v, 8) >= 4 and mem_read(v, 16) >= 65536
+        return json_val_array(v)
+    end
+    return json_val_int(v)
+end
+
+fn json_get(obj, key: str) -> JsonVal
+    if obj == 0 or obj < 65536
+        return json_val_empty()
+    end
+    if _json_is_val_struct(obj) == 1
+        if obj.jv_kind != 5
+            return json_val_empty()
+        end
+        i = 0
+        n = len(obj.jv_keys)
+        while i < n
+            if obj.jv_keys[i] == key
+                return obj.jv_vals[i]
+            end
+            i = i + 1
+        end
+        return json_val_empty()
+    end
+    i = 0
+    n = len(obj)
+    while i < n
+        e = obj[i]
+        if e != 0 and e.key == key
+            return _json_wrap_entry_val(e.value)
+        end
+        i = i + 1
+    end
+    return json_val_empty()
+end
+
+fn json_get_str(obj, key: str) -> str
+    if obj == 0 or obj < 65536
+        return ""
+    end
+    if _json_is_val_struct(obj) == 1
+        v = json_get(obj, key)
+        if v.jv_kind == 3
+            return v.jv_str
+        end
+        return ""
+    end
+    i = 0
+    n = len(obj)
+    while i < n
+        e = obj[i]
+        if e != 0 and e.key == key
+            if is_str(e.value) == 1
+                return e.value
+            end
+            return ""
+        end
+        i = i + 1
+    end
+    return ""
+end
+
+fn json_get_int(obj, key: str) -> i64
+    if obj == 0 or obj < 65536
+        return 0
+    end
+    if _json_is_val_struct(obj) == 1
+        v = json_get(obj, key)
+        if v.jv_kind == 2
+            return v.jv_int
+        end
+        return 0
+    end
+    i = 0
+    n = len(obj)
+    while i < n
+        e = obj[i]
+        if e != 0 and e.key == key
+            if is_str(e.value) == 0
+                return e.value
+            end
+            return 0
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+fn json_get_bool(obj, key: str) -> i64
+    if obj == 0 or obj < 65536
+        return 0
+    end
+    if _json_is_val_struct(obj) == 1
+        v = json_get(obj, key)
+        if v.jv_kind == 1
+            return v.jv_bool
+        end
+        return 0
+    end
+    i = 0
+    n = len(obj)
+    while i < n
+        e = obj[i]
+        if e != 0 and e.key == key
+            if is_str(e.value) == 0 and e.value != 0
+                return 1
+            end
+            return 0
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+fn json_array_len(arr_val) -> i64
+    if arr_val == 0 or arr_val < 65536
+        return 0
+    end
+    if _json_is_val_struct(arr_val) == 1
+        if arr_val.jv_kind != 4
+            return 0
+        end
+        return len(arr_val.jv_arr)
+    end
+    return len(arr_val)
+end
+
+fn json_array_get(arr_val, idx: i64) -> JsonVal
+    if arr_val == 0 or arr_val < 65536
+        return json_val_empty()
+    end
+    if _json_is_val_struct(arr_val) == 1
+        if arr_val.jv_kind != 4 or idx < 0 or idx >= len(arr_val.jv_arr)
+            return json_val_empty()
+        end
+        return arr_val.jv_arr[idx]
+    end
+    if idx < 0 or idx >= len(arr_val)
+        return json_val_empty()
+    end
+    return _json_wrap_entry_val(arr_val[idx])
+end
+
+fn _json_write_escaped(out: i64, s: str) -> i64
+    buf_write_byte(out, 34)
+    n = len(s)
+    i = 0
+    while i < n
+        c = mem_byte_read(s, i) & 255
+        if c == 34
+            buf_write_str(out, "\\\"")
+        elif c == 92
+            buf_write_str(out, "\\\\")
+        elif c == 10
+            buf_write_str(out, "\\n")
+        elif c == 13
+            buf_write_str(out, "\\r")
+        elif c == 9
+            buf_write_str(out, "\\t")
+        else
+            buf_write_byte(out, c)
+        end
+        i = i + 1
+    end
+    buf_write_byte(out, 34)
+    return 0
+end
+
+fn _json_stringify_into(out: i64, val: JsonVal) -> i64
+    k = val.jv_kind
+    if k == 0
+        buf_write_str(out, "null")
+    elif k == 1
+        if val.jv_bool != 0
+            buf_write_str(out, "true")
+        else
+            buf_write_str(out, "false")
+        end
+    elif k == 2
+        buf_write_str(out, str(val.jv_int))
+    elif k == 3
+        _json_write_escaped(out, val.jv_str)
+    elif k == 4
+        buf_write_byte(out, 91)
+        i = 0
+        n = len(val.jv_arr)
+        while i < n
+            if i > 0
+                buf_write_byte(out, 44)
+            end
+            _json_stringify_into(out, val.jv_arr[i])
+            i = i + 1
+        end
+        buf_write_byte(out, 93)
+    elif k == 5
+        buf_write_byte(out, 123)
+        i = 0
+        n = len(val.jv_keys)
+        while i < n
+            if i > 0
+                buf_write_byte(out, 44)
+            end
+            _json_write_escaped(out, val.jv_keys[i])
+            buf_write_byte(out, 58)
+            _json_stringify_into(out, val.jv_vals[i])
+            i = i + 1
+        end
+        buf_write_byte(out, 125)
+    else
+        buf_write_str(out, "null")
+    end
+    return 0
+end
+
+fn json_val_stringify(val: JsonVal) -> str
+    out = buf_new(128)
+    _json_stringify_into(out, val)
+    s = buf_to_str(out)
+    buf_free(out)
+    return s
+end

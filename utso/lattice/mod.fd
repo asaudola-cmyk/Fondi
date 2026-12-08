@@ -1,0 +1,385 @@
+#![loose]
+//============================================================================
+// Fondi 0.0.01 Standard Library — Lock-Free Join-Semilattice CRDTs
+// Module: utso/lattice/mod.fd
+//============================================================================
+// WHY: Re-exports `pravaha_alok` semilattice primitives and provides canonical
+// lock-free Join-Semilattice CRDTs (`MaxLattice`, `MinLattice`, `GSetLattice`,
+// `LWWRegister`, `PNCounter`) alongside `lattice_check_laws`.
+//
+// CONCURRENCY CONTRACT:
+//   `MaxLattice` and `MinLattice` back their scalar state in an 8-byte slab
+//   cell mutated exclusively via monotonic hardware `atomic_cas` + `cpu_fence`,
+//   guaranteeing lock-free progress and convergence without locks.
+
+include "utso/cmc/pravaha_alok.fd"
+
+// ── 1. Algebraic ACI Property Verifier ──────────────────────────────────────
+fn lattice_check_laws(a: i64, b: i64, c: i64, merge_kind: i64) -> i64
+    // WHY: Canonical Section 4 alias for `lattice_verify_laws` checking
+    // Associativity, Commutativity, and Idempotence on integer semilattices.
+    return lattice_verify_laws(a, b, c, merge_kind)
+end
+
+// ── 2. Lock-Free Scalar MaxLattice (CAS Monotonic Join) ─────────────────────
+struct MaxLattice
+    ml_ptr: i64
+end
+
+fn max_lattice_new(initial: i64) -> MaxLattice uses [Silicon]
+    cell = alloc(8)
+    if cell != 0
+        mem_word_write(cell, 0, initial)
+        cpu_fence()
+    end
+    m = MaxLattice()
+    m.ml_ptr = cell
+    return m
+end
+
+fn max_lattice_value(m: MaxLattice) -> i64 uses [Silicon]
+    if m == 0 or m.ml_ptr == 0
+        return 0
+    end
+    cpu_fence()
+    return mem_word_read(m.ml_ptr, 0)
+end
+
+fn max_lattice_update(m: MaxLattice, val: i64) -> i64 uses [Silicon]
+    if m == 0 or m.ml_ptr == 0
+        return 0
+    end
+    while 1 == 1
+        cur = mem_word_read(m.ml_ptr, 0)
+        if cur >= val
+            return cur
+        end
+        if atomic_cas(m.ml_ptr, cur, val) == 1
+            return val
+        end
+    end
+    return 0
+end
+
+fn max_lattice_merge(a: MaxLattice, b: MaxLattice) -> MaxLattice uses [Silicon]
+    va = max_lattice_value(a)
+    vb = max_lattice_value(b)
+    if vb > va
+        va = vb
+    end
+    return max_lattice_new(va)
+end
+
+fn max_lattice_free(m: MaxLattice) -> i64 uses [Silicon]
+    if m == 0 or m.ml_ptr == 0
+        return 0
+    end
+    free(m.ml_ptr)
+    m.ml_ptr = 0
+    return 1
+end
+
+// ── 3. Lock-Free Scalar MinLattice (CAS Monotonic Join) ─────────────────────
+struct MinLattice
+    nl_ptr: i64
+end
+
+fn min_lattice_new(initial: i64) -> MinLattice uses [Silicon]
+    cell = alloc(8)
+    if cell != 0
+        mem_word_write(cell, 0, initial)
+        cpu_fence()
+    end
+    m = MinLattice()
+    m.nl_ptr = cell
+    return m
+end
+
+fn min_lattice_value(m: MinLattice) -> i64 uses [Silicon]
+    if m == 0 or m.nl_ptr == 0
+        return 0
+    end
+    cpu_fence()
+    return mem_word_read(m.nl_ptr, 0)
+end
+
+fn min_lattice_update(m: MinLattice, val: i64) -> i64 uses [Silicon]
+    if m == 0 or m.nl_ptr == 0
+        return 0
+    end
+    while 1 == 1
+        cur = mem_word_read(m.nl_ptr, 0)
+        if cur <= val
+            return cur
+        end
+        if atomic_cas(m.nl_ptr, cur, val) == 1
+            return val
+        end
+    end
+    return 0
+end
+
+fn min_lattice_merge(a: MinLattice, b: MinLattice) -> MinLattice uses [Silicon]
+    va = min_lattice_value(a)
+    vb = min_lattice_value(b)
+    if vb < va
+        va = vb
+    end
+    return min_lattice_new(va)
+end
+
+fn min_lattice_free(m: MinLattice) -> i64 uses [Silicon]
+    if m == 0 or m.nl_ptr == 0
+        return 0
+    end
+    free(m.nl_ptr)
+    m.nl_ptr = 0
+    return 1
+end
+
+// ── 4. GSetLattice (Grow-Only Set Join-Semilattice CRDT) ────────────────────
+struct GSetLattice
+    gs_map: dict
+    gs_items: list
+end
+
+fn gset_new() -> GSetLattice
+    s = GSetLattice()
+    s.gs_map = dict()
+    s.gs_items = list()
+    return s
+end
+
+fn gset_add(s: GSetLattice, elem) -> i64
+    if s == 0
+        return 0
+    end
+    if has_key(s.gs_map, elem) == 0
+        s.gs_map[elem] = 1
+        push(s.gs_items, elem)
+        return 1
+    end
+    return 0
+end
+
+fn gset_contains(s: GSetLattice, elem) -> i64
+    if s == 0
+        return 0
+    end
+    return has_key(s.gs_map, elem)
+end
+
+fn gset_len(s: GSetLattice) -> i64
+    if s == 0
+        return 0
+    end
+    return len(s.gs_items)
+end
+
+fn gset_items(s: GSetLattice) -> list
+    if s == 0
+        return list()
+    end
+    return s.gs_items
+end
+
+fn gset_merge(a: GSetLattice, b: GSetLattice) -> GSetLattice
+    out = gset_new()
+    if a != 0
+        i = 0
+        na = len(a.gs_items)
+        while i < na
+            gset_add(out, a.gs_items[i])
+            i = i + 1
+        end
+    end
+    if b != 0
+        j = 0
+        nb = len(b.gs_items)
+        while j < nb
+            gset_add(out, b.gs_items[j])
+            j = j + 1
+        end
+    end
+    return out
+end
+
+fn gset_equals(a: GSetLattice, b: GSetLattice) -> i64
+    if a == 0 and b == 0
+        return 1
+    end
+    if a == 0 or b == 0
+        return 0
+    end
+    if len(a.gs_items) != len(b.gs_items)
+        return 0
+    end
+    i = 0
+    na = len(a.gs_items)
+    while i < na
+        if gset_contains(b, a.gs_items[i]) == 0
+            return 0
+        end
+        i = i + 1
+    end
+    return 1
+end
+
+// ── 5. LWWRegister (Last-Writer-Wins Register CRDT) ─────────────────────────
+struct LWWRegister
+    lww_val: i64
+    lww_ts: i64
+    lww_node: i64
+end
+
+fn lww_new(val: i64, ts: i64, node_id: i64) -> LWWRegister
+    r = LWWRegister()
+    r.lww_val = val
+    r.lww_ts = ts
+    r.lww_node = node_id
+    return r
+end
+
+fn lww_set(r: LWWRegister, val: i64, ts: i64, node_id: i64) -> i64
+    // WHY: Total deterministic order on (ts, node_id) makes concurrent register
+    // updates strictly commutative, associative, and idempotent across replicas.
+    if r == 0
+        return 0
+    end
+    if ts > r.lww_ts or (ts == r.lww_ts and node_id > r.lww_node)
+        r.lww_val = val
+        r.lww_ts = ts
+        r.lww_node = node_id
+        return 1
+    end
+    return 0
+end
+
+fn lww_get(r: LWWRegister) -> i64
+    if r == 0
+        return 0
+    end
+    return r.lww_val
+end
+
+fn lww_ts(r: LWWRegister) -> i64
+    if r == 0
+        return 0
+    end
+    return r.lww_ts
+end
+
+fn lww_merge(a: LWWRegister, b: LWWRegister) -> LWWRegister
+    if a == 0 and b == 0
+        return lww_new(0, 0, 0)
+    end
+    if a == 0
+        return lww_new(b.lww_val, b.lww_ts, b.lww_node)
+    end
+    if b == 0
+        return lww_new(a.lww_val, a.lww_ts, a.lww_node)
+    end
+    if b.lww_ts > a.lww_ts or (b.lww_ts == a.lww_ts and b.lww_node > a.lww_node)
+        return lww_new(b.lww_val, b.lww_ts, b.lww_node)
+    end
+    return lww_new(a.lww_val, a.lww_ts, a.lww_node)
+end
+
+// ── 6. PNCounter (State-Based Positive-Negative Counter CRDT) ───────────────
+struct PNCounter
+    pn_pos: dict
+    pn_neg: dict
+    pn_replicas: list
+    pn_seen: dict
+end
+
+fn pn_counter_new() -> PNCounter
+    c = PNCounter()
+    c.pn_pos = dict()
+    c.pn_neg = dict()
+    c.pn_replicas = list()
+    c.pn_seen = dict()
+    return c
+end
+
+fn _pn_ensure_replica(c: PNCounter, replica_id: str) -> i64
+    if has_key(c.pn_seen, replica_id) == 0
+        c.pn_seen[replica_id] = 1
+        push(c.pn_replicas, replica_id)
+        c.pn_pos[replica_id] = 0
+        c.pn_neg[replica_id] = 0
+    end
+    return 1
+end
+
+fn pn_counter_inc(c: PNCounter, replica_id: str, delta: i64) -> i64
+    if c == 0 or delta < 0
+        return 0
+    end
+    _pn_ensure_replica(c, replica_id)
+    cur = c.pn_pos[replica_id]
+    c.pn_pos[replica_id] = cur + delta
+    return c.pn_pos[replica_id]
+end
+
+fn pn_counter_dec(c: PNCounter, replica_id: str, delta: i64) -> i64
+    if c == 0 or delta < 0
+        return 0
+    end
+    _pn_ensure_replica(c, replica_id)
+    cur = c.pn_neg[replica_id]
+    c.pn_neg[replica_id] = cur + delta
+    return c.pn_neg[replica_id]
+end
+
+fn pn_counter_value(c: PNCounter) -> i64
+    if c == 0
+        return 0
+    end
+    total = 0
+    i = 0
+    n = len(c.pn_replicas)
+    while i < n
+        rid = c.pn_replicas[i]
+        total = total + c.pn_pos[rid] - c.pn_neg[rid]
+        i = i + 1
+    end
+    return total
+end
+
+fn pn_counter_merge(a: PNCounter, b: PNCounter) -> PNCounter
+    // WHY: Pointwise maximum over each replica's monotonic P and N counters
+    // satisfies associativity, commutativity, and idempotence under merges.
+    out = pn_counter_new()
+    if a != 0
+        i = 0
+        na = len(a.pn_replicas)
+        while i < na
+            rid = a.pn_replicas[i]
+            _pn_ensure_replica(out, rid)
+            if a.pn_pos[rid] > out.pn_pos[rid]
+                out.pn_pos[rid] = a.pn_pos[rid]
+            end
+            if a.pn_neg[rid] > out.pn_neg[rid]
+                out.pn_neg[rid] = a.pn_neg[rid]
+            end
+            i = i + 1
+        end
+    end
+    if b != 0
+        j = 0
+        nb = len(b.pn_replicas)
+        while j < nb
+            rid = b.pn_replicas[j]
+            _pn_ensure_replica(out, rid)
+            if b.pn_pos[rid] > out.pn_pos[rid]
+                out.pn_pos[rid] = b.pn_pos[rid]
+            end
+            if b.pn_neg[rid] > out.pn_neg[rid]
+                out.pn_neg[rid] = b.pn_neg[rid]
+            end
+            j = j + 1
+        end
+    end
+    return out
+end

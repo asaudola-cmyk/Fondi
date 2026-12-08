@@ -8,7 +8,7 @@ import "core/option"
 import "core/result"
 import "core/math"
 import "std/blake3"
-import "utso/std/json"
+import "utso/core/json"
 import "std/toml"
 import "std/deflate"
 

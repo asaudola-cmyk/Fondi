@@ -1,0 +1,445 @@
+//==============================================================================
+// FONDI 0.0.01 .fondi.proof PROOF-CARRYING BINARY CERTIFICATE (proof_section.fd)
+// 100% Pure Fondi | Zero C | Zero Libc | RFC 8032 Ed25519 + FIPS 180-4 SHA-256
+//==============================================================================
+// WHY: Generates and cryptographically verifies 144-byte `.fondi.proof` binary
+//      certificates binding compiled machine code to verified safety contracts
+//      (W^X, Kavach capabilities, CMC physical budgets, and Memory Proofs):
+//        Offset   Size  Field
+//        0        4     magic ("FPRF")
+//        4        4     version (u32 LE = 1)
+//        8        8     flags (u64 LE: bitmask of PROOF_FLAG_*)
+//        16       32    code_sha256 (SHA-256 of code bytes)
+//        48       32    ed25519_pubkey
+//        80       64    ed25519_sig over bytes [0..47]
+//==============================================================================
+
+import "utso/syscalls"
+import "utso/crypto/sha256"
+import "utso/crypto/ed25519"
+
+PROOF_SEC_VERSION = 1
+PROOF_SEC_SIZE    = 144
+PROOF_FDPC_SIZE   = 160
+
+PROOF_FLAG_WX       = 1
+PROOF_FLAG_KAVACH   = 2
+PROOF_FLAG_BUDGET   = 4
+PROOF_FLAG_MEMPROOF = 8
+
+fn proof_sec_push_u32_le out v
+    push(out, v & 255)
+    push(out, (v >> 8) & 255)
+    push(out, (v >> 16) & 255)
+    push(out, (v >> 24) & 255)
+    return 0
+end
+
+fn proof_sec_push_u64_le out v
+    i = 0
+    while i < 8
+        push(out, (v >> (i * 8)) & 255)
+        i = i + 1
+    end
+    return 0
+end
+
+fn proof_sec_read_u32_le buf off
+    b0 = get(buf, off) & 255
+    b1 = get(buf, off + 1) & 255
+    b2 = get(buf, off + 2) & 255
+    b3 = get(buf, off + 3) & 255
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+fn proof_sec_read_u64_le buf off
+    acc = 0
+    i = 0
+    while i < 8
+        acc = acc | ((get(buf, off + i) & 255) << (i * 8))
+        i = i + 1
+    end
+    return acc
+end
+
+fn proof_sec_hash_code code_bytes
+    if code_bytes == 0
+        return sha256_hash_bytes(list())
+    end
+    if is_str(code_bytes) == 1
+        return sha256_hash_string(code_bytes)
+    end
+    return sha256_hash_bytes(code_bytes)
+end
+
+fn proof_sec_normalize_seed secret_seed
+    if secret_seed == 0 return list() end
+    if is_str(secret_seed) == 1
+        return sha256_hash_string(secret_seed)
+    end
+    if len(secret_seed) == 32
+        return secret_seed
+    end
+    return list()
+end
+
+fn proof_sec_build code_bytes flags secret_seed
+    // WHY: Signs canonical 48-byte proof header (FPRF || version || flags || code_sha256)
+    // using RFC 8032 Ed25519 so any tampering with flags or code fails verification.
+    seed32 = proof_sec_normalize_seed(secret_seed)
+    if len(seed32) != 32
+        return list()
+    end
+
+    code_hash = proof_sec_hash_code(code_bytes)
+    if len(code_hash) != 32
+        return list()
+    end
+
+    kp = ed25519_keygen(seed32)
+    pub32 = kp.public_key
+    if len(pub32) != 32
+        return list()
+    end
+
+    // Assemble 48-byte signed message: magic(4) + version(4) + flags(8) + code_sha256(32)
+    hdr48 = list()
+    push(hdr48, 70) // 'F'
+    push(hdr48, 80) // 'P'
+    push(hdr48, 82) // 'R'
+    push(hdr48, 70) // 'F'
+    proof_sec_push_u32_le(hdr48, PROOF_SEC_VERSION)
+    proof_sec_push_u64_le(hdr48, flags)
+    hi = 0
+    while hi < 32
+        push(hdr48, get(code_hash, hi) & 255)
+        hi = hi + 1
+    end
+
+    sig64 = ed25519_sign(seed32, hdr48)
+    if len(sig64) != 64
+        return list()
+    end
+
+    cert = list()
+    i = 0
+    while i < 48
+        push(cert, get(hdr48, i) & 255)
+        i = i + 1
+    end
+    i = 0
+    while i < 32
+        push(cert, get(pub32, i) & 255)
+        i = i + 1
+    end
+    i = 0
+    while i < 64
+        push(cert, get(sig64, i) & 255)
+        i = i + 1
+    end
+    return cert
+end
+
+fn proof_sec_verify cert_bytes code_bytes
+    // WHY: Fail-closed verification checking header magic, version, constant-time
+    // code SHA-256 digest match, and Ed25519 cryptographic signature validity.
+    if cert_bytes == 0 or len(cert_bytes) < PROOF_SEC_SIZE
+        return 0
+    end
+    if (get(cert_bytes, 0) & 255) != 70 or (get(cert_bytes, 1) & 255) != 80 or (get(cert_bytes, 2) & 255) != 82 or (get(cert_bytes, 3) & 255) != 70
+        return 0
+    end
+    ver = proof_sec_read_u32_le(cert_bytes, 4)
+    if ver != PROOF_SEC_VERSION
+        return 0
+    end
+
+    actual_hash = proof_sec_hash_code(code_bytes)
+    if len(actual_hash) != 32
+        return 0
+    end
+    // Constant-time digest comparison
+    diff = 0
+    hi = 0
+    while hi < 32
+        diff = diff | ((get(cert_bytes, 16 + hi) & 255) ^ (get(actual_hash, hi) & 255))
+        hi = hi + 1
+    end
+    if diff != 0
+        return 0
+    end
+
+    hdr48 = list()
+    i = 0
+    while i < 48
+        push(hdr48, get(cert_bytes, i) & 255)
+        i = i + 1
+    end
+    pub32 = list()
+    i = 0
+    while i < 32
+        push(pub32, get(cert_bytes, 48 + i) & 255)
+        i = i + 1
+    end
+    sig64 = list()
+    i = 0
+    while i < 64
+        push(sig64, get(cert_bytes, 80 + i) & 255)
+        i = i + 1
+    end
+
+    return ed25519_verify(pub32, hdr48, sig64)
+end
+
+fn proof_sec_flags cert_bytes
+    if cert_bytes == 0 or len(cert_bytes) < PROOF_SEC_SIZE
+        return 0
+    end
+    if (get(cert_bytes, 0) & 255) != 70 or (get(cert_bytes, 1) & 255) != 80 or (get(cert_bytes, 2) & 255) != 82 or (get(cert_bytes, 3) & 255) != 70
+        return 0
+    end
+    return proof_sec_read_u64_le(cert_bytes, 8)
+end
+
+fn proof_sec_write_file cert_bytes out_path
+    if cert_bytes == 0 or len(cert_bytes) < PROOF_SEC_SIZE or out_path == 0 or len(out_path) == 0
+        return 0
+    end
+    b = buf_new(len(cert_bytes))
+    i = 0
+    while i < len(cert_bytes)
+        buf_write_byte(b, get(cert_bytes, i) & 255)
+        i = i + 1
+    end
+    fd = sys_open(out_path, 577, 420)
+    if fd < 0
+        buf_free(b)
+        return 0
+    end
+    p = buf_ptr(b)
+    tot = len(cert_bytes)
+    written = 0
+    while written < tot
+        w = sys_write(fd, p + written, tot - written)
+        if w <= 0 break end
+        written = written + w
+    end
+    sys_close(fd)
+    buf_free(b)
+    if written == tot return 1 end
+    return 0
+end
+
+fn proof_sec_read_file path
+    out = list()
+    if path == 0 or len(path) == 0 return out end
+    fd = sys_open(path, 0, 0)
+    if fd < 0 return out end
+    b = buf_new(PROOF_SEC_SIZE)
+    p = buf_ptr(b)
+    got = 0
+    while got < PROOF_SEC_SIZE
+        r = sys_read(fd, p + got, PROOF_SEC_SIZE - got)
+        if r <= 0 break end
+        got = got + r
+    end
+    sys_close(fd)
+    if got == PROOF_SEC_SIZE
+        i = 0
+        while i < PROOF_SEC_SIZE
+            push(out, fondi_mem_read_u8(p + i) & 255)
+            i = i + 1
+        end
+    end
+    buf_free(b)
+    return out
+end
+
+fn proof_sec_build_fdpc_raw raw_ptr bin_len cap_mask budget_flags wx_ok secret_seed
+    // WHY: Builds canonical 160-byte FDPC\x01 Proof-Carrying Code certificate
+    // matching both `fondi-pkg verify-proof` and `fondi-inspect`:
+    //   [0..3]="FDPC", [4]=1, [5]=wx_ok, [6..7]=0,
+    //   [8..15]=cap_mask, [16..23]=budget_flags, [24..31]=bin_len,
+    //   [32..63]=sha256(raw_ptr[0..bin_len)), [64..95]=ed25519_pk, [96..159]=ed25519_sig
+    seed = secret_seed
+    if seed == 0 or (is_str(seed) == 1 and len(seed) == 0)
+        seed = "FONDI_0.0.01_CMC_FDPC_SEAL"
+    end
+    seed32 = proof_sec_normalize_seed(seed)
+    if len(seed32) != 32
+        return list()
+    end
+
+    kp = ed25519_keygen(seed32)
+    pub32 = kp.public_key
+    if len(pub32) != 32
+        return list()
+    end
+
+    // Compute raw SHA-256 bytes from raw buffer pointer via streaming 64-byte blocks
+    ctx = sha256_init()
+    blk64 = list()
+    bi = 0
+    while bi < 64
+        push(blk64, 0)
+        bi = bi + 1
+    end
+    off = 0
+    while off + 64 <= bin_len
+        bi = 0
+        while bi < 64
+            list_set(blk64, bi, fondi_mem_read_u8(raw_ptr + off + bi) & 255)
+            bi = bi + 1
+        end
+        ctx.sha_state = sha256_transform(ctx.sha_state, blk64)
+        ctx.sha_count = ctx.sha_count + 64
+        off = off + 64
+    end
+    tail = list()
+    while off < bin_len
+        push(tail, fondi_mem_read_u8(raw_ptr + off) & 255)
+        off = off + 1
+    end
+    if len(tail) > 0
+        ctx = sha256_update(ctx, tail)
+    end
+    digest32 = sha256_final(ctx)
+
+    tbs96 = list()
+    push(tbs96, 70) // 'F'
+    push(tbs96, 68) // 'D'
+    push(tbs96, 80) // 'P'
+    push(tbs96, 67) // 'C'
+    push(tbs96, 1)  // version 1
+    if wx_ok != 0
+        push(tbs96, 1)
+    else
+        push(tbs96, 0)
+    end
+    push(tbs96, 0)
+    push(tbs96, 0)
+    proof_sec_push_u64_le(tbs96, cap_mask)
+    proof_sec_push_u64_le(tbs96, budget_flags)
+    proof_sec_push_u64_le(tbs96, bin_len)
+    di = 0
+    while di < 32
+        push(tbs96, get(digest32, di) & 255)
+        di = di + 1
+    end
+    ki = 0
+    while ki < 32
+        push(tbs96, get(pub32, ki) & 255)
+        ki = ki + 1
+    end
+
+    sig64 = ed25519_sign(seed32, tbs96)
+    if len(sig64) != 64
+        return list()
+    end
+
+    i = 0
+    while i < 64
+        push(tbs96, get(sig64, i) & 255)
+        i = i + 1
+    end
+    return tbs96
+end
+
+fn proof_sec_elf_zero_rwe raw_ptr nbytes
+    // WHY: Verifies ELF64 magic, ET_DYN/ET_EXEC sanity, and 0 RWE PT_LOAD segments.
+    if nbytes < 64 return 0 end
+    if (fondi_mem_read_u8(raw_ptr + 0) & 255) != 127 or (fondi_mem_read_u8(raw_ptr + 1) & 255) != 69 or (fondi_mem_read_u8(raw_ptr + 2) & 255) != 76 or (fondi_mem_read_u8(raw_ptr + 3) & 255) != 70
+        return 0
+    end
+    phoff = 0
+    i = 0
+    while i < 8
+        phoff = phoff | ((fondi_mem_read_u8(raw_ptr + 32 + i) & 255) << (i * 8))
+        i = i + 1
+    end
+    phent = (fondi_mem_read_u8(raw_ptr + 54) & 255) | ((fondi_mem_read_u8(raw_ptr + 55) & 255) << 8)
+    phnum = (fondi_mem_read_u8(raw_ptr + 56) & 255) | ((fondi_mem_read_u8(raw_ptr + 57) & 255) << 8)
+    if phoff <= 0 or phent < 56 or phnum <= 0 return 0 end
+    pi = 0
+    while pi < phnum
+        po = phoff + (pi * phent)
+        if po + 8 > nbytes break end
+        ptype = (fondi_mem_read_u8(raw_ptr + po) & 255) | ((fondi_mem_read_u8(raw_ptr + po + 1) & 255) << 8) | ((fondi_mem_read_u8(raw_ptr + po + 2) & 255) << 16) | ((fondi_mem_read_u8(raw_ptr + po + 3) & 255) << 24)
+        if ptype == 1
+            pflags = fondi_mem_read_u8(raw_ptr + po + 4) & 255
+            // Refuse PT_LOAD with both PF_W (2) and PF_X (1)
+            if (pflags & 3) == 3
+                return 0
+            end
+        end
+        pi = pi + 1
+    end
+    return 1
+end
+
+fn proof_sec_append_fdpc_file bin_path cap_mask budget_flags secret_seed
+    // WHY: Embeds deterministic 160-byte FDPC\x01 proof trailer directly at end of ELF64
+    // executable so `bin/*` stays 100% pure ELF (clean for CI `readelf -h`) and Stage-2 == Stage-3.
+    if bin_path == 0 or len(bin_path) == 0 return 0 end
+    fd = sys_open(bin_path, 0, 0)
+    if fd < 0 return 0 end
+    bsz = sys_lseek(fd, 0, 2)
+    sys_lseek(fd, 0, 0)
+    if bsz < 64
+        sys_close(fd)
+        return 0
+    end
+    rb = buf_new(bsz + 16)
+    raw = buf_ptr(rb)
+    got = 0
+    while got < bsz
+        nr = sys_read(fd, raw + got, bsz - got)
+        if nr <= 0 break end
+        got = got + nr
+    end
+    sys_close(fd)
+    if got < 64
+        buf_free(rb)
+        return 0
+    end
+    // Strip any previously embedded FDPC\x01 trailer (idempotent sealing)
+    base_len = got
+    if got >= 160
+        off = got - 160
+        if (fondi_mem_read_u8(raw + off) & 255) == 70 and (fondi_mem_read_u8(raw + off + 1) & 255) == 68 and (fondi_mem_read_u8(raw + off + 2) & 255) == 80 and (fondi_mem_read_u8(raw + off + 3) & 255) == 67 and (fondi_mem_read_u8(raw + off + 4) & 255) == 1
+            base_len = off
+        end
+    end
+    wx_ok = proof_sec_elf_zero_rwe(raw, base_len)
+    if wx_ok != 1
+        buf_free(rb)
+        return 0
+    end
+    cert = proof_sec_build_fdpc_raw(raw, base_len, cap_mask, budget_flags, wx_ok, secret_seed)
+    buf_free(rb)
+    if len(cert) != PROOF_FDPC_SIZE
+        return 0
+    end
+    wfd = sys_open(bin_path, 1, 0)
+    if wfd < 0 return 0 end
+    sys_lseek(wfd, base_len, 0)
+    cb_buf = buf_new(PROOF_FDPC_SIZE)
+    cb = buf_ptr(cb_buf)
+    ci = 0
+    while ci < PROOF_FDPC_SIZE
+        fondi_mem_write_u8(cb + ci, get(cert, ci) & 255)
+        ci = ci + 1
+    end
+    written = 0
+    while written < PROOF_FDPC_SIZE
+        w = sys_write(wfd, cb + written, PROOF_FDPC_SIZE - written)
+        if w <= 0 break end
+        written = written + w
+    end
+    sys_close(wfd)
+    buf_free(cb_buf)
+    if written == PROOF_FDPC_SIZE
+        return base_len + PROOF_FDPC_SIZE
+    end
+    return 0
+end

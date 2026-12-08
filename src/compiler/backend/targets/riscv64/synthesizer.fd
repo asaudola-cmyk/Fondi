@@ -133,6 +133,71 @@ fn riscv64_synth_emit_file_write_helper s
     riscv64_emit_ret(s)
     return off
 
+fn riscv64_synth_emit_rvv_vector_helpers s
+    // WHY: Wires RISC-V RV64V vector extension emitters (riscv64_vector.fd) directly into
+    // callable LP64 runtime helpers when referenced by user or vectorized code.
+    need_add = 0
+    need_sub = 0
+    need_mul = 0
+    ri = 0
+    while ri < s.rv_call_relocs.len()
+        tn = s.rv_call_relocs[ri].rv_cr_target_name
+        if tn == "rvv_vec_add_32" need_add = 1
+        elif tn == "rvv_vec_sub_32" need_sub = 1
+        elif tn == "rvv_vec_mul_32" need_mul = 1
+        end
+        ri = ri + 1
+    end
+    if need_add == 1
+        off = s.rv_code.len()
+        riscv64_emit_vsetvli(s, 5, 13, 16)
+        riscv64_emit_vle32_v(s, 0, 11)
+        riscv64_emit_vle32_v(s, 1, 12)
+        riscv64_emit_vadd_vv(s, 0, 0, 1)
+        riscv64_emit_vse32_v(s, 0, 10)
+        riscv64_emit_mv(s, 10, 5)
+        riscv64_emit_ret(s)
+        fn_rec = Riscv64Function()
+        fn_rec.rv_fn_name = "rvv_vec_add_32"
+        fn_rec.rv_fn_entry_offset = off
+        fn_rec.rv_fn_end_offset = s.rv_code.len()
+        fn_rec.rv_fn_decl_line = 0
+        push(s.rv_functions, fn_rec)
+    end
+    if need_sub == 1
+        off = s.rv_code.len()
+        riscv64_emit_vsetvli(s, 5, 13, 16)
+        riscv64_emit_vle32_v(s, 0, 11)
+        riscv64_emit_vle32_v(s, 1, 12)
+        riscv64_emit_vsub_vv(s, 0, 0, 1)
+        riscv64_emit_vse32_v(s, 0, 10)
+        riscv64_emit_mv(s, 10, 5)
+        riscv64_emit_ret(s)
+        fn_rec = Riscv64Function()
+        fn_rec.rv_fn_name = "rvv_vec_sub_32"
+        fn_rec.rv_fn_entry_offset = off
+        fn_rec.rv_fn_end_offset = s.rv_code.len()
+        fn_rec.rv_fn_decl_line = 0
+        push(s.rv_functions, fn_rec)
+    end
+    if need_mul == 1
+        off = s.rv_code.len()
+        riscv64_emit_vsetvli(s, 5, 13, 16)
+        riscv64_emit_vle32_v(s, 0, 11)
+        riscv64_emit_vle32_v(s, 1, 12)
+        riscv64_emit_vmul_vv(s, 0, 0, 1)
+        riscv64_emit_vse32_v(s, 0, 10)
+        riscv64_emit_mv(s, 10, 5)
+        riscv64_emit_ret(s)
+        fn_rec = Riscv64Function()
+        fn_rec.rv_fn_name = "rvv_vec_mul_32"
+        fn_rec.rv_fn_entry_offset = off
+        fn_rec.rv_fn_end_offset = s.rv_code.len()
+        fn_rec.rv_fn_decl_line = 0
+        push(s.rv_functions, fn_rec)
+    end
+    return 0
+
 //── 12. Master Program Synthesizer Entry Point ─────────────────────────────────
 
 fn riscv64_synth_compile_program_ssa tokens ssa_lower_res
@@ -274,6 +339,7 @@ fn riscv64_synth_compile_program_ssa tokens ssa_lower_res
     if s.rv_needs_arena_reset == 1
         riscv64_synth_emit_arena_reset_helper(s)
     end
+    riscv64_synth_emit_rvv_vector_helpers(s)
 
     // 6. Resolve Inter-Procedural Call Relocations (JAL ra, disp20)
     ci = 0

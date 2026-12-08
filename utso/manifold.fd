@@ -1,0 +1,10 @@
+#![loose]
+//============================================================================
+// Fondi 0.0.01 Standard Library — Manifold Gateway Module
+// Module: utso/manifold.fd
+//============================================================================
+// WHY: Single-import gateway exposing Shannon entropy bit-packed tables,
+// BitWeaving/V vertical scans, strip-mined SWAR reductions, dilated
+// Morton/Hilbert space-filling curves, vEB trees, and tensor helpers.
+
+include "utso/manifold/mod.fd"

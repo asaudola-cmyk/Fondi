@@ -12,6 +12,7 @@ import "utso/string"
 import "utso/crypto/sha256"
 
 import "src/compiler/backend/formats/macho/load_commands.fd"
+import "src/srota/pal_macos.fd"
 
 //WHY: Mach-O binaries use an integrated segment architecture where the
 //__TEXT segment maps both the file headers (mach_header_64, load commands)
@@ -733,22 +734,28 @@ import "src/compiler/backend/formats/macho/load_commands.fd"
     data_file_aligned = data_file_aligned + (page_size - rem_dfp)
   @end
 
-  // 2b. Configure __LINKEDIT in strict dyld order:
-  //     [chained_fixups 48B] + [exports_trie 32B] + [symtab 16B] + [strtab 8B + 8B pad] + [CodeSignature]
-  linkedit_offset = data_offset + data_file_aligned
+  // 2b. Configure __LINKEDIT in strict dyld order using Srota libSystem.B.dylib Chained Fixups PAL:
+  //     [chained_fixups (16B-aligned)] + [exports_trie 32B] + [symtab 16B] + [strtab 8B + 8B pad] + [CodeSignature]
+  cf_pal = srota_macos_build_chained_fixups(data_offset, 0, cputype, 0)
+  cf_blob = cf_pal.mcf_blob
+  @while (cf_blob.len() % 16) != 0
+    cf_blob = cf_blob.push(0)
+  @end
+  fixups_off = data_offset + data_file_aligned
+  linkedit_offset = fixups_off
   linkedit_vmaddr = data_vmaddr + data_vmsize
-  fixups_off = linkedit_offset
-  fixups_sz = 48
-  exports_off = linkedit_offset + 48
+  fixups_sz = cf_blob.len()
+  exports_off = linkedit_offset + fixups_sz
   exports_sz = 32
-  symtab_off = linkedit_offset + 80
+  symtab_off = exports_off + exports_sz
   strtab_off = symtab_off + 16
   strtab_sz = 8
-  codesig_offset = linkedit_offset + 112 // 16-byte aligned!
+  linkedit_pre_cs = fixups_sz + 32 + 16 + 16
+  codesig_offset = linkedit_offset + linkedit_pre_cs // 16-byte aligned!
   n_cs_slots = (codesig_offset + cs_page - 1) / cs_page
   @if n_cs_slots < 1 n_cs_slots = 1 @end
   codesig_size = 20 + 88 + 9 + (n_cs_slots * 32)
-  linkedit_filesize = 112 + codesig_size
+  linkedit_filesize = linkedit_pre_cs + codesig_size
   linkedit_vmsize = linkedit_filesize
   rem_lpage = linkedit_vmsize % page_size
   @if rem_lpage != 0
@@ -852,11 +859,11 @@ import "src/compiler/backend/formats/macho/load_commands.fd"
     binary = macho_concat(binary, full_data_bytes)
   @end
 
-  // Pad up to linkedit_offset and emit chained_fixups (48B) + exports_trie (32B) + nlist_64 (16B) + strtab (16B)
+  // Pad up to linkedit_offset and emit Srota libSystem chained_fixups + exports_trie (32B) + nlist_64 (16B) + strtab (16B)
   @while binary.len() < linkedit_offset
     binary = binary.push(0)
   @end
-  binary = macho_concat(binary, macho_build_chained_fixups_blob())
+  binary = macho_concat(binary, cf_blob)
   binary = macho_concat(binary, macho_build_exports_trie_blob(text_offset))
   // nlist_64: n_strx=1(4B), n_type=0x0F (N_EXT|N_SECT)(1B), n_sect=1(__text)(1B), n_desc=0(2B), n_value=text_vmaddr(8B)
   binary = macho_concat(binary, macho_pack_u32_le(1))

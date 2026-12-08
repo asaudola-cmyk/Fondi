@@ -235,6 +235,11 @@ fn loop_resolve_preheader lp fn_obj
                     push(in_lbls, preheader.label)
                     inst.operands = in_vals
                     inst.extra_list = in_lbls
+                    ri_in = 0
+                    while ri_in < len(in_vals)
+                        ssa_value_add_use(get(in_vals, ri_in), inst)
+                        ri_in = ri_in + 1
+                    end
                 else
                     ovi3 = 0
                     while ovi3 < len(out_vals)
@@ -246,9 +251,13 @@ fn loop_resolve_preheader lp fn_obj
                     basic_block_insert_before(preheader, jmp_inst, pre_phi)
                     push(in_vals, pre_res)
                     push(in_lbls, preheader.label)
-                    ssa_value_add_use(pre_res, inst)
                     inst.operands = in_vals
                     inst.extra_list = in_lbls
+                    ri_in = 0
+                    while ri_in < len(in_vals)
+                        ssa_value_add_use(get(in_vals, ri_in), inst)
+                        ri_in = ri_in + 1
+                    end
                 end
             end
         end
@@ -320,14 +329,24 @@ fn loop_analyze_induction_variables lp fn_obj
                         opnd0 = ssa_instr_get_operand(step_inst, 0)
                         opnd1 = ssa_instr_get_operand(step_inst, 1)
 
-                        if opnd0 == inst.result and opnd1.kind == VAL_KIND_CONST
+                        has_const_step = 0
+                        step_c = 0
+                        if opnd0 == inst.result and opnd1.val_kind == VAL_KIND_CONST
+                            has_const_step = 1
+                            step_c = opnd1.const_val
+                        elif step_inst.op == OP_ADD and opnd1 == inst.result and opnd0.val_kind == VAL_KIND_CONST
+                            has_const_step = 1
+                            step_c = opnd0.const_val
+                        end
+
+                        if has_const_step == 1
                             lp.loop_ind_var = inst.result
                             lp.loop_ind_init_ssa = init_val
                             lp.loop_ind_step_ssa = next_val
-                            step_k = opnd1.const_val
+                            step_k = step_c
                             if step_inst.op == OP_SUB step_k = 0 - step_k
                             lp.loop_ind_step_val = step_k
-                            if init_val.kind == VAL_KIND_CONST
+                            if init_val.val_kind == VAL_KIND_CONST
                                 lp.loop_ind_init_val = init_val.const_val
                             end
 
@@ -341,7 +360,7 @@ fn loop_analyze_induction_variables lp fn_obj
                             if term != 0 and term.op == OP_BR
                                 cond_val = ssa_instr_get_operand(term, 0)
                                 cmp_inst = cond_val.def_inst
-                                if cmp_inst != 0 and cmp_inst.op == OP_CMP
+                                if cmp_inst != 0 and (cmp_inst.op == OP_CMP or (cmp_inst.op == OP_CMP_DYN and cmp_inst.extra_int != CMP_EQ and cmp_inst.extra_int != CMP_NE))
                                     cmp_lhs = ssa_instr_get_operand(cmp_inst, 0)
                                     cmp_rhs = ssa_instr_get_operand(cmp_inst, 1)
                                     pred = cmp_inst.extra_int
@@ -365,7 +384,7 @@ fn loop_analyze_induction_variables lp fn_obj
                                         if br_stays == 1
                                             lp.loop_ind_bound_val = norm_bound
                                             lp.loop_ind_pred = norm_pred
-                                            if init_val.kind == VAL_KIND_CONST and norm_bound.kind == VAL_KIND_CONST
+                                            if init_val.val_kind == VAL_KIND_CONST and norm_bound.val_kind == VAL_KIND_CONST
                                                 limit = norm_bound.const_val
                                                 if norm_pred == CMP_SLT
                                                     if limit > lp.loop_ind_init_val

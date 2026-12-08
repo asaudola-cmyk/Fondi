@@ -57,6 +57,8 @@ import "utso/string"
 @fn PE_FLAGS_BSS()   return 3221225600 @end // CNT_UNINITIALIZED_DATA | MEM_READ | MEM_WRITE (0xC0000080)
 @fn PE_FLAGS_IDATA() return 3221225536 @end // CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE (0xC0000040)
 @fn PE_FLAGS_RELOC() return 1107296320 @end // CNT_INITIALIZED_DATA | MEM_DISCARDABLE | MEM_READ (0x42000040)
+@fn PE_FLAGS_PDATA() return 1073741888 @end // CNT_INITIALIZED_DATA | MEM_READ (0x40000040)
+@fn PE_FLAGS_XDATA() return 1073741888 @end // CNT_INITIALIZED_DATA | MEM_READ (0x40000040)
 
 //--- Optional Header Data Directory Indices ---
 @fn IMAGE_DIRECTORY_ENTRY_EXPORT()    return 0  @end // Export Directory
@@ -117,6 +119,8 @@ import "utso/string"
   opt_iat_size: i64                // 4 bytes: Size of Import Address Table
   opt_reloc_table_rva: i64         // 4 bytes: RVA of Base Relocation Table (.reloc)
   opt_reloc_table_size: i64        // 4 bytes: Size of Base Relocation Table (.reloc)
+  opt_exception_table_rva: i64     // 4 bytes: RVA of Exception Table (.pdata)
+  opt_exception_table_size: i64    // 4 bytes: Size of Exception Table (.pdata)
 @end
 
 @struct ImageImportDescriptor
@@ -251,6 +255,8 @@ import "utso/string"
   hdr.opt_iat_size = 0
   hdr.opt_reloc_table_rva = 0
   hdr.opt_reloc_table_size = 0
+  hdr.opt_exception_table_rva = 0
+  hdr.opt_exception_table_size = 0
   return hdr
 @end
 
@@ -330,6 +336,38 @@ import "utso/string"
   sec.num_relocations = 0
   sec.num_linenumbers = 0
   sec.sec_characteristics = PE_FLAGS_RELOC()
+  return sec
+@end
+
+@fn pe_section_pdata_create(vsize, rva, raw_size, raw_ptr)
+  // WHY: .pdata section holds Win64 RUNTIME_FUNCTION entries for x64 stack unwinding.
+  sec = ImageSectionHeader()
+  sec.sec_name = ".pdata"
+  sec.virtual_size = vsize
+  sec.virtual_address = rva
+  sec.size_of_raw_data = raw_size
+  sec.pointer_to_raw_data = raw_ptr
+  sec.pointer_to_relocations = 0
+  sec.pointer_to_linenumbers = 0
+  sec.num_relocations = 0
+  sec.num_linenumbers = 0
+  sec.sec_characteristics = PE_FLAGS_PDATA()
+  return sec
+@end
+
+@fn pe_section_xdata_create(vsize, rva, raw_size, raw_ptr)
+  // WHY: .xdata section holds Win64 UNWIND_INFO metadata referenced by `.pdata`.
+  sec = ImageSectionHeader()
+  sec.sec_name = ".xdata"
+  sec.virtual_size = vsize
+  sec.virtual_address = rva
+  sec.size_of_raw_data = raw_size
+  sec.pointer_to_raw_data = raw_ptr
+  sec.pointer_to_relocations = 0
+  sec.pointer_to_linenumbers = 0
+  sec.num_relocations = 0
+  sec.num_linenumbers = 0
+  sec.sec_characteristics = PE_FLAGS_XDATA()
   return sec
 @end
 
@@ -539,9 +577,28 @@ import "utso/string"
   isz = pe_pack_u32(imp_sz)
   out = out.push(isz[0]) out = out.push(isz[1]) out = out.push(isz[2]) out = out.push(isz[3])
 
-  // Directories 2..4: Resource, Exception, Security (3 * 8 = 24 zero bytes)
+  // Directory 2: Resource (8 bytes zero)
   k = 0
-  @while k < 24
+  @while k < 8
+    out = out.push(0)
+    k = k + 1
+  @end
+
+  // Directory 3: Exception Table (.pdata) -> RVA & Size
+  exc_rva = 0
+  exc_sz = 0
+  @if opthdr.opt_exception_table_rva > 0
+    exc_rva = opthdr.opt_exception_table_rva
+    exc_sz = opthdr.opt_exception_table_size
+  @end
+  er = pe_pack_u32(exc_rva)
+  out = out.push(er[0]) out = out.push(er[1]) out = out.push(er[2]) out = out.push(er[3])
+  esz = pe_pack_u32(exc_sz)
+  out = out.push(esz[0]) out = out.push(esz[1]) out = out.push(esz[2]) out = out.push(esz[3])
+
+  // Directory 4: Security (8 bytes zero)
+  k = 0
+  @while k < 8
     out = out.push(0)
     k = k + 1
   @end

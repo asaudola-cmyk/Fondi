@@ -794,17 +794,15 @@ fn HMAC_SHA3_256 key key_len message msg_len output
 
 //WHY: Standard RFC 5869 HKDF Extract + Expand over HMAC-SHA3-256
 fn HKDF_derive ikm ikm_len salt salt_len info info_len output output_len
-    actual_salt = salt
-    actual_slen = salt_len
-    zero_salt = 0
+    prk = malloc(32)
     if salt == 0 or salt_len <= 0
         zero_salt = malloc(32)
         mem_fill(zero_salt, 0, 32)
-        actual_salt = zero_salt
-        actual_slen = 32
-    prk = malloc(32)
-    HMAC_SHA3_256(actual_salt, actual_slen, ikm, ikm_len, prk)
-    if zero_salt != 0 free(zero_salt, 32)
+        HMAC_SHA3_256(zero_salt, 32, ikm, ikm_len, prk)
+        free(zero_salt, 32)
+    else
+        HMAC_SHA3_256(salt, salt_len, ikm, ikm_len, prk)
+    end
 
     t_prev = malloc(32)
     t_len = 0

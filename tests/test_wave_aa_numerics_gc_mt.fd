@@ -18,7 +18,7 @@ end
 //       no-trap in V8, and shift >= 64 -O0 vs -O3 bit-exact parity
 //  AA5: Live qemu-aarch64 & qemu-riscv64 IEEE-754 f64 arithmetic/comparisons/print,
 //       RV64 legacy div/mod-by-0 == 0, and uncaught throw 0 -> exit code 1 + message
-//  AA6: fiber_reactor.fd green-thread fiber_context_switch + gc_collect() zero SIGSEGV
+//  AA6: utso/std/flow.fd green-thread fiber_context_switch + gc_collect() zero SIGSEGV
 //  AA7: >= 8 threads, >= 12,800 concurrent ops across list, dict (rehash/del/get),
 //       utso/core/channel.fd, heap allocs, and concurrent STW gc_collect()
 //==============================================================================
@@ -26,7 +26,8 @@ end
 import "utso/io"
 import "utso/string"
 import "utso/os/env"
-include "utso/core/fiber_reactor.fd"
+include "utso/std/flow.fd"
+include "utso/core/channel.fd"
 
 struct AaU64Box { hi: u64, small: u32 }
 

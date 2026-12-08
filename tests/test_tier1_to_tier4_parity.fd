@@ -7,7 +7,7 @@
 //==============================================================================
 
 include "utso/core/ffi_native.fd"
-include "utso/net/ws_engine.fd"
+include "utso/net/websocket.fd"
 include "utso/net/quic.fd"
 include "src/compiler/backend/gc.fd"
 include "src/compiler/backend/formats/macho/macho_writer.fd"

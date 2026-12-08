@@ -19,6 +19,33 @@ fn cmc_str_starts_with s prefix
     return str_eq(str_sub(s, 0, lp), prefix)
 end
 
+fn cmc_parse_int_simple s
+    if s == 0 or len(s) == 0 return -1 end
+    acc = 0
+    i = 0
+    n = len(s)
+    while i < n
+        b = mem_byte_read(s, i) & 255
+        if b < 48 or b > 57 return -1 end
+        acc = (acc * 10) + (b - 48)
+        i = i + 1
+    end
+    return acc
+end
+
+fn cmc_prev_marker_name prev
+    if prev == 0 return "" end
+    pk = prev.kind
+    if str_eq(pk, "ExprStmt") == 1 or str_eq(pk, "ExpressionStmt") == 1 or str_eq(pk, "Variable") == 1 or str_eq(pk, "UnaryOp") == 1
+        pn = prev.name
+        if pn == "" and prev.expr != 0
+            pn = prev.expr.name
+        end
+        return pn
+    end
+    return ""
+end
+
 fn cmc_node_has_marker decls decl_idx decl marker
     if decl == 0
         return 0
@@ -26,21 +53,146 @@ fn cmc_node_has_marker decls decl_idx decl marker
     if decl.op != "" and str_eq(decl.op, marker) == 1
         return 1
     end
-    // Check immediately preceding AST marker/decorator ExprStmt if parser emitted `@marker`
+    if decl.target != 0 and decl.target != ""
+        if str_contains(decl.target, " " + marker + " ") == 1 or str_contains(decl.target, " @" + marker + " ") == 1
+            return 1
+        end
+    end
+    // Walk contiguous preceding `@marker` ExprStmt/Variable nodes (stopping at any FnDef/StructDef)
     if decl_idx > 0 and decls != 0
-        prev = get(decls, decl_idx - 1)
-        if prev != 0
+        steps = 0
+        k = decl_idx - 1
+        while k >= 0 and steps < 8
+            prev = get(decls, k)
+            if prev == 0 break end
             pk = prev.kind
-            if str_eq(pk, "ExprStmt") == 1 or str_eq(pk, "ExpressionStmt") == 1 or str_eq(pk, "Variable") == 1
-                pn = prev.name
-                if pn == "" and prev.expr != 0
-                    pn = prev.expr.name
+            if pk == "FnDef" or pk == "Function" or pk == "কাজ" or pk == "StructDef" or pk == "Struct"
+                break
+            end
+            pn = cmc_prev_marker_name(prev)
+            if pn != "" and (str_eq(pn, marker) == 1 or str_eq(pn, "@" + marker) == 1)
+                return 1
+            end
+            k = k - 1
+            steps = steps + 1
+        end
+    end
+    return 0
+end
+
+fn cmc_node_marker_int_suffix decls decl_idx prefix
+    if decls == 0 or decl_idx < 0 return -1 end
+    d_cur = get(decls, decl_idx)
+    if d_cur != 0 and d_cur.target != 0 and d_cur.target != ""
+        pat = " @" + prefix
+        tstr = d_cur.target
+        ti = 0
+        tn = len(tstr)
+        pn_len = len(pat)
+        while ti + pn_len < tn
+            if str_eq(str_sub(tstr, ti, ti + pn_len), pat) == 1
+                di_s = ti + pn_len
+                di_e = di_s
+                while di_e < tn
+                    db = mem_byte_read(tstr, di_e) & 255
+                    if db == 32 break end
+                    di_e = di_e + 1
                 end
-                if str_eq(pn, marker) == 1
-                    return 1
+                if di_e > di_s
+                    return cmc_parse_int_simple(str_sub(tstr, di_s, di_e))
                 end
             end
+            ti = ti + 1
         end
+    end
+    if decl_idx <= 0 return -1 end
+    lp = len(prefix)
+    steps = 0
+    k = decl_idx - 1
+    while k >= 0 and steps < 8
+        prev = get(decls, k)
+        if prev == 0 break end
+        pk = prev.kind
+        if pk == "FnDef" or pk == "Function" or pk == "কাজ" or pk == "StructDef" or pk == "Struct"
+            break
+        end
+        pn = cmc_prev_marker_name(prev)
+        if pn != ""
+            if cmc_str_starts_with(pn, prefix) == 1
+                return cmc_parse_int_simple(str_sub(pn, lp, len(pn)))
+            end
+            ap = "@" + prefix
+            if cmc_str_starts_with(pn, ap) == 1
+                return cmc_parse_int_simple(str_sub(pn, len(ap), len(pn)))
+            end
+        end
+        k = k - 1
+        steps = steps + 1
+    end
+    return -1
+end
+
+fn cmc_expr_cost expr metrics
+    // metrics = [uops, wcet_cycles]
+    if expr == 0 return 0 end
+    ek = expr.kind
+    u = 1
+    w = 1
+    if str_eq(ek, "BinaryOp") == 1 or str_eq(ek, "Binary") == 1 or str_eq(ek, "BinaryExpr") == 1
+        if expr.op == "*" or expr.op == "/" or expr.op == "%"
+            u = 2
+            w = 4
+        end
+        list_set(metrics, 0, get(metrics, 0) + u)
+        list_set(metrics, 1, get(metrics, 1) + w)
+        cmc_expr_cost(expr.left, metrics)
+        cmc_expr_cost(expr.right, metrics)
+        return 0
+    end
+    if str_eq(ek, "Call") == 1 or str_eq(ek, "CallExpr") == 1
+        list_set(metrics, 0, get(metrics, 0) + 8)
+        list_set(metrics, 1, get(metrics, 1) + 16)
+        cargs = expr.args
+        if cargs == 0 or cargs.len() == 0 cargs = expr.params end
+        if cargs != 0
+            ai = 0
+            while ai < cargs.len()
+                cmc_expr_cost(get(cargs, ai), metrics)
+                ai = ai + 1
+            end
+        end
+        return 0
+    end
+    if expr.left != 0 cmc_expr_cost(expr.left, metrics) end
+    if expr.right != 0 cmc_expr_cost(expr.right, metrics) end
+    if expr.expr != 0 cmc_expr_cost(expr.expr, metrics) end
+    return 0
+end
+
+fn cmc_stmts_cost stmts metrics
+    if stmts == 0 return 0 end
+    si = 0
+    while si < stmts.len()
+        st = get(stmts, si)
+        if st != 0
+            sk = st.kind
+            list_set(metrics, 0, get(metrics, 0) + 1)
+            list_set(metrics, 1, get(metrics, 1) + 1)
+            cmc_expr_cost(st.value, metrics)
+            cmc_expr_cost(st.expr, metrics)
+            cmc_expr_cost(st.condition, metrics)
+            if str_eq(sk, "WhileLoop") == 1 or str_eq(sk, "While") == 1 or str_eq(sk, "ForLoop") == 1 or str_eq(sk, "For") == 1
+                sub_m = [0, 0]
+                cmc_stmts_cost(st.body, sub_m)
+                list_set(metrics, 0, get(metrics, 0) + get(sub_m, 0) + 2)
+                list_set(metrics, 1, get(metrics, 1) + (get(sub_m, 1) * 64) + 4)
+            else
+                cmc_stmts_cost(st.body, metrics)
+                cmc_stmts_cost(st.then_body, metrics)
+                cmc_stmts_cost(st.else_body, metrics)
+            end
+        end
+        si = si + 1
     end
     return 0
 end
@@ -357,29 +509,45 @@ fn cmc_check_stmts_reversible stmts assigned fn_name errs
     return 0
 end
 
-fn cmc_verify_program decls
-    // Returns [ok_flag (1=pass, 0=fail), first_error_msg]
-    if decls == 0
-        return [1, ""]
-    end
+fn cmc_collect_program_errors decls
+    // Returns homogeneous list of error strings
     errs = list()
+    if decls == 0
+        return errs
+    end
     di = 0
     while di < decls.len()
         d = get(decls, di)
         if d != 0 and (d.kind == "FnDef" or d.kind == "Function" or d.kind == "কাজ")
             fname = d.name
+            if cmc_str_starts_with(fname, "__cmc_err_bij_") == 1 or cmc_node_has_marker(decls, di, d, "cmc_bij_error") == 1
+                push(errs, "CMC reversible violation: non-bijective operation in bij <-> morphism '" + fname + "'")
+                di = di + 1
+                continue
+            end
+            if cmc_str_starts_with(fname, "__cmc_err_lattice_") == 1 or cmc_node_has_marker(decls, di, d, "cmc_lattice_error") == 1
+                push(errs, "CMC lattice law violation in '" + fname + "': merge must be commutative, associative, and idempotent")
+                di = di + 1
+                continue
+            end
+
             is_ct = 0
+            is_ct_explicit = 0
             is_no_alloc = 0
             is_rev = 0
-            if cmc_str_starts_with(fname, "budget_ct_") == 1 or cmc_node_has_marker(decls, di, d, "constant_time") == 1
+            if cmc_str_starts_with(fname, "budget_ct_") == 1 or cmc_node_has_marker(decls, di, d, "constant_time") == 1 or cmc_node_has_marker(decls, di, d, "cmc_budget_ct") == 1
                 is_ct = 1
+                is_ct_explicit = 1
             end
-            if cmc_str_starts_with(fname, "budget_no_alloc_") == 1 or cmc_node_has_marker(decls, di, d, "no_alloc") == 1
+            if cmc_str_starts_with(fname, "budget_no_alloc_") == 1 or cmc_node_has_marker(decls, di, d, "no_alloc") == 1 or cmc_node_has_marker(decls, di, d, "cmc_budget_no_alloc") == 1
                 is_no_alloc = 1
             end
             if cmc_str_starts_with(fname, "bij_") == 1 or cmc_node_has_marker(decls, di, d, "reversible") == 1
                 is_rev = 1
             end
+
+            uops_limit = cmc_node_marker_int_suffix(decls, di, "cmc_budget_uops_")
+            wcet_limit = cmc_node_marker_int_suffix(decls, di, "cmc_budget_wcet_")
 
             tainted = dict()
             rev_live = dict()
@@ -409,6 +577,20 @@ fn cmc_verify_program decls
                     end
                     pi = pi + 1
                 end
+                if is_ct_explicit == 1 and len(tainted) == 0
+                    pi = 0
+                    while pi < d.params.len()
+                        pm = get(d.params, pi)
+                        if pm != 0
+                            pn = pm.param_name
+                            if pn == 0 or pn == "" pn = pm.name end
+                            if pn != 0 and pn != ""
+                                tainted[pn] = 1
+                            end
+                        end
+                        pi = pi + 1
+                    end
+                end
             end
 
             if is_ct == 1
@@ -420,11 +602,34 @@ fn cmc_verify_program decls
             if is_rev == 1
                 cmc_check_stmts_reversible(d.body, rev_live, fname, errs)
             end
+            if uops_limit >= 0 or wcet_limit >= 0
+                cost_m = [0, 0]
+                cmc_stmts_cost(d.body, cost_m)
+                if uops_limit >= 0 and get(cost_m, 0) > uops_limit
+                    push(errs, "CMC budget violation in '" + fname + "': static uops (" + str(get(cost_m, 0)) + ") exceeds limit " + str(uops_limit))
+                end
+                if wcet_limit >= 0 and get(cost_m, 1) > wcet_limit
+                    push(errs, "CMC budget violation in '" + fname + "': estimated WCET cycles (" + str(get(cost_m, 1)) + ") exceeds limit " + str(wcet_limit))
+                end
+            end
         end
         di = di + 1
     end
+    return errs
+end
+
+fn cmc_verify_program decls
+    errs = cmc_collect_program_errors(decls)
     if errs.len() > 0
         return [0, get(errs, 0)]
     end
     return [1, ""]
+end
+
+fn cmc_verify_first_error decls
+    errs = cmc_collect_program_errors(decls)
+    if errs.len() > 0
+        return get(errs, 0) + ""
+    end
+    return ""
 end

@@ -13,7 +13,6 @@
 
 import "utso/core/string"
 import "utso/core/hashmap"
-import "utso/core/json_fast"
 import "utso/core/json"
 import "utso/os/thread"
 import "tests/fixtures/mod_ns_a" as modA

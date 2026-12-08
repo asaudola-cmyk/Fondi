@@ -1,0 +1,1064 @@
+//==============================================================================
+// FONDI 0.0.01 UNIFIED RVSDG IR + LINEARITHMIC AEGRAPH + COST MODEL (rvsdg_ir.fd)
+// 100% Pure Fondi | Zero C | Zero Libc | Zero External Solvers
+//==============================================================================
+// WHY: Represents functions in Regionalized Value State Dependence Graph (RVSDG)
+//      form with explicit LAMBDA, GAMMA (branches), THETA (loops), pure nodes,
+//      and explicit StateEdge tokens (MEM, CAP_EVIDENCE, UNWIND, KALA_CLOCK).
+//      Provides:
+//        1. `rvsdg_lift_from_ssa(fn_obj)`: Lifts SSA CFG into structured RVSDG.
+//        2. `rvsdg_Aegraph_optimize(fn_obj, target_arch)`: Linearithmic acyclic
+//           e-graph equality optimization with AC-flattened add/mul/bitops,
+//           GVN-on-demand hashconsing, strength reduction, safe IEEE-754 float
+//           `x * 1.0 -> x` (skipping `x + 0.0` for `-0.0` preservation), and
+//           dominance-checked SSA rewriting preserving every def_inst & uses chain.
+//        3. Physical target cost model weighting cycles, spills, mem-bytes, pJ.
+//==============================================================================
+
+include "src/compiler/middleend/opt/analysis/dominator_tree.fd"
+
+//── 1. RVSDG Node & State Token Constants ─────────────────────────────────────
+
+RVSDG_NODE_LAMBDA = 1
+RVSDG_NODE_GAMMA  = 2
+RVSDG_NODE_THETA  = 3
+RVSDG_NODE_OP     = 4
+RVSDG_NODE_CONST  = 5
+RVSDG_NODE_ARG    = 6
+RVSDG_NODE_STATE  = 7
+
+RVSDG_STATE_NONE         = 0
+RVSDG_STATE_MEM          = 1
+RVSDG_STATE_CAP_EVIDENCE = 2
+RVSDG_STATE_UNWIND       = 3
+RVSDG_STATE_KALA_CLOCK   = 4
+
+// IEEE-754 f64 bit pattern for +1.0 (0x3ff0000000000000)
+RVSDG_F64_ONE_BITS = 4607182418800017408
+
+//── 2. Canonical RVSDG Data Structures ────────────────────────────────────────
+
+struct StateEdge
+    se_id
+    se_kind         // RVSDG_STATE_*
+    se_kind_name    // "MEM", "CAP_EVIDENCE", "UNWIND", "KALA_CLOCK"
+    se_src_node     // RvsdgNode id (or 0 for region entry)
+    se_dst_node     // RvsdgNode id (or 0 for region exit)
+    se_token_name   // human-readable token identifier
+
+struct RvsdgRegion
+    rr_id
+    rr_kind         // "LAMBDA", "GAMMA", "THETA"
+    rr_label
+    rr_args         // list of RvsdgNode
+    rr_results      // list of RvsdgNode
+    rr_nodes        // list of RvsdgNode
+    rr_state_edges  // list of StateEdge
+    rr_parent_node  // parent RvsdgNode (0 for root LAMBDA)
+
+struct RvsdgNode
+    rn_id
+    rn_kind         // RVSDG_NODE_*
+    rn_op           // OP_* for RVSDG_NODE_OP
+    rn_inputs       // list of RvsdgNode
+    rn_outputs      // list of RvsdgNode / SSAValue
+    rn_subregions   // list of RvsdgRegion (for LAMBDA/GAMMA/THETA)
+    rn_const_val    // integer literal or bit pattern
+    rn_vtype        // SSA value type string
+    rn_state_kind   // RVSDG_STATE_* if state-producing/consuming
+    rn_ssa_inst     // back-reference to SSAInstr (0 if synthetic)
+    rn_ssa_val      // back-reference to SSAValue
+    rn_label        // debug/region label
+
+struct RvsdgGraph
+    rg_fn_name
+    rg_fn_ref
+    rg_root_region
+    rg_regions
+    rg_nodes
+    rg_edges
+    rg_next_id
+    rg_val_to_node
+    rg_cost_cycles
+    rg_cost_spills
+    rg_cost_mem_bytes
+    rg_cost_pj
+    rg_total_cost
+
+//── 3. Constructors & State Edge Helpers ──────────────────────────────────────
+
+fn rvsdg_state_name kind
+    if kind == RVSDG_STATE_MEM return "MEM"
+    elif kind == RVSDG_STATE_CAP_EVIDENCE return "CAP_EVIDENCE"
+    elif kind == RVSDG_STATE_UNWIND return "UNWIND"
+    elif kind == RVSDG_STATE_KALA_CLOCK return "KALA_CLOCK"
+    end
+    return "NONE"
+end
+
+fn rvsdg_region_new rg kind label parent_node
+    r = RvsdgRegion()
+    r.rr_id = rg.rg_next_id
+    rg.rg_next_id = rg.rg_next_id + 1
+    r.rr_kind = kind
+    r.rr_label = label
+    r.rr_args = list()
+    r.rr_results = list()
+    r.rr_nodes = list()
+    r.rr_state_edges = list()
+    r.rr_parent_node = parent_node
+    push(rg.rg_regions, r)
+    return r
+end
+
+fn rvsdg_node_new rg region kind op label
+    nd = RvsdgNode()
+    nd.rn_id = rg.rg_next_id
+    rg.rg_next_id = rg.rg_next_id + 1
+    nd.rn_kind = kind
+    nd.rn_op = op
+    nd.rn_inputs = list()
+    nd.rn_outputs = list()
+    nd.rn_subregions = list()
+    nd.rn_const_val = 0
+    nd.rn_vtype = "i64"
+    nd.rn_state_kind = RVSDG_STATE_NONE
+    nd.rn_ssa_inst = 0
+    nd.rn_ssa_val = 0
+    nd.rn_label = label
+    push(rg.rg_nodes, nd)
+    if region != 0
+        push(region.rr_nodes, nd)
+    end
+    return nd
+end
+
+fn rvsdg_add_state_edge rg region state_kind src_node dst_node
+    se = StateEdge()
+    se.se_id = rg.rg_next_id
+    rg.rg_next_id = rg.rg_next_id + 1
+    se.se_kind = state_kind
+    se.se_kind_name = rvsdg_state_name(state_kind)
+    se.se_src_node = src_node
+    se.se_dst_node = dst_node
+    se.se_token_name = se.se_kind_name + "_" + str(se.se_id)
+    push(rg.rg_edges, se)
+    if region != 0
+        push(region.rr_state_edges, se)
+    end
+    return se
+end
+
+fn rvsdg_op_state_kind inst
+    if inst == 0 return RVSDG_STATE_NONE end
+    op = inst.op
+    if op == OP_SYSCALL or op == OP_POOL_GET or op == OP_POOL_SET
+        return RVSDG_STATE_CAP_EVIDENCE
+    end
+    if op == OP_CALL
+        cname = inst.extra_str
+        if cname == "sleep" or cname == "sleep_ms" or cname == "clock_ms" or cname == "time_now_ms" or cname == "time_monotonic_ns" or cname == "syscall"
+            return RVSDG_STATE_KALA_CLOCK
+        end
+        if cname == "exit" or cname == "sys_exit" or cname == "sys_exit_group" or cname == "_fondi_throw_null_deref" or cname == "_fondi_div_by_zero"
+            return RVSDG_STATE_UNWIND
+        end
+        return RVSDG_STATE_MEM
+    end
+    if op == OP_LOAD or op == OP_STORE or op == OP_STRUCT_NEW or op == OP_FIELD_LOAD or op == OP_FIELD_STORE or op == OP_GLOBAL_LOAD or op == OP_GLOBAL_STORE or op == OP_VLOAD or op == OP_VSTORE or op == OP_LIST_GET_UNCHECKED or op == OP_LIST_SET_UNCHECKED or op == OP_TABLE_COL_LOAD or op == OP_TABLE_COL_STORE
+        return RVSDG_STATE_MEM
+    end
+    return RVSDG_STATE_NONE
+end
+
+//── 4. Physical Target Cost Model (Cycles, Spills, Mem-Bytes, Picojoules) ─────
+
+fn rvsdg_normalize_arch_id target_arch
+    if target_arch == 1 or target_arch == "x86_64" return 1 end
+    if target_arch == 2 or target_arch == "arm64" return 2 end
+    if target_arch == 3 or target_arch == "wasm" return 3 end
+    if target_arch == 4 or target_arch == "riscv64" return 4 end
+    if target_arch == 5 or target_arch == "verilog" return 5 end
+    if target_arch == 6 or target_arch == "gpu" return 6 end
+    return 1
+end
+
+fn rvsdg_arch_gpr_limit arch_id
+    if arch_id == 1 return 14 end // x86_64 usable GPRs
+    if arch_id == 2 return 28 end // arm64 X0..X28
+    if arch_id == 3 return 64 end // wasm virtual locals
+    if arch_id == 4 return 28 end // riscv64
+    return 16
+end
+
+fn rvsdg_op_cycles op arch_id
+    if op == OP_NOP or op == OP_COPY return 0 end
+    if op == OP_ADD or op == OP_SUB or op == OP_AND or op == OP_OR or op == OP_XOR or op == OP_SHL or op == OP_SHR or op == OP_NEG or op == OP_CMP
+        return 1
+    end
+    if op == OP_MUL
+        if arch_id == 4 return 4 end
+        return 3
+    end
+    if op == OP_DIV or op == OP_MOD
+        if arch_id == 1 return 18 end
+        if arch_id == 2 return 12 end
+        return 16
+    end
+    if op == OP_FADD or op == OP_FSUB or op == OP_FCMP or op == OP_FNEG return 3 end
+    if op == OP_FMUL return 4 end
+    if op == OP_FDIV return 14 end
+    if op == OP_I2F return 4 end
+    if op == OP_LOAD or op == OP_FIELD_LOAD or op == OP_GLOBAL_LOAD or op == OP_LIST_GET_UNCHECKED or op == OP_TABLE_COL_LOAD or op == OP_POOL_GET
+        return 4
+    end
+    if op == OP_STORE or op == OP_FIELD_STORE or op == OP_GLOBAL_STORE or op == OP_LIST_SET_UNCHECKED or op == OP_TABLE_COL_STORE or op == OP_POOL_SET
+        return 3
+    end
+    if op == OP_VLOAD or op == OP_VSTORE return 5 end
+    if op == OP_VADD or op == OP_VSUB or op == OP_VSPLAT return 1 end
+    if op == OP_VMUL or op == OP_VREDUCE_ADD return 3 end
+    if op == OP_CALL or op == OP_STRUCT_NEW or op == OP_SYSCALL return 10 end
+    if op == OP_BR or op == OP_JMP or op == OP_RET return 1 end
+    return 1
+end
+
+fn rvsdg_op_energy_pj op
+    if op == OP_NOP or op == OP_COPY return 0 end
+    if op == OP_MUL or op == OP_FMUL return 18 end
+    if op == OP_DIV or op == OP_MOD or op == OP_FDIV return 65 end
+    if op == OP_LOAD or op == OP_STORE or op == OP_FIELD_LOAD or op == OP_FIELD_STORE or op == OP_VLOAD or op == OP_VSTORE
+        return 110
+    end
+    if op == OP_CALL or op == OP_STRUCT_NEW or op == OP_SYSCALL return 160 end
+    return 5
+end
+
+fn rvsdg_op_mem_bytes op inst
+    if op == OP_STRUCT_NEW
+        if inst != 0 and inst.extra_int > 32 return inst.extra_int end
+        return 32
+    end
+    if op == OP_ALLOCA return 8 end
+    if op == OP_LOAD or op == OP_STORE or op == OP_FIELD_LOAD or op == OP_FIELD_STORE or op == OP_GLOBAL_LOAD or op == OP_GLOBAL_STORE
+        return 8
+    end
+    if op == OP_VLOAD or op == OP_VSTORE return 32 end
+    return 0
+end
+
+fn rvsdg_graph_compute_cost rg target_arch
+    if rg == 0 return 0 end
+    arch_id = rvsdg_normalize_arch_id(target_arch)
+    cycles = 0
+    mem_bytes = 0
+    pj = 0
+    live_vals = 0
+
+    ni = 0
+    ncnt = len(rg.rg_nodes)
+    while ni < ncnt
+        nd = get(rg.rg_nodes, ni)
+        if nd != 0 and nd.rn_kind == RVSDG_NODE_OP
+            op = nd.rn_op
+            c_op = rvsdg_op_cycles(op, arch_id)
+            e_op = rvsdg_op_energy_pj(op)
+            m_op = rvsdg_op_mem_bytes(op, nd.rn_ssa_inst)
+            cycles = cycles + c_op
+            pj = pj + e_op
+            mem_bytes = mem_bytes + m_op
+            if nd.rn_ssa_val != 0 and len(nd.rn_ssa_val.uses) > 0
+                live_vals = live_vals + 1
+            end
+        end
+        ni = ni + 1
+    end
+
+    gpr_lim = rvsdg_arch_gpr_limit(arch_id)
+    spills = 0
+    if live_vals > gpr_lim
+        spills = (live_vals - gpr_lim) / 2
+        if spills < 1 spills = 1 end
+        cycles = cycles + spills * 4
+        mem_bytes = mem_bytes + spills * 16
+        pj = pj + spills * 110
+    end
+
+    rg.rg_cost_cycles = cycles
+    rg.rg_cost_spills = spills
+    rg.rg_cost_mem_bytes = mem_bytes
+    rg.rg_cost_pj = pj
+    // Weighted physical cost: cycles*10 + spills*40 + mem_bytes + (pj/5)
+    rg.rg_total_cost = (cycles * 10) + (spills * 40) + mem_bytes + (pj / 5)
+    return rg.rg_total_cost
+end
+
+//── 5. Bidirectional SSA <-> RVSDG Lifting ────────────────────────────────────
+
+fn rvsdg_get_or_intern_val rg region ssa_val
+    if ssa_val == 0 return 0 end
+    vk = ssa_val.id
+    if ssa_val.val_kind == VAL_KIND_CONST
+        vk = "C:" + ssa_val.vtype + ":" + str(ssa_val.const_val)
+    end
+    if has_key(rg.rg_val_to_node, vk) == 1
+        return rg.rg_val_to_node[vk]
+    end
+    if ssa_val.val_kind == VAL_KIND_CONST
+        cnode = rvsdg_node_new(rg, region, RVSDG_NODE_CONST, OP_NOP, vk)
+        cnode.rn_const_val = ssa_val.const_val
+        cnode.rn_vtype = ssa_val.vtype
+        cnode.rn_ssa_val = ssa_val
+        rg.rg_val_to_node[vk] = cnode
+        return cnode
+    end
+    anode = rvsdg_node_new(rg, region, RVSDG_NODE_ARG, OP_NOP, ssa_val.id)
+    anode.rn_vtype = ssa_val.vtype
+    anode.rn_ssa_val = ssa_val
+    rg.rg_val_to_node[vk] = anode
+    return anode
+end
+
+fn rvsdg_lift_from_ssa fn_obj
+    // WHY: Lifts a flat SSA CFG function into a hierarchical RVSDG with LAMBDA root,
+    // THETA loop regions, GAMMA conditional branch regions, and explicit StateEdge tokens.
+    rg = RvsdgGraph()
+    rg.rg_fn_name = ""
+    if fn_obj != 0 rg.rg_fn_name = fn_obj.name end
+    rg.rg_fn_ref = fn_obj
+    rg.rg_regions = list()
+    rg.rg_nodes = list()
+    rg.rg_edges = list()
+    rg.rg_next_id = 1
+    rg.rg_val_to_node = dict()
+    rg.rg_cost_cycles = 0
+    rg.rg_cost_spills = 0
+    rg.rg_cost_mem_bytes = 0
+    rg.rg_cost_pj = 0
+    rg.rg_total_cost = 0
+
+    lambda_node = rvsdg_node_new(rg, 0, RVSDG_NODE_LAMBDA, OP_NOP, rg.rg_fn_name)
+    root_reg = rvsdg_region_new(rg, "LAMBDA", rg.rg_fn_name, lambda_node)
+    push(lambda_node.rn_subregions, root_reg)
+    rg.rg_root_region = root_reg
+    if fn_obj == 0 return rg end
+
+    // Register formal arguments and initial state tokens
+    pi = 0
+    while pi < len(fn_obj.params)
+        prm = get(fn_obj.params, pi)
+        if prm != 0
+            pnd = rvsdg_node_new(rg, root_reg, RVSDG_NODE_ARG, OP_NOP, prm.id)
+            pnd.rn_vtype = prm.vtype
+            pnd.rn_ssa_val = prm
+            push(root_reg.rr_args, pnd)
+            rg.rg_val_to_node[prm.id] = pnd
+        end
+        pi = pi + 1
+    end
+
+    mem_tok = rvsdg_node_new(rg, root_reg, RVSDG_NODE_STATE, OP_NOP, "STATE_MEM")
+    mem_tok.rn_state_kind = RVSDG_STATE_MEM
+    cap_tok = rvsdg_node_new(rg, root_reg, RVSDG_NODE_STATE, OP_NOP, "STATE_CAP_EVIDENCE")
+    cap_tok.rn_state_kind = RVSDG_STATE_CAP_EVIDENCE
+    unw_tok = rvsdg_node_new(rg, root_reg, RVSDG_NODE_STATE, OP_NOP, "STATE_UNWIND")
+    unw_tok.rn_state_kind = RVSDG_STATE_UNWIND
+    clk_tok = rvsdg_node_new(rg, root_reg, RVSDG_NODE_STATE, OP_NOP, "STATE_KALA_CLOCK")
+    clk_tok.rn_state_kind = RVSDG_STATE_KALA_CLOCK
+    last_state_by_kind = [0, mem_tok, cap_tok, unw_tok, clk_tok]
+
+    rpo = cfg_compute_rpo(fn_obj)
+    if len(rpo) == 0
+        rpo = fn_obj.blocks
+    end
+
+    // Map block label -> RPO index to identify loop back-edges for THETA regions
+    rpo_pos = dict()
+    ri = 0
+    while ri < len(rpo)
+        bb_r = get(rpo, ri)
+        if bb_r != 0 rpo_pos[bb_r.label] = ri end
+        ri = ri + 1
+    end
+
+    bi = 0
+    while bi < len(rpo)
+        bb = get(rpo, bi)
+        if bb == 0
+            bi = bi + 1
+            continue
+        end
+        cur_region = root_reg
+
+        // Check if this block is a loop header (has a predecessor with rpo >= bi)
+        is_loop_hdr = 0
+        pri = 0
+        while pri < len(bb.predecessors)
+            plbl = get(bb.predecessors, pri)
+            if has_key(rpo_pos, plbl) == 1 and rpo_pos[plbl] >= bi
+                is_loop_hdr = 1
+                break
+            end
+            pri = pri + 1
+        end
+        if is_loop_hdr == 1
+            theta_nd = rvsdg_node_new(rg, root_reg, RVSDG_NODE_THETA, OP_NOP, "theta_" + bb.label)
+            theta_reg = rvsdg_region_new(rg, "THETA", bb.label, theta_nd)
+            push(theta_nd.rn_subregions, theta_reg)
+            cur_region = theta_reg
+        end
+
+        ii = 0
+        while ii < len(bb.instructions)
+            inst = get(bb.instructions, ii)
+            if inst != 0 and inst.is_dead == 0 and inst.op != OP_NOP
+                if inst.op == OP_BR and len(inst.extra_list) >= 2
+                    gamma_nd = rvsdg_node_new(rg, cur_region, RVSDG_NODE_GAMMA, OP_BR, "gamma_" + bb.label)
+                    gamma_nd.rn_ssa_inst = inst
+                    if len(inst.operands) >= 1
+                        cond_nd = rvsdg_get_or_intern_val(rg, cur_region, get(inst.operands, 0))
+                        if cond_nd != 0 push(gamma_nd.rn_inputs, cond_nd) end
+                    end
+                    t_reg = rvsdg_region_new(rg, "GAMMA", get(inst.extra_list, 0), gamma_nd)
+                    f_reg = rvsdg_region_new(rg, "GAMMA", get(inst.extra_list, 1), gamma_nd)
+                    push(gamma_nd.rn_subregions, t_reg)
+                    push(gamma_nd.rn_subregions, f_reg)
+                else
+                    op_nd = rvsdg_node_new(rg, cur_region, RVSDG_NODE_OP, inst.op, ssa_opcode_name(inst.op))
+                    op_nd.rn_ssa_inst = inst
+                    op_nd.rn_ssa_val = inst.result
+                    if inst.result != 0
+                        op_nd.rn_vtype = inst.result.vtype
+                        rg.rg_val_to_node[inst.result.id] = op_nd
+                        push(op_nd.rn_outputs, op_nd)
+                    end
+                    oi = 0
+                    while oi < len(inst.operands)
+                        in_nd = rvsdg_get_or_intern_val(rg, cur_region, get(inst.operands, oi))
+                        if in_nd != 0 push(op_nd.rn_inputs, in_nd) end
+                        oi = oi + 1
+                    end
+                    sk = rvsdg_op_state_kind(inst)
+                    if sk != RVSDG_STATE_NONE
+                        op_nd.rn_state_kind = sk
+                        prev_st = get(last_state_by_kind, sk)
+                        rvsdg_add_state_edge(rg, cur_region, sk, prev_st, op_nd)
+                        list_set(last_state_by_kind, sk, op_nd)
+                    end
+                    if inst.op == OP_RET
+                        push(cur_region.rr_results, op_nd)
+                    end
+                end
+            end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+
+    rvsdg_graph_compute_cost(rg, 1)
+    return rg
+end
+
+fn rvsdg_estimate_cost fn_obj target_arch
+    rg = rvsdg_lift_from_ssa(fn_obj)
+    rvsdg_graph_compute_cost(rg, target_arch)
+    return rg
+end
+
+//── 6. Linearithmic Acyclic E-Graph (Aegraph) + AC-Flattening + Cost Model ────
+
+fn ae_is_pure_int_op op
+    if op == OP_ADD or op == OP_SUB or op == OP_MUL or op == OP_DIV or op == OP_MOD or op == OP_AND or op == OP_OR or op == OP_XOR or op == OP_SHL or op == OP_SHR
+        return 1
+    end
+    return 0
+end
+
+fn ae_is_ac_op op
+    if op == OP_ADD or op == OP_MUL or op == OP_AND or op == OP_OR or op == OP_XOR
+        return 1
+    end
+    return 0
+end
+
+fn ae_is_int_val v
+    if v == 0 return 0 end
+    vt = v.vtype
+    if vt == "f64" or vt == "float" or vt == "str" or vt == "string"
+        return 0
+    end
+    return 1
+end
+
+fn ae_is_f64_one v
+    if v == 0 return 0 end
+    if v.val_kind == VAL_KIND_CONST and (v.vtype == "f64" or v.vtype == "float")
+        if v.const_val == RVSDG_F64_ONE_BITS
+            return 1
+        end
+    end
+    return 0
+end
+
+fn ae_pow2_exp n
+    if n <= 1 return 0 - 1 end
+    if (n & (n - 1)) != 0 return 0 - 1 end
+    k = 0
+    cur = n
+    while cur > 1
+        cur = cur / 2
+        k = k + 1
+    end
+    if k >= 1 and k <= 62 return k end
+    return 0 - 1
+end
+
+fn ae_eval_int_const op l r ok_box
+    list_set(ok_box, 0, 1)
+    if op == OP_ADD return l + r end
+    if op == OP_SUB return l - r end
+    if op == OP_MUL return l * r end
+    if op == OP_DIV
+        if r == 0
+            list_set(ok_box, 0, 0)
+            return 0
+        end
+        return l / r
+    end
+    if op == OP_MOD
+        if r == 0
+            list_set(ok_box, 0, 0)
+            return 0
+        end
+        return l % r
+    end
+    if op == OP_AND return l & r end
+    if op == OP_OR return l | r end
+    if op == OP_XOR return l ^ r end
+    if op == OP_SHL
+        if r < 0 or r >= 64
+            list_set(ok_box, 0, 0)
+            return 0
+        end
+        return l << r
+    end
+    if op == OP_SHR
+        if r < 0 or r >= 64
+            list_set(ok_box, 0, 0)
+            return 0
+        end
+        return l >> r
+    end
+    list_set(ok_box, 0, 0)
+    return 0
+end
+
+fn ae_uf_find parents x
+    cur = x
+    while get(parents, cur) != cur
+        p = get(parents, cur)
+        gp = get(parents, p)
+        list_set(parents, cur, gp)
+        cur = p
+    end
+    return cur
+end
+
+fn ae_val_key v
+    if v == 0 return "null" end
+    if v.val_kind == VAL_KIND_CONST
+        return "C:" + v.vtype + ":" + str(v.const_val)
+    end
+    return "V:" + v.id
+end
+
+fn ae_intern_val ec_parents ec_best_val ec_def_bb ec_is_const ec_const_val val_to_ec v bb_lbl
+    vk = ae_val_key(v)
+    if has_key(val_to_ec, vk) == 1
+        return ae_uf_find(ec_parents, val_to_ec[vk])
+    end
+    nid = len(ec_parents)
+    push(ec_parents, nid)
+    push(ec_best_val, v)
+    push(ec_def_bb, bb_lbl)
+    if v.val_kind == VAL_KIND_CONST and ae_is_int_val(v) == 1
+        push(ec_is_const, 1)
+        push(ec_const_val, v.const_val)
+    else
+        push(ec_is_const, 0)
+        push(ec_const_val, 0)
+    end
+    val_to_ec[vk] = nid
+    return nid
+end
+
+fn ae_union ec_parents ec_best_val ec_def_bb ec_is_const ec_const_val a_in b_in
+    a = ae_uf_find(ec_parents, a_in)
+    b = ae_uf_find(ec_parents, b_in)
+    if a == b or a < 0 or b < 0 return 0 end
+    w = a
+    l = b
+    if b < a
+        w = b
+        l = a
+    end
+    if get(ec_is_const, l) == 1 and get(ec_is_const, w) == 0
+        list_set(ec_is_const, w, 1)
+        list_set(ec_const_val, w, get(ec_const_val, l))
+        list_set(ec_best_val, w, get(ec_best_val, l))
+    end
+    list_set(ec_parents, l, w)
+    return 1
+end
+
+fn ae_dominates dom_tree def_lbl use_lbl
+    if def_lbl == "" or def_lbl == use_lbl return 1 end
+    if dom_tree == 0 return 0 end
+    return dom_tree_dominates(dom_tree, def_lbl, use_lbl)
+end
+
+fn ae_sort_ints arr
+    n = len(arr)
+    i = 1
+    while i < n
+        key = get(arr, i)
+        j = i - 1
+        while j >= 0 and get(arr, j) > key
+            list_set(arr, j + 1, get(arr, j))
+            j = j - 1
+        end
+        list_set(arr, j + 1, key)
+        i = i + 1
+    end
+    return 0
+end
+
+fn ae_collect_ac_terms val op depth ec_parents ec_best_val ec_is_const ec_const_val val_to_ec ec_def_bb bb_lbl terms_out const_acc_box
+    // WHY: Linearithmic AC-flattening collects all leaves of nested associative-
+    // commutative trees `(a op b) op c` and folds immediate constants on the fly.
+    if val == 0 return 0 end
+    if val.val_kind == VAL_KIND_CONST and ae_is_int_val(val) == 1
+        cv = val.const_val
+        acc = get(const_acc_box, 0)
+        if op == OP_ADD list_set(const_acc_box, 0, acc + cv)
+        elif op == OP_MUL list_set(const_acc_box, 0, acc * cv)
+        elif op == OP_AND list_set(const_acc_box, 0, acc & cv)
+        elif op == OP_OR list_set(const_acc_box, 0, acc | cv)
+        elif op == OP_XOR list_set(const_acc_box, 0, acc ^ cv)
+        end
+        return 1
+    end
+    if depth < 8 and val.val_kind == VAL_KIND_INST and val.def_inst != 0 and val.def_inst.is_dead == 0 and val.def_inst.op == op and len(val.def_inst.operands) == 2 and ae_is_int_val(val) == 1
+        di = val.def_inst
+        if di.parent_bb != 0 and di.parent_bb.label == bb_lbl
+            ae_collect_ac_terms(get(di.operands, 0), op, depth + 1, ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, ec_def_bb, bb_lbl, terms_out, const_acc_box)
+            ae_collect_ac_terms(get(di.operands, 1), op, depth + 1, ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, ec_def_bb, bb_lbl, terms_out, const_acc_box)
+            return 1
+        end
+    end
+    ec = ae_intern_val(ec_parents, ec_best_val, ec_def_bb, ec_is_const, ec_const_val, val_to_ec, val, bb_lbl)
+    if get(ec_is_const, ec) == 1
+        cv2 = get(ec_const_val, ec)
+        acc2 = get(const_acc_box, 0)
+        if op == OP_ADD list_set(const_acc_box, 0, acc2 + cv2)
+        elif op == OP_MUL list_set(const_acc_box, 0, acc2 * cv2)
+        elif op == OP_AND list_set(const_acc_box, 0, acc2 & cv2)
+        elif op == OP_OR list_set(const_acc_box, 0, acc2 | cv2)
+        elif op == OP_XOR list_set(const_acc_box, 0, acc2 ^ cv2)
+        end
+        return 1
+    end
+    push(terms_out, ec)
+    return 1
+end
+
+fn ae_ac_identity op
+    if op == OP_ADD or op == OP_OR or op == OP_XOR return 0 end
+    if op == OP_MUL return 1 end
+    if op == OP_AND return 0 - 1 end
+    return 0
+end
+
+fn ae_build_ac_sig op l r ec_parents ec_best_val ec_is_const ec_const_val val_to_ec ec_def_bb bb_lbl
+    // WHY: Canonical AC signature sorts flattened non-constant e-class IDs and folds
+    // constant identity/cancellation so `(a + b) + c` and `c + (b + a)` share one GVN key.
+    terms = list()
+    const_box = [ae_ac_identity(op)]
+    ae_collect_ac_terms(l, op, 0, ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, ec_def_bb, bb_lbl, terms, const_box)
+    ae_collect_ac_terms(r, op, 0, ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, ec_def_bb, bb_lbl, terms, const_box)
+
+    ae_sort_ints(terms)
+    c_acc = get(const_box, 0)
+
+    // Cancel pairs in XOR (x ^ x = 0), deduplicate idempotent AND/OR
+    clean_terms = list()
+    ti = 0
+    tn = len(terms)
+    while ti < tn
+        cur = get(terms, ti)
+        if op == OP_XOR and ti + 1 < tn and get(terms, ti + 1) == cur
+            ti = ti + 2
+            continue
+        end
+        if (op == OP_AND or op == OP_OR) and len(clean_terms) > 0 and get(clean_terms, len(clean_terms) - 1) == cur
+            ti = ti + 1
+            continue
+        end
+        push(clean_terms, cur)
+        ti = ti + 1
+    end
+
+    // Absorbing rules: x * 0 -> 0, x & 0 -> 0, x | -1 -> -1
+    if (op == OP_MUL or op == OP_AND) and c_acc == 0
+        return ["CONST", 0, 0]
+    end
+    if op == OP_OR and c_acc == (0 - 1)
+        return ["CONST", 0 - 1, 0]
+    end
+    if len(clean_terms) == 0
+        return ["CONST", c_acc, 0]
+    end
+    if len(clean_terms) == 1 and c_acc == ae_ac_identity(op)
+        return ["ALIAS", get(clean_terms, 0), 0]
+    end
+
+    sig = "AC:" + str(op) + ":" + str(c_acc) + "|"
+    ci = 0
+    while ci < len(clean_terms)
+        if ci > 0 sig = sig + "," end
+        sig = sig + str(get(clean_terms, ci))
+        ci = ci + 1
+    end
+    return ["SIG", sig, 0]
+end
+
+fn rvsdg_Aegraph_optimize fn_obj target_arch
+    // WHY: Executes linearithmic Acyclic E-Graph (Aegraph) optimization with:
+    //   - AC-flattened add/mul/bitops + GVN-on-demand hashconsing
+    //   - Strength reduction (x*2^k -> x<<k, x*3/5/9 on high-mul-cost targets)
+    //   - Safe IEEE-754 float `x * 1.0 -> x` (skipping `x + 0.0` for `-0.0` safety)
+    //   - Dominance-verified SSA rewriting preserving every def_inst and uses list
+    //   - Physical target cost model evaluation
+    if fn_obj == 0 return 0 end
+    arch_id = rvsdg_normalize_arch_id(target_arch)
+    mul_cycles = rvsdg_op_cycles(OP_MUL, arch_id)
+
+    rpo = cfg_compute_rpo(fn_obj)
+    if len(rpo) == 0
+        rpo = fn_obj.blocks
+    end
+    dom_tree = 0
+    if len(fn_obj.blocks) > 1
+        dom_tree = dom_tree_compute(fn_obj)
+    end
+
+    ec_parents = list()
+    ec_best_val = list()
+    ec_def_bb = list()
+    ec_is_const = list()
+    ec_const_val = list()
+    val_to_ec = dict()
+    gvn_map = dict()      // canonical sig -> [SSAValue, def_bb_label]
+    ok_box = [0]
+
+    // Intern formal params in entry block scope
+    entry_lbl = ""
+    if fn_obj.entry_block != 0 entry_lbl = fn_obj.entry_block.label end
+    pi = 0
+    while pi < len(fn_obj.params)
+        prm = get(fn_obj.params, pi)
+        if prm != 0
+            vk = ae_val_key(prm)
+            if has_key(val_to_ec, vk) == 0
+                nid = len(ec_parents)
+                push(ec_parents, nid)
+                push(ec_best_val, prm)
+                push(ec_def_bb, entry_lbl)
+                push(ec_is_const, 0)
+                push(ec_const_val, 0)
+                val_to_ec[vk] = nid
+            end
+        end
+        pi = pi + 1
+    end
+
+    hits = 0
+    bi = 0
+    while bi < len(rpo)
+        bb = get(rpo, bi)
+        if bb == 0
+            bi = bi + 1
+            continue
+        end
+        bb_lbl = bb.label
+        new_insts = list()
+        ii = 0
+        icnt = len(bb.instructions)
+        while ii < icnt
+            inst = get(bb.instructions, ii)
+            if inst == 0 or inst.is_dead == 1
+                ii = ii + 1
+                continue
+            end
+            op = inst.op
+
+            // 1. Safe float optimization: `x * 1.0 -> x` ONLY (explicitly skip `x + 0.0` for -0.0 safety!)
+            if op == OP_FMUL and inst.result != 0 and len(inst.operands) == 2
+                fl = get(inst.operands, 0)
+                fr = get(inst.operands, 1)
+                frepl = 0
+                if ae_is_f64_one(fr) == 1 frepl = fl
+                elif ae_is_f64_one(fl) == 1 frepl = fr
+                end
+                if frepl != 0 and frepl != inst.result and (frepl.def_inst == 0 or frepl.def_inst.is_dead == 0)
+                    ssa_value_replace_all_uses_with(inst.result, frepl)
+                    ssa_instr_remove_from_operands_use_lists(inst)
+                    inst.is_dead = 1
+                    hits = hits + 1
+                    ii = ii + 1
+                    continue
+                end
+            end
+
+            // 2. Unary integer negation: neg(const) -> const, neg(neg(x)) -> x
+            if op == OP_NEG and inst.result != 0 and len(inst.operands) == 1 and ae_is_int_val(inst.result) == 1
+                u0 = get(inst.operands, 0)
+                urepl = 0
+                if u0.val_kind == VAL_KIND_CONST and ae_is_int_val(u0) == 1
+                    urepl = ssa_value_new_const(0 - u0.const_val, inst.result.vtype)
+                elif u0.def_inst != 0 and u0.def_inst.is_dead == 0 and u0.def_inst.op == OP_NEG and len(u0.def_inst.operands) == 1
+                    cand_u = get(u0.def_inst.operands, 0)
+                    if cand_u != 0 and (cand_u.def_inst == 0 or cand_u.def_inst.is_dead == 0)
+                        urepl = cand_u
+                    end
+                end
+                if urepl != 0 and urepl != inst.result
+                    ssa_value_replace_all_uses_with(inst.result, urepl)
+                    ssa_instr_remove_from_operands_use_lists(inst)
+                    inst.is_dead = 1
+                    hits = hits + 1
+                    ii = ii + 1
+                    continue
+                end
+            end
+
+            // 3. Pure integer binary Aegraph pass
+            if inst.result != 0 and len(inst.operands) == 2 and ae_is_pure_int_op(op) == 1 and ae_is_int_val(inst.result) == 1
+                l = get(inst.operands, 0)
+                r = get(inst.operands, 1)
+                if ae_is_int_val(l) == 1 and ae_is_int_val(r) == 1
+                    // Ensure l, r, result have e-classes
+                    l_vk = ae_val_key(l)
+                    if has_key(val_to_ec, l_vk) == 0
+                        l_dbb = ""
+                        if l.def_inst != 0 and l.def_inst.parent_bb != 0 l_dbb = l.def_inst.parent_bb.label end
+                        lid = len(ec_parents)
+                        push(ec_parents, lid)
+                        push(ec_best_val, l)
+                        push(ec_def_bb, l_dbb)
+                        if l.val_kind == VAL_KIND_CONST
+                            push(ec_is_const, 1)
+                            push(ec_const_val, l.const_val)
+                        else
+                            push(ec_is_const, 0)
+                            push(ec_const_val, 0)
+                        end
+                        val_to_ec[l_vk] = lid
+                    end
+                    r_vk = ae_val_key(r)
+                    if has_key(val_to_ec, r_vk) == 0
+                        r_dbb = ""
+                        if r.def_inst != 0 and r.def_inst.parent_bb != 0 r_dbb = r.def_inst.parent_bb.label end
+                        rid = len(ec_parents)
+                        push(ec_parents, rid)
+                        push(ec_best_val, r)
+                        push(ec_def_bb, r_dbb)
+                        if r.val_kind == VAL_KIND_CONST
+                            push(ec_is_const, 1)
+                            push(ec_const_val, r.const_val)
+                        else
+                            push(ec_is_const, 0)
+                            push(ec_const_val, 0)
+                        end
+                        val_to_ec[r_vk] = rid
+                    end
+
+                    l_ec = ae_uf_find(ec_parents, val_to_ec[l_vk])
+                    r_ec = ae_uf_find(ec_parents, val_to_ec[r_vk])
+                    repl_val = 0
+
+                    // 3a. Direct constant folding
+                    if get(ec_is_const, l_ec) == 1 and get(ec_is_const, r_ec) == 1
+                        cv = ae_eval_int_const(op, get(ec_const_val, l_ec), get(ec_const_val, r_ec), ok_box)
+                        if get(ok_box, 0) == 1
+                            repl_val = ssa_value_new_const(cv, inst.result.vtype)
+                        end
+                    end
+
+                    // 3b. Algebraic identities & self-cancellation
+                    if repl_val == 0 and l_ec == r_ec
+                        if op == OP_SUB or op == OP_XOR
+                            repl_val = ssa_value_new_const(0, inst.result.vtype)
+                        elif op == OP_AND or op == OP_OR
+                            cand = get(ec_best_val, l_ec)
+                            if cand != 0 and (cand.def_inst == 0 or cand.def_inst.is_dead == 0)
+                                cand_bb = get(ec_def_bb, l_ec)
+                                if ae_dominates(dom_tree, cand_bb, bb_lbl) == 1
+                                    repl_val = cand
+                                end
+                            end
+                        end
+                    end
+                    if repl_val == 0 and get(ec_is_const, r_ec) == 1
+                        rc = get(ec_const_val, r_ec)
+                        if ((op == OP_ADD or op == OP_SUB or op == OP_OR or op == OP_XOR or op == OP_SHL or op == OP_SHR) and rc == 0) or ((op == OP_MUL or op == OP_DIV) and rc == 1) or (op == OP_AND and rc == (0 - 1))
+                            repl_val = l
+                        elif (op == OP_MUL or op == OP_AND or op == OP_MOD) and (rc == 0 or (op == OP_MOD and rc == 1))
+                            if op != OP_MOD or rc == 1
+                                repl_val = ssa_value_new_const(0, inst.result.vtype)
+                            end
+                        elif op == OP_OR and rc == (0 - 1)
+                            repl_val = ssa_value_new_const(0 - 1, inst.result.vtype)
+                        end
+                    end
+                    if repl_val == 0 and get(ec_is_const, l_ec) == 1
+                        lc = get(ec_const_val, l_ec)
+                        if ((op == OP_ADD or op == OP_OR or op == OP_XOR) and lc == 0) or (op == OP_MUL and lc == 1) or (op == OP_AND and lc == (0 - 1))
+                            repl_val = r
+                        elif (op == OP_MUL or op == OP_AND) and lc == 0
+                            repl_val = ssa_value_new_const(0, inst.result.vtype)
+                        elif op == OP_OR and lc == (0 - 1)
+                            repl_val = ssa_value_new_const(0 - 1, inst.result.vtype)
+                        end
+                    end
+
+                    // 3c. AC-Flattening + GVN-on-demand
+                    if repl_val == 0
+                        sig_str = ""
+                        if ae_is_ac_op(op) == 1
+                            ac_res = ae_build_ac_sig(op, l, r, ec_parents, ec_best_val, ec_is_const, ec_const_val, val_to_ec, ec_def_bb, bb_lbl)
+                            ac_tag = get(ac_res, 0)
+                            if ac_tag == "CONST"
+                                repl_val = ssa_value_new_const(get(ac_res, 1), inst.result.vtype)
+                            elif ac_tag == "ALIAS"
+                                al_ec = ae_uf_find(ec_parents, get(ac_res, 1))
+                                al_v = get(ec_best_val, al_ec)
+                                al_bb = get(ec_def_bb, al_ec)
+                                if al_v != 0 and (al_v.def_inst == 0 or al_v.def_inst.is_dead == 0) and ae_dominates(dom_tree, al_bb, bb_lbl) == 1
+                                    if al_v.val_kind == VAL_KIND_CONST or al_v.vtype == inst.result.vtype or al_v.vtype == "" or inst.result.vtype == ""
+                                        repl_val = al_v
+                                    end
+                                end
+                            else
+                                sig_str = get(ac_res, 1)
+                            end
+                        else
+                            sig_str = "BIN:" + str(op) + ":" + str(l_ec) + ":" + str(r_ec)
+                        end
+
+                        if repl_val == 0 and len(sig_str) > 0
+                            if has_key(gvn_map, sig_str) == 1
+                                entry = gvn_map[sig_str]
+                                prev_v = get(entry, 0)
+                                prev_bb = get(entry, 1)
+                                if prev_v != 0 and prev_v != inst.result and (prev_v.def_inst == 0 or prev_v.def_inst.is_dead == 0) and ae_dominates(dom_tree, prev_bb, bb_lbl) == 1
+                                    if prev_v.val_kind == VAL_KIND_CONST or prev_v.vtype == inst.result.vtype or prev_v.vtype == "" or inst.result.vtype == ""
+                                        repl_val = prev_v
+                                    end
+                                end
+                            end
+                            if repl_val == 0
+                                gvn_map[sig_str] = [inst.result, bb_lbl]
+                            end
+                        end
+                    end
+
+                    // Commit replacement if found
+                    if repl_val != 0 and repl_val != inst.result and (repl_val.def_inst == 0 or repl_val.def_inst.is_dead == 0)
+                        if repl_val.val_kind == VAL_KIND_CONST or repl_val.vtype == inst.result.vtype or repl_val.vtype == "" or inst.result.vtype == ""
+                            ssa_value_replace_all_uses_with(inst.result, repl_val)
+                            ssa_instr_remove_from_operands_use_lists(inst)
+                            inst.is_dead = 1
+                            // Record e-class for inst.result so downstream uses resolve cleanly
+                            res_vk = ae_val_key(inst.result)
+                            repl_vk = ae_val_key(repl_val)
+                            if has_key(val_to_ec, repl_vk) == 1
+                                val_to_ec[res_vk] = ae_uf_find(ec_parents, val_to_ec[repl_vk])
+                            end
+                            hits = hits + 1
+                            ii = ii + 1
+                            continue
+                        end
+                    end
+
+                    // 3d. Strength reduction: x * 2^k -> x << k, or x * {3,5,9} -> (x << k) + x
+                    if op == OP_MUL
+                        sr_x = 0
+                        sr_c = 0
+                        sr_rm_val = 0
+                        if get(ec_is_const, r_ec) == 1
+                            sr_x = l
+                            sr_c = get(ec_const_val, r_ec)
+                            sr_rm_val = r
+                        elif get(ec_is_const, l_ec) == 1
+                            sr_x = r
+                            sr_c = get(ec_const_val, l_ec)
+                            sr_rm_val = l
+                        end
+                        if sr_x != 0
+                            pk = ae_pow2_exp(sr_c)
+                            if pk >= 1 and pk <= 62
+                                inst.op = OP_SHL
+                                ck = ssa_value_new_const(pk, "i64")
+                                ssa_value_remove_use(sr_rm_val, inst)
+                                ssa_value_remove_use(sr_x, inst)
+                                list_set(inst.operands, 0, sr_x)
+                                list_set(inst.operands, 1, ck)
+                                ssa_value_add_use(sr_x, inst)
+                                ssa_value_add_use(ck, inst)
+                                hits = hits + 1
+                            elif mul_cycles >= 3 and (sr_c == 3 or sr_c == 5 or sr_c == 9)
+                                sh_amt = 1
+                                if sr_c == 5 sh_amt = 2 end
+                                if sr_c == 9 sh_amt = 3 end
+                                ck2 = ssa_value_new_const(sh_amt, "i64")
+                                sh_v = ir_function_new_val(fn_obj, inst.result.vtype)
+                                sh_inst = ir_build_binop(0, OP_SHL, sh_v, sr_x, ck2)
+                                sh_inst.parent_bb = bb
+                                push(new_insts, sh_inst)
+
+                                inst.op = OP_ADD
+                                ssa_value_remove_use(sr_rm_val, inst)
+                                ssa_value_remove_use(sr_x, inst)
+                                list_set(inst.operands, 0, sh_v)
+                                list_set(inst.operands, 1, sr_x)
+                                ssa_value_add_use(sh_v, inst)
+                                ssa_value_add_use(sr_x, inst)
+                                hits = hits + 1
+                            end
+                        end
+                    end
+
+                    // Register inst.result in e-graph tables if kept
+                    res_vk2 = ae_val_key(inst.result)
+                    if has_key(val_to_ec, res_vk2) == 0
+                        nid2 = len(ec_parents)
+                        push(ec_parents, nid2)
+                        push(ec_best_val, inst.result)
+                        push(ec_def_bb, bb_lbl)
+                        push(ec_is_const, 0)
+                        push(ec_const_val, 0)
+                        val_to_ec[res_vk2] = nid2
+                    end
+                end
+            end
+
+            push(new_insts, inst)
+            ii = ii + 1
+        end
+        bb.instructions = new_insts
+        bi = bi + 1
+    end
+
+    return hits
+end

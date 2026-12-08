@@ -904,13 +904,29 @@ import "utso/net/tls/tls13"
     version = net_u32_be(bytes, off)
     off = off + 4
     
-    dcil = bytes[off]
+    @if off >= blen
+      return {
+        is_long_header: 1, packet_type: ptype, quic_version: version,
+        dest_connection_id: [], src_connection_id: [], packet_token: [],
+        packet_num: 0, packet_num_len: 0, key_phase_bit: 0, spin_bit_val: 0,
+        packet_payload: [], packet_next_offset: off
+      }
+    @end
+    dcil = bytes[off] & 255
     off = off + 1
     dcid = []
     i = 0 @while i < dcil && (off + i) < blen dcid = dcid.push(bytes[off + i]) i = i + 1 @end
     off = off + dcil
     
-    scil = bytes[off]
+    @if off >= blen
+      return {
+        is_long_header: 1, packet_type: ptype, quic_version: version,
+        dest_connection_id: dcid, src_connection_id: [], packet_token: [],
+        packet_num: 0, packet_num_len: 0, key_phase_bit: 0, spin_bit_val: 0,
+        packet_payload: [], packet_next_offset: off
+      }
+    @end
+    scil = bytes[off] & 255
     off = off + 1
     scid = []
     i = 0 @while i < scil && (off + i) < blen scid = scid.push(bytes[off + i]) i = i + 1 @end
@@ -930,18 +946,20 @@ import "utso/net/tls/tls13"
     off = len_res.varint_next_offset
     
     pn = 0
-    @if pn_len == 1
-      pn = bytes[off]
-      off = off + 1
-    @elif pn_len == 2
-      pn = net_u16_be(bytes, off)
-      off = off + 2
-    @elif pn_len == 3
-      pn = net_u16_be(bytes, off)
-      off = off + 3
-    @else
-      pn = net_u32_be(bytes, off)
-      off = off + 4
+    @if (off + pn_len) <= blen
+      @if pn_len == 1
+        pn = bytes[off] & 255
+        off = off + 1
+      @elif pn_len == 2
+        pn = net_u16_be(bytes, off)
+        off = off + 2
+      @elif pn_len == 3
+        pn = ((bytes[off] & 255) * 65536) | net_u16_be(bytes, off + 1)
+        off = off + 3
+      @else
+        pn = net_u32_be(bytes, off)
+        off = off + 4
+      @end
     @end
     
     payload_len = length_val - pn_len
@@ -974,18 +992,20 @@ import "utso/net/tls/tls13"
     off = off + dest_cid_len
     
     pn = 0
-    @if pn_len == 1
-      pn = bytes[off]
-      off = off + 1
-    @elif pn_len == 2
-      pn = net_u16_be(bytes, off)
-      off = off + 2
-    @elif pn_len == 3
-      pn = net_u16_be(bytes, off)
-      off = off + 3
-    @else
-      pn = net_u32_be(bytes, off)
-      off = off + 4
+    @if (off + pn_len) <= blen
+      @if pn_len == 1
+        pn = bytes[off] & 255
+        off = off + 1
+      @elif pn_len == 2
+        pn = net_u16_be(bytes, off)
+        off = off + 2
+      @elif pn_len == 3
+        pn = ((bytes[off] & 255) * 65536) | net_u16_be(bytes, off + 1)
+        off = off + 3
+      @else
+        pn = net_u32_be(bytes, off)
+        off = off + 4
+      @end
     @end
     
     payload = []
@@ -1401,4 +1421,27 @@ import "utso/net/tls/tls13"
     return { ok: 0, pn: pn, plaintext: [] }
   @end
   return { ok: 1, pn: pn, plaintext: pt }
+@end
+
+@! ----------------------------------------------------------------------------
+@! 8. CANONICAL PACKET HEADER & STREAM ROUNDTRIP HELPERS (Phase 7)
+@! ----------------------------------------------------------------------------
+
+@fn quic_packet_encode_header(is_long, packet_type, version, dest_cid, src_cid, token, packet_number, pn_len, key_phase, spin_bit, payload_bytes)
+  @if is_long == 1
+    return quic_pack_long_header(packet_type, version, dest_cid, src_cid, token, packet_number, pn_len, payload_bytes)
+  @end
+  return quic_pack_short_header(dest_cid, packet_number, pn_len, key_phase, spin_bit, payload_bytes)
+@end
+
+@fn quic_packet_decode_header(bytes, offset, dest_cid_len)
+  return quic_unpack_packet(bytes, offset, dest_cid_len)
+@end
+
+@fn quic_stream_frame_roundtrip(stream_id, offset, data_bytes, fin)
+  // WHY: Encodes an RFC 9000 STREAM frame and immediately decodes it back via
+  // quic_parse_frame to provide an end-to-end verified QuicFrame struct.
+  wire = quic_frame_encode_stream(stream_id, offset, data_bytes, fin)
+  parsed = quic_parse_frame(wire, 0)
+  return parsed.parse_frame
 @end

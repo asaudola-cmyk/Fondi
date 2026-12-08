@@ -1,0 +1,1041 @@
+//============================================================================
+// Fondi 0.0.01 — Srota Canonical 32-Operation Capability Ring ABI
+// Module: src/srota/srota_abi.fd
+//============================================================================
+// WHY: Canonical 32-op capability-attenuated Hardware Abstraction Layer ABI shared
+// across all 5 Srota Platform Abstraction Layers (Linux, Windows, macOS, WASM,
+// Bare-Metal). Enforces strict W^X virtual memory protection, NUL/.. path
+// traversal rejection, wildcard host validation, and zero-copy MAP_SHARED SPSC
+// shared-memory channels.
+
+// ── 1. Platform & Architecture Identifiers ──────────────────────────────────
+fn SROTA_OS_LINUX() -> i64    return 1 end
+fn SROTA_OS_WINDOWS() -> i64  return 2 end
+fn SROTA_OS_MACOS() -> i64    return 3 end
+fn SROTA_OS_WASM() -> i64     return 4 end
+fn SROTA_OS_BARE() -> i64     return 5 end
+
+fn SROTA_ARCH_X86_64() -> i64 return 1 end
+fn SROTA_ARCH_ARM64() -> i64  return 2 end
+fn SROTA_ARCH_RV64() -> i64   return 3 end
+fn SROTA_ARCH_WASM32() -> i64 return 4 end
+
+// ── 2. 32-Operation HAL Opcode Table (0..31) ─────────────────────────────────
+fn SROTA_OP_INIT_ROOT() -> i64       return 0  end
+fn SROTA_OP_ATTENUATE_FS() -> i64    return 1  end
+fn SROTA_OP_ATTENUATE_NET() -> i64   return 2  end
+fn SROTA_OP_ATTENUATE_IPC() -> i64   return 3  end
+fn SROTA_OP_FS_CHECK() -> i64        return 4  end
+fn SROTA_OP_NET_CHECK() -> i64       return 5  end
+fn SROTA_OP_IPC_CHECK() -> i64       return 6  end
+fn SROTA_OP_VMEM_RESERVE() -> i64    return 7  end
+fn SROTA_OP_VMEM_PROTECT() -> i64    return 8  end
+fn SROTA_OP_VMEM_RELEASE() -> i64    return 9  end
+fn SROTA_OP_VMEM_ADVISE() -> i64     return 10 end
+fn SROTA_OP_MONO_NS() -> i64         return 11 end
+fn SROTA_OP_REALTIME_NS() -> i64     return 12 end
+fn SROTA_OP_ENTROPY_FILL() -> i64    return 13 end
+fn SROTA_OP_HW_DIT() -> i64          return 14 end
+fn SROTA_OP_CHAN_NEW() -> i64        return 15 end
+fn SROTA_OP_CHAN_SEND_U64() -> i64   return 16 end
+fn SROTA_OP_CHAN_RECV_U64() -> i64   return 17 end
+fn SROTA_OP_CHAN_CLOSE() -> i64      return 18 end
+fn SROTA_OP_CHAN_FREE() -> i64       return 19 end
+fn SROTA_OP_CHAN_LEN() -> i64        return 20 end
+fn SROTA_OP_CHAN_CAP() -> i64        return 21 end
+fn SROTA_OP_FS_OPEN_RO() -> i64      return 22 end
+fn SROTA_OP_FS_STAT_SIZE() -> i64    return 23 end
+fn SROTA_OP_FS_READ_FD() -> i64      return 24 end
+fn SROTA_OP_FS_CLOSE_FD() -> i64     return 25 end
+fn SROTA_OP_NET_SOCKET() -> i64      return 26 end
+fn SROTA_OP_NET_CLOSE() -> i64       return 27 end
+fn SROTA_OP_PROC_PID() -> i64        return 28 end
+fn SROTA_OP_PROC_TID() -> i64        return 29 end
+fn SROTA_OP_PROC_YIELD() -> i64      return 30 end
+fn SROTA_OP_CAP_REVOKE() -> i64      return 31 end
+
+fn srota_op_count() -> i64
+    return 32
+end
+
+// Capability Bitmasks
+fn SROTA_CAP_FS() -> i64    return 1  end
+fn SROTA_CAP_NET() -> i64   return 2  end
+fn SROTA_CAP_IPC() -> i64   return 4  end
+fn SROTA_CAP_VMEM() -> i64  return 8  end
+fn SROTA_CAP_TIME() -> i64  return 16 end
+fn SROTA_CAP_RAND() -> i64  return 32 end
+fn SROTA_CAP_ALL() -> i64   return 63 end
+
+// Capability Kinds for unified SrotaCap
+fn SROTA_KIND_ROOT() -> i64 return 0 end
+fn SROTA_KIND_FS() -> i64   return 1 end
+fn SROTA_KIND_NET() -> i64  return 2 end
+fn SROTA_KIND_IPC() -> i64  return 3 end
+
+// Virtual memory protection flags (canonical W^X ABI)
+fn SROTA_PROT_NONE() -> i64  return 0 end
+fn SROTA_PROT_READ() -> i64  return 1 end
+fn SROTA_PROT_WRITE() -> i64 return 2 end
+fn SROTA_PROT_EXEC() -> i64  return 4 end
+
+// SrotaChannel magic: "SROT" = 0x53524F54
+fn SROTA_CHAN_MAGIC() -> i64 return 1397903188 end
+
+// ── 3. Canonical Capability & Ring Structures ────────────────────────────────
+struct SrotaCap
+    sc_kind: i64
+    sc_valid: i64
+    sc_rights: i64
+    sc_epoch: i64
+    sc_channel_id: i64
+    sc_pid: i64
+    sc_scope: str
+end
+
+struct SrotaSqe
+    ss_op: i64
+    ss_flags: i64
+    ss_fd: i64
+    ss_addr: i64
+    ss_len: i64
+    ss_off: i64
+    ss_tag: i64
+end
+
+struct SrotaCqe
+    sq_tag: i64
+    sq_res: i64
+    sq_flags: i64
+end
+
+struct SrotaRing
+    sr_os_id: i64
+    sr_arch_id: i64
+    sr_fd: i64
+    sr_entries: i64
+    sr_sq_head: i64
+    sr_sq_tail: i64
+    sr_cq_head: i64
+    sr_cq_tail: i64
+    sr_sq_ptr: i64
+    sr_cq_ptr: i64
+    sr_sqes_ptr: i64
+    sr_is_kernel: i64
+    sr_sqes: list
+    sr_cqes: list
+end
+
+struct SrotaChannel
+    sch_ptr: i64
+    sch_cap_slots: i64
+    sch_cap_bytes: i64
+    sch_total_bytes: i64
+end
+
+// Backward-compatible capability token structs for utso/srota
+struct RootCap
+    rc_valid: i64
+    rc_cap_mask: i64
+    rc_epoch: i64
+    rc_pid: i64
+end
+
+struct FsCap
+    fc_valid: i64
+    fc_rights: i64
+    fc_prefix: str
+    fc_epoch: i64
+end
+
+struct NetCap
+    nc_valid: i64
+    nc_rights: i64
+    nc_host: str
+    nc_epoch: i64
+end
+
+struct IpcCap
+    ic_valid: i64
+    ic_rights: i64
+    ic_channel_id: i64
+    ic_epoch: i64
+end
+
+// ── 4. Silicon-Crowned Raw Hardware/Syscall Primitives ──────────────────────
+fn silicon_srota_syscall6(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 uses [Silicon]
+    return syscall(nr, a1, a2, a3, a4, a5, a6)
+end
+
+fn silicon_srota_syscall_path(nr: i64, path: str, a2: i64, a3: i64) -> i64 uses [Silicon]
+    return syscall(nr, path, a2, a3, 0, 0, 0)
+end
+
+fn silicon_srota_word_read(addr: i64, off: i64) -> i64 uses [Silicon]
+    return mem_word_read(addr, off)
+end
+
+fn silicon_srota_word_write(addr: i64, off: i64, val: i64) -> i64 uses [Silicon]
+    mem_word_write(addr, off, val)
+    return 0
+end
+
+fn silicon_srota_byte_read(addr: i64, off: i64) -> i64 uses [Silicon]
+    return mem_byte_read(addr, off) & 255
+end
+
+fn silicon_srota_byte_write(addr: i64, off: i64, val: i64) -> i64 uses [Silicon]
+    mem_byte_write(addr, off, val & 255)
+    return 0
+end
+
+fn silicon_srota_u16_write(addr: i64, off: i64, val: i64) -> i64 uses [Silicon]
+    mem_byte_write(addr, off, val & 255)
+    mem_byte_write(addr, off + 1, (val >> 8) & 255)
+    return 0
+end
+
+fn silicon_srota_u32_read(addr: i64, off: i64) -> i64 uses [Silicon]
+    b0 = mem_byte_read(addr, off) & 255
+    b1 = mem_byte_read(addr, off + 1) & 255
+    b2 = mem_byte_read(addr, off + 2) & 255
+    b3 = mem_byte_read(addr, off + 3) & 255
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+fn silicon_srota_u32_write(addr: i64, off: i64, val: i64) -> i64 uses [Silicon]
+    mem_byte_write(addr, off, val & 255)
+    mem_byte_write(addr, off + 1, (val >> 8) & 255)
+    mem_byte_write(addr, off + 2, (val >> 16) & 255)
+    mem_byte_write(addr, off + 3, (val >> 24) & 255)
+    return 0
+end
+
+fn silicon_srota_fence() -> i64 uses [Silicon]
+    cpu_fence()
+    return 0
+end
+
+fn silicon_srota_lock(lk: i64) -> i64 uses [Silicon]
+    atomic_lock(lk)
+    return 0
+end
+
+fn silicon_srota_unlock(lk: i64) -> i64 uses [Silicon]
+    atomic_unlock(lk)
+    return 0
+end
+
+// ── 5. Pure Validators: Page Align, Path Traversal, Hostname, W^X ───────────
+fn _srota_page_align(n: i64) -> i64
+    if n <= 0
+        return 4096
+    end
+    rem = n % 4096
+    if rem == 0
+        return n
+    end
+    return n + (4096 - rem)
+end
+
+fn _srota_has_nul_or_traversal(s: str) -> i64
+    // WHY: Rejects NUL byte injection and any ".." path segment before syscalls.
+    n = len(s)
+    i = 0
+    seg_start = 0
+    while i <= n
+        is_sep = 0
+        if i == n
+            is_sep = 1
+        else
+            b = str_char_at(s, i) & 255
+            if b == 0
+                return 1
+            end
+            if b == 47 or b == 92
+                is_sep = 1
+            end
+        end
+        if is_sep == 1
+            seg_len = i - seg_start
+            if seg_len == 2
+                c0 = str_char_at(s, seg_start) & 255
+                c1 = str_char_at(s, seg_start + 1) & 255
+                if c0 == 46 and c1 == 46
+                    return 1
+                end
+            end
+            seg_start = i + 1
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+fn srota_path_is_safe(path: str) -> i64
+    if len(path) == 0
+        return 0
+    end
+    if _srota_has_nul_or_traversal(path) == 1
+        return 0
+    end
+    n = len(path)
+    i = 0
+    while i < n
+        if (str_char_at(path, i) & 255) == 92
+            return 0
+        end
+        i = i + 1
+    end
+    return 1
+end
+
+fn _srota_strip_trailing_slashes(s: str) -> str
+    n = len(s)
+    if n <= 1
+        return s
+    end
+    end_idx = n
+    while end_idx > 1 and (str_char_at(s, end_idx - 1) & 255) == 47
+        end_idx = end_idx - 1
+    end
+    if end_idx == n
+        return s
+    end
+    return str_sub(s, 0, end_idx)
+end
+
+fn _srota_starts_with(s: str, prefix: str) -> i64
+    ls = len(s)
+    lp = len(prefix)
+    if lp > ls
+        return 0
+    end
+    i = 0
+    while i < lp
+        if (str_char_at(s, i) & 255) != (str_char_at(prefix, i) & 255)
+            return 0
+        end
+        i = i + 1
+    end
+    return 1
+end
+
+fn _srota_valid_host_chars(host: str) -> i64
+    n = len(host)
+    if n == 0 or n > 255
+        return 0
+    end
+    i = 0
+    while i < n
+        b = str_char_at(host, i) & 255
+        // Reject NUL, whitespace, control bytes, path separators, and URI authority chars
+        if b <= 32 or b >= 127 or b == 47 or b == 92 or b == 64 or b == 63 or b == 35
+            return 0
+        end
+        i = i + 1
+    end
+    return 1
+end
+
+fn srota_host_is_valid(host: str) -> i64
+    return _srota_valid_host_chars(host)
+end
+
+fn srota_host_matches(allowed: str, host: str) -> i64
+    if _srota_valid_host_chars(host) == 0 or len(allowed) == 0
+        return 0
+    end
+    if allowed == "*"
+        return 1
+    end
+    if host == allowed
+        return 1
+    end
+    // Wildcard subdomain check: "*.example.com" matches "sub.example.com"
+    la = len(allowed)
+    lh = len(host)
+    if la >= 3 and (str_char_at(allowed, 0) & 255) == 42 and (str_char_at(allowed, 1) & 255) == 46
+        suffix = str_sub(allowed, 1, la)
+        lsuf = len(suffix)
+        if lh > lsuf
+            tail = str_sub(host, lh - lsuf, lh)
+            if tail == suffix
+                return 1
+            end
+        end
+    end
+    return 0
+end
+
+fn srota_wx_is_valid(prot: i64) -> i64
+    // WHY: Hard W^X invariant — simultaneously writable and executable pages
+    // (PROT_WRITE|PROT_EXEC == 6 or RWX == 7) are strictly invalid.
+    if prot < 0 or prot > 7
+        return 0
+    end
+    if (prot & 6) == 6
+        return 0
+    end
+    return 1
+end
+
+// ── 6. Canonical SrotaCap & Legacy Capability Ring Helpers ──────────────────
+fn srota_cap_new_root(pid: i64) -> SrotaCap
+    c = SrotaCap()
+    c.sc_kind = SROTA_KIND_ROOT()
+    c.sc_valid = 1
+    c.sc_rights = SROTA_CAP_ALL()
+    c.sc_epoch = 1
+    c.sc_channel_id = 0
+    c.sc_pid = pid
+    c.sc_scope = "/"
+    return c
+end
+
+fn srota_cap_attenuate(root: SrotaCap, kind: i64, rights_mask: i64, scope: str, channel_id: i64) -> SrotaCap
+    // WHY: Monotonic attenuation — derived capability can never exceed parent rights.
+    c = SrotaCap()
+    c.sc_kind = kind
+    c.sc_valid = 0
+    c.sc_rights = 0
+    c.sc_epoch = 0
+    c.sc_channel_id = 0
+    c.sc_pid = 0
+    c.sc_scope = ""
+    if root == 0 or root.sc_valid != 1
+        return c
+    end
+    att_rights = root.sc_rights & rights_mask
+    if att_rights == 0
+        return c
+    end
+    if kind == SROTA_KIND_FS()
+        if srota_path_is_safe(scope) == 0
+            return c
+        end
+        c.sc_scope = _srota_strip_trailing_slashes(scope)
+    elif kind == SROTA_KIND_NET()
+        if _srota_valid_host_chars(scope) == 0
+            return c
+        end
+        c.sc_scope = scope
+    elif kind == SROTA_KIND_IPC()
+        if channel_id <= 0
+            return c
+        end
+        c.sc_channel_id = channel_id
+    end
+    c.sc_valid = 1
+    c.sc_rights = att_rights
+    c.sc_epoch = root.sc_epoch
+    c.sc_pid = root.sc_pid
+    return c
+end
+
+fn srota_cap_revoke(cap: SrotaCap) -> i64
+    if cap == 0
+        return 0
+    end
+    cap.sc_valid = 0
+    cap.sc_rights = 0
+    cap.sc_epoch = cap.sc_epoch + 1
+    return 1
+end
+
+fn srota_cap_is_valid(cap: SrotaCap, required_rights: i64) -> i64
+    if cap == 0 or cap.sc_valid != 1
+        return 0
+    end
+    if (cap.sc_rights & required_rights) != required_rights
+        return 0
+    end
+    return 1
+end
+
+fn srota_init_root_cap() -> RootCap uses [Silicon]
+    cap = RootCap()
+    cap.rc_valid = 1
+    cap.rc_cap_mask = SROTA_CAP_ALL()
+    cap.rc_epoch = 1
+    cap.rc_pid = silicon_srota_syscall6(39, 0, 0, 0, 0, 0, 0)
+    return cap
+end
+
+fn srota_cap_revoke_root(root: RootCap) -> i64
+    if root == 0
+        return 0
+    end
+    root.rc_valid = 0
+    root.rc_cap_mask = 0
+    root.rc_epoch = root.rc_epoch + 1
+    return 1
+end
+
+fn srota_cap_attenuate_fs(root: RootCap, allowed_prefix: str) -> FsCap
+    fc = FsCap()
+    fc.fc_valid = 0
+    fc.fc_rights = 0
+    fc.fc_prefix = ""
+    fc.fc_epoch = 0
+    if root == 0 or root.rc_valid != 1
+        return fc
+    end
+    if (root.rc_cap_mask & SROTA_CAP_FS()) == 0
+        return fc
+    end
+    if len(allowed_prefix) == 0 or _srota_has_nul_or_traversal(allowed_prefix) == 1
+        return fc
+    end
+    fc.fc_valid = 1
+    fc.fc_rights = SROTA_CAP_FS()
+    fc.fc_prefix = _srota_strip_trailing_slashes(allowed_prefix)
+    fc.fc_epoch = root.rc_epoch
+    return fc
+end
+
+fn srota_cap_attenuate_net(root: RootCap, allowed_host: str) -> NetCap
+    nc = NetCap()
+    nc.nc_valid = 0
+    nc.nc_rights = 0
+    nc.nc_host = ""
+    nc.nc_epoch = 0
+    if root == 0 or root.rc_valid != 1
+        return nc
+    end
+    if (root.rc_cap_mask & SROTA_CAP_NET()) == 0
+        return nc
+    end
+    if _srota_valid_host_chars(allowed_host) == 0
+        return nc
+    end
+    nc.nc_valid = 1
+    nc.nc_rights = SROTA_CAP_NET()
+    nc.nc_host = allowed_host
+    nc.nc_epoch = root.rc_epoch
+    return nc
+end
+
+fn srota_cap_attenuate_ipc(root: RootCap, channel_id: i64, rights: i64) -> IpcCap
+    ic = IpcCap()
+    ic.ic_valid = 0
+    ic.ic_rights = 0
+    ic.ic_channel_id = 0
+    ic.ic_epoch = 0
+    if root == 0 or root.rc_valid != 1 or channel_id <= 0
+        return ic
+    end
+    if (root.rc_cap_mask & SROTA_CAP_IPC()) == 0
+        return ic
+    end
+    ic.ic_valid = 1
+    ic.ic_rights = rights & SROTA_CAP_IPC()
+    ic.ic_channel_id = channel_id
+    ic.ic_epoch = root.rc_epoch
+    return ic
+end
+
+fn srota_fs_check(cap: FsCap, path: str) -> i64
+    // WHY: Enforces strict prefix confinement and blocks NUL injection or ".."
+    // traversal segments before any syscall ever observes `path`.
+    if cap == 0 or cap.fc_valid != 1
+        return 0
+    end
+    if len(path) == 0 or len(cap.fc_prefix) == 0
+        return 0
+    end
+    if srota_path_is_safe(path) == 0
+        return 0
+    end
+    pref = _srota_strip_trailing_slashes(cap.fc_prefix)
+    if pref == "/"
+        if (str_char_at(path, 0) & 255) == 47
+            return 1
+        end
+        return 0
+    end
+    if path == pref
+        return 1
+    end
+    n = len(path)
+    lp = len(pref)
+    if n > lp and _srota_starts_with(path, pref) == 1
+        if (str_char_at(path, lp) & 255) == 47
+            return 1
+        end
+    end
+    return 0
+end
+
+fn srota_net_check(cap: NetCap, host: str) -> i64
+    if cap == 0 or cap.nc_valid != 1
+        return 0
+    end
+    return srota_host_matches(cap.nc_host, host)
+end
+
+fn srota_ipc_check(cap: IpcCap, channel_id: i64, required_rights: i64) -> i64
+    if cap == 0 or cap.ic_valid != 1
+        return 0
+    end
+    if cap.ic_channel_id != channel_id
+        return 0
+    end
+    if (cap.ic_rights & required_rights) != required_rights
+        return 0
+    end
+    return 1
+end
+
+// ── 7. Canonical Ring Descriptor Helpers ─────────────────────────────────────
+fn srota_sqe_make(op: i64, flags: i64, fd: i64, addr: i64, nbytes: i64, off: i64, tag: i64) -> SrotaSqe
+    sqe = SrotaSqe()
+    sqe.ss_op = op
+    sqe.ss_flags = flags
+    sqe.ss_fd = fd
+    sqe.ss_addr = addr
+    sqe.ss_len = nbytes
+    sqe.ss_off = off
+    sqe.ss_tag = tag
+    return sqe
+end
+
+fn srota_cqe_make(tag: i64, res: i64, flags: i64) -> SrotaCqe
+    cqe = SrotaCqe()
+    cqe.sq_tag = tag
+    cqe.sq_res = res
+    cqe.sq_flags = flags
+    return cqe
+end
+
+fn srota_ring_new(os_id: i64, arch_id: i64, entries: i64) -> SrotaRing
+    ent = entries
+    if ent < 4
+        ent = 16
+    end
+    r = SrotaRing()
+    r.sr_os_id = os_id
+    r.sr_arch_id = arch_id
+    r.sr_fd = -1
+    r.sr_entries = ent
+    r.sr_sq_head = 0
+    r.sr_sq_tail = 0
+    r.sr_cq_head = 0
+    r.sr_cq_tail = 0
+    r.sr_sq_ptr = 0
+    r.sr_cq_ptr = 0
+    r.sr_sqes_ptr = 0
+    r.sr_is_kernel = 0
+    r.sr_sqes = list()
+    r.sr_cqes = list()
+    return r
+end
+
+fn srota_ring_push_sqe(ring: SrotaRing, sqe: SrotaSqe) -> i64
+    if ring == 0
+        return -1
+    end
+    if (ring.sr_sq_tail - ring.sr_sq_head) >= ring.sr_entries
+        return 0
+    end
+    push(ring.sr_sqes, sqe)
+    ring.sr_sq_tail = ring.sr_sq_tail + 1
+    return 1
+end
+
+fn srota_ring_pop_cqe(ring: SrotaRing) -> SrotaCqe
+    if ring == 0 or len(ring.sr_cqes) == 0
+        empty = SrotaCqe()
+        empty.sq_tag = -1
+        empty.sq_res = 0
+        empty.sq_flags = 0
+        return empty
+    end
+    cqe = ring.sr_cqes[0]
+    next_cqes = list()
+    i = 1
+    n = len(ring.sr_cqes)
+    while i < n
+        push(next_cqes, ring.sr_cqes[i])
+        i = i + 1
+    end
+    ring.sr_cqes = next_cqes
+    ring.sr_cq_head = ring.sr_cq_head + 1
+    return cqe
+end
+
+// ── 8. W^X-Enforced Virtual Memory HAL ──────────────────────────────────────
+fn srota_vmem_reserve(bytes: i64) -> i64 uses [Silicon]
+    if bytes <= 0
+        return -1
+    end
+    aligned = _srota_page_align(bytes)
+    // PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANONYMOUS = 34
+    addr = silicon_srota_syscall6(9, 0, aligned, 3, 34, -1, 0)
+    if addr <= 0
+        return -1
+    end
+    return addr
+end
+
+fn srota_vmem_protect(addr: i64, bytes: i64, prot: i64) -> i64 uses [Silicon]
+    if addr <= 0 or bytes <= 0 or srota_wx_is_valid(prot) == 0
+        return -1
+    end
+    aligned = _srota_page_align(bytes)
+    // SYS_mprotect = 10
+    return silicon_srota_syscall6(10, addr, aligned, prot, 0, 0, 0)
+end
+
+fn srota_vmem_release(addr: i64, bytes: i64) -> i64 uses [Silicon]
+    if addr <= 0 or bytes <= 0
+        return -1
+    end
+    aligned = _srota_page_align(bytes)
+    // SYS_munmap = 11
+    return silicon_srota_syscall6(11, addr, aligned, 0, 0, 0, 0)
+end
+
+fn srota_vmem_advise_free(addr: i64, bytes: i64) -> i64 uses [Silicon]
+    if addr <= 0 or bytes <= 0
+        return -1
+    end
+    aligned = _srota_page_align(bytes)
+    // SYS_madvise = 28, MADV_DONTNEED = 4
+    return silicon_srota_syscall6(28, addr, aligned, 4, 0, 0, 0)
+end
+
+// ── 9. Monotonic Clock, Entropy & Ring-3 Safe HW DIT Query ──────────────────
+fn _srota_clock_ns(clk_id: i64) -> i64 uses [Clock, Silicon]
+    ts = silicon_srota_syscall6(9, 0, 4096, 3, 34, -1, 0)
+    if ts <= 0
+        return 0
+    end
+    silicon_srota_word_write(ts, 0, 0)
+    silicon_srota_word_write(ts, 8, 0)
+    // SYS_clock_gettime = 228
+    rc = silicon_srota_syscall6(228, clk_id, ts, 0, 0, 0, 0)
+    sec = silicon_srota_word_read(ts, 0)
+    nsec = silicon_srota_word_read(ts, 8)
+    silicon_srota_syscall6(11, ts, 4096, 0, 0, 0, 0)
+    if rc < 0
+        return 0
+    end
+    return (sec * 1000000000) + nsec
+end
+
+fn srota_mono_ns() -> i64 uses [Clock, Silicon]
+    return _srota_clock_ns(1)
+end
+
+fn srota_realtime_ns() -> i64 uses [Clock, Silicon]
+    return _srota_clock_ns(0)
+end
+
+fn srota_entropy_fill(buf_ptr: i64, nbytes: i64) -> i64 uses [Silicon]
+    // WHY: Uses kernel CSPRNG SYS_getrandom (318) with EINTR (-4) retry so
+    // callers get cryptographic entropy without touching /dev/urandom paths.
+    if buf_ptr <= 0 or nbytes <= 0
+        return -1
+    end
+    filled = 0
+    while filled < nbytes
+        rc = silicon_srota_syscall6(318, buf_ptr + filled, nbytes - filled, 0, 0, 0, 0)
+        if rc == -4
+            continue
+        end
+        if rc <= 0
+            return -1
+        end
+        filled = filled + rc
+    end
+    return filled
+end
+
+fn srota_enable_hw_dit() -> i64 uses [Silicon]
+    // WHY: Queries kernel speculation/timing-mitigation state via Ring-3 safe
+    // SYS_prctl (157, PR_GET_SPECULATION_CTRL=52, PR_SPEC_STORE_BYPASS=0).
+    // Never issues privileged WRMSR (x86) or pre-v8.4 unsupported MSR DIT.
+    rc = silicon_srota_syscall6(157, 52, 0, 0, 0, 0, 0)
+    if rc < 0
+        return 0
+    end
+    return rc & 15
+end
+
+// ── 10. Zero-Copy Shared-Memory SPSC SrotaChannel (MAP_SHARED|MAP_ANONYMOUS) ─
+// 64-byte Cacheline-Aligned Header Layout:
+//   +0 : write_seq (u64 monotonic producer cursor)
+//   +8 : read_seq  (u64 monotonic consumer cursor)
+//   +16: capacity  (u64 slot count)
+//   +24: cap_bytes (u64 ring data payload bytes)
+//   +32: total_map_bytes (u64 mmap length for munmap)
+//   +40: closed    (0=open, 1=closed)
+//   +48: lock_word (atomic spinlock)
+//   +56: magic     (0x53524F54 = "SROT")
+fn srota_channel_new(cap_bytes: i64) -> i64 uses [Silicon]
+    cb = cap_bytes
+    if cb < 64
+        cb = 64
+    end
+    rem = cb % 8
+    if rem != 0
+        cb = cb + (8 - rem)
+    end
+    slots = cb / 8
+    total_pg = _srota_page_align(64 + cb)
+    // PROT_READ|PROT_WRITE = 3, MAP_SHARED|MAP_ANONYMOUS = 33
+    ch = silicon_srota_syscall6(9, 0, total_pg, 3, 33, -1, 0)
+    if ch <= 0
+        return 0
+    end
+    silicon_srota_word_write(ch, 0, 0)
+    silicon_srota_word_write(ch, 8, 0)
+    silicon_srota_word_write(ch, 16, slots)
+    silicon_srota_word_write(ch, 24, cb)
+    silicon_srota_word_write(ch, 32, total_pg)
+    silicon_srota_word_write(ch, 40, 0)
+    silicon_srota_word_write(ch, 48, 0)
+    silicon_srota_word_write(ch, 56, SROTA_CHAN_MAGIC())
+    silicon_srota_fence()
+    return ch
+end
+
+fn srota_channel_send_u64(ch: i64, val: i64) -> i64 uses [Silicon]
+    if ch <= 0 or silicon_srota_word_read(ch, 56) != SROTA_CHAN_MAGIC()
+        return -1
+    end
+    lk = ch + 48
+    silicon_srota_lock(lk)
+    silicon_srota_fence()
+    if silicon_srota_word_read(ch, 40) != 0
+        silicon_srota_fence()
+        silicon_srota_unlock(lk)
+        return -1
+    end
+    w = silicon_srota_word_read(ch, 0)
+    r = silicon_srota_word_read(ch, 8)
+    cap = silicon_srota_word_read(ch, 16)
+    if (w - r) >= cap
+        silicon_srota_fence()
+        silicon_srota_unlock(lk)
+        return 0
+    end
+    slot = w % cap
+    silicon_srota_word_write(ch, 64 + (slot * 8), val)
+    silicon_srota_fence()
+    silicon_srota_word_write(ch, 0, w + 1)
+    silicon_srota_fence()
+    silicon_srota_unlock(lk)
+    return 1
+end
+
+fn srota_channel_recv_u64(ch: i64) -> i64 uses [Silicon]
+    if ch <= 0 or silicon_srota_word_read(ch, 56) != SROTA_CHAN_MAGIC()
+        return 0
+    end
+    lk = ch + 48
+    silicon_srota_lock(lk)
+    silicon_srota_fence()
+    w = silicon_srota_word_read(ch, 0)
+    r = silicon_srota_word_read(ch, 8)
+    if w <= r
+        silicon_srota_fence()
+        silicon_srota_unlock(lk)
+        return 0
+    end
+    cap = silicon_srota_word_read(ch, 16)
+    slot = r % cap
+    val = silicon_srota_word_read(ch, 64 + (slot * 8))
+    silicon_srota_fence()
+    silicon_srota_word_write(ch, 8, r + 1)
+    silicon_srota_fence()
+    silicon_srota_unlock(lk)
+    return val
+end
+
+fn srota_channel_try_recv_u64(ch: i64, out_box: list) -> i64 uses [Silicon]
+    if ch <= 0 or silicon_srota_word_read(ch, 56) != SROTA_CHAN_MAGIC()
+        return -1
+    end
+    lk = ch + 48
+    silicon_srota_lock(lk)
+    silicon_srota_fence()
+    w = silicon_srota_word_read(ch, 0)
+    r = silicon_srota_word_read(ch, 8)
+    closed = silicon_srota_word_read(ch, 40)
+    if w <= r
+        silicon_srota_fence()
+        silicon_srota_unlock(lk)
+        if closed != 0
+            return -1
+        end
+        return 0
+    end
+    cap = silicon_srota_word_read(ch, 16)
+    slot = r % cap
+    val = silicon_srota_word_read(ch, 64 + (slot * 8))
+    silicon_srota_fence()
+    silicon_srota_word_write(ch, 8, r + 1)
+    silicon_srota_fence()
+    silicon_srota_unlock(lk)
+    if len(out_box) > 0
+        list_set(out_box, 0, val)
+    else
+        push(out_box, val)
+    end
+    return 1
+end
+
+fn srota_channel_len(ch: i64) -> i64 uses [Silicon]
+    if ch <= 0 or silicon_srota_word_read(ch, 56) != SROTA_CHAN_MAGIC()
+        return 0
+    end
+    silicon_srota_fence()
+    w = silicon_srota_word_read(ch, 0)
+    r = silicon_srota_word_read(ch, 8)
+    if w <= r
+        return 0
+    end
+    return w - r
+end
+
+fn srota_channel_cap(ch: i64) -> i64 uses [Silicon]
+    if ch <= 0 or silicon_srota_word_read(ch, 56) != SROTA_CHAN_MAGIC()
+        return 0
+    end
+    return silicon_srota_word_read(ch, 16)
+end
+
+fn srota_channel_close(ch: i64) -> i64 uses [Silicon]
+    if ch <= 0 or silicon_srota_word_read(ch, 56) != SROTA_CHAN_MAGIC()
+        return -1
+    end
+    lk = ch + 48
+    silicon_srota_lock(lk)
+    silicon_srota_fence()
+    silicon_srota_word_write(ch, 40, 1)
+    silicon_srota_fence()
+    silicon_srota_unlock(lk)
+    return 1
+end
+
+fn srota_channel_free(ch: i64) -> i64 uses [Silicon]
+    if ch <= 0 or silicon_srota_word_read(ch, 56) != SROTA_CHAN_MAGIC()
+        return -1
+    end
+    total_pg = silicon_srota_word_read(ch, 32)
+    silicon_srota_word_write(ch, 56, 0)
+    if total_pg <= 0
+        return -1
+    end
+    return silicon_srota_syscall6(11, ch, total_pg, 0, 0, 0, 0)
+end
+
+fn srota_spsc_open(cap_bytes: i64) -> SrotaChannel uses [Silicon]
+    ch = SrotaChannel()
+    ptr = srota_channel_new(cap_bytes)
+    ch.sch_ptr = ptr
+    if ptr > 0
+        ch.sch_cap_slots = silicon_srota_word_read(ptr, 16)
+        ch.sch_cap_bytes = silicon_srota_word_read(ptr, 24)
+        ch.sch_total_bytes = silicon_srota_word_read(ptr, 32)
+    else
+        ch.sch_cap_slots = 0
+        ch.sch_cap_bytes = 0
+        ch.sch_total_bytes = 0
+    end
+    return ch
+end
+
+fn srota_spsc_send(ch: SrotaChannel, val: i64) -> i64 uses [Silicon]
+    if ch == 0 or ch.sch_ptr <= 0
+        return -1
+    end
+    return srota_channel_send_u64(ch.sch_ptr, val)
+end
+
+fn srota_spsc_recv(ch: SrotaChannel) -> i64 uses [Silicon]
+    if ch == 0 or ch.sch_ptr <= 0
+        return 0
+    end
+    return srota_channel_recv_u64(ch.sch_ptr)
+end
+
+fn srota_spsc_close(ch: SrotaChannel) -> i64 uses [Silicon]
+    if ch == 0 or ch.sch_ptr <= 0
+        return -1
+    end
+    return srota_channel_close(ch.sch_ptr)
+end
+
+fn srota_spsc_free(ch: SrotaChannel) -> i64 uses [Silicon]
+    if ch == 0 or ch.sch_ptr <= 0
+        return -1
+    end
+    rc = srota_channel_free(ch.sch_ptr)
+    ch.sch_ptr = 0
+    return rc
+end
+
+// ── 11. Capability-Gated OS Dispatch Helpers (Ops 22..30) ───────────────────
+fn srota_fs_open_ro(cap: FsCap, path: str) -> i64 uses [Fs, Silicon]
+    if srota_fs_check(cap, path) == 0
+        return -1
+    end
+    // SYS_open = 2, O_RDONLY = 0
+    return silicon_srota_syscall_path(2, path, 0, 0)
+end
+
+fn srota_fs_stat_size(cap: FsCap, path: str) -> i64 uses [Fs, Silicon]
+    fd = srota_fs_open_ro(cap, path)
+    if fd < 0
+        return -1
+    end
+    // SYS_lseek = 8, SEEK_END = 2
+    sz = silicon_srota_syscall6(8, fd, 0, 2, 0, 0, 0)
+    silicon_srota_syscall6(3, fd, 0, 0, 0, 0, 0)
+    return sz
+end
+
+fn srota_fs_read_fd(fd: i64, buf_ptr: i64, count: i64) -> i64 uses [Fs, Silicon]
+    if fd < 0 or buf_ptr <= 0 or count <= 0
+        return -1
+    end
+    return silicon_srota_syscall6(0, fd, buf_ptr, count, 0, 0, 0)
+end
+
+fn srota_fs_close_fd(fd: i64) -> i64 uses [Fs, Silicon]
+    if fd < 0
+        return -1
+    end
+    return silicon_srota_syscall6(3, fd, 0, 0, 0, 0, 0)
+end
+
+fn srota_net_tcp_socket_checked(cap: NetCap, host: str) -> i64 uses [Net, Silicon]
+    if srota_net_check(cap, host) == 0
+        return -1
+    end
+    // SYS_socket = 41, AF_INET = 2, SOCK_STREAM = 1
+    return silicon_srota_syscall6(41, 2, 1, 0, 0, 0, 0)
+end
+
+fn srota_net_close_fd(fd: i64) -> i64 uses [Net, Silicon]
+    if fd < 0
+        return -1
+    end
+    return silicon_srota_syscall6(3, fd, 0, 0, 0, 0, 0)
+end
+
+fn srota_proc_pid() -> i64 uses [Silicon]
+    return silicon_srota_syscall6(39, 0, 0, 0, 0, 0, 0)
+end
+
+fn srota_proc_tid() -> i64 uses [Silicon]
+    return silicon_srota_syscall6(186, 0, 0, 0, 0, 0, 0)
+end
+
+fn srota_proc_yield() -> i64 uses [Silicon]
+    // SYS_sched_yield = 24
+    return silicon_srota_syscall6(24, 0, 0, 0, 0, 0, 0)
+end

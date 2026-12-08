@@ -88,6 +88,13 @@ fn const_fold_prune_phi_incoming target_bb source_lbl
                 pi = pi + 1
             inst.operands = new_operands
             inst.extra_list = new_bbs
+            // Restore def-use edges for operands still present on other incoming edges
+            // because ssa_value_add_use/remove_use use set semantics.
+            ki = 0
+            while ki < len(new_operands)
+                ssa_value_add_use(get(new_operands, ki), inst)
+                ki = ki + 1
+            end
         ii = ii + 1
     return 1
 
@@ -113,7 +120,7 @@ fn pass_const_fold_run fn_obj
             if (ssa_is_binary_arithmetic(inst.op) == 1 or ssa_is_bitwise(inst.op) == 1) and len(inst.operands) == 2
                 op0 = get(inst.operands, 0)
                 op1 = get(inst.operands, 1)
-                if op0.kind == VAL_KIND_CONST and op1.kind == VAL_KIND_CONST
+                if op0.val_kind == VAL_KIND_CONST and op1.val_kind == VAL_KIND_CONST
                     // Check division / modulo by zero
                     if not ((inst.op == OP_DIV or inst.op == OP_MOD) and op1.const_val == 0)
                         c_res = const_fold_eval_binary(inst.op, op0.const_val, op1.const_val)
@@ -129,7 +136,7 @@ fn pass_const_fold_run fn_obj
             // Case B: Unary negation on constant operand
             if folded == 0 and inst.op == OP_NEG and len(inst.operands) == 1
                 op0 = get(inst.operands, 0)
-                if op0.kind == VAL_KIND_CONST
+                if op0.val_kind == VAL_KIND_CONST
                     c_res = 0 - op0.const_val
                     const_val = ssa_value_new_const(c_res, inst.result.vtype)
                     ssa_value_replace_all_uses_with(inst.result, const_val)
@@ -143,7 +150,7 @@ fn pass_const_fold_run fn_obj
             if folded == 0 and inst.op == OP_CMP and len(inst.operands) == 2
                 op0 = get(inst.operands, 0)
                 op1 = get(inst.operands, 1)
-                if op0.kind == VAL_KIND_CONST and op1.kind == VAL_KIND_CONST
+                if op0.val_kind == VAL_KIND_CONST and op1.val_kind == VAL_KIND_CONST
                     c_res = const_fold_eval_cmp(inst.extra_int, op0.const_val, op1.const_val)
                     const_val = ssa_value_new_const(c_res, inst.result.vtype)
                     ssa_value_replace_all_uses_with(inst.result, const_val)
@@ -156,7 +163,7 @@ fn pass_const_fold_run fn_obj
             // Case D: Conditional branch with constant condition
             if folded == 0 and inst.op == OP_BR and len(inst.operands) == 1
                 cond_val = get(inst.operands, 0)
-                if cond_val.kind == VAL_KIND_CONST and len(inst.extra_list) >= 2
+                if cond_val.val_kind == VAL_KIND_CONST and len(inst.extra_list) >= 2
                     true_lbl = get(inst.extra_list, 0)
                     false_lbl = get(inst.extra_list, 1)
 
@@ -167,8 +174,10 @@ fn pass_const_fold_run fn_obj
                         inst.extra_list = ssa_instr_empty_list()
                         ssa_value_remove_use(cond_val, inst)
 
-                        false_bb = ir_function_find_block(fn_obj, false_lbl)
-                        const_fold_prune_phi_incoming(false_bb, bb.label)
+                        if true_lbl != false_lbl
+                            false_bb = ir_function_find_block(fn_obj, false_lbl)
+                            const_fold_prune_phi_incoming(false_bb, bb.label)
+                        end
                     else
                         inst.op = OP_JMP
                         inst.extra_str = false_lbl
@@ -176,11 +185,16 @@ fn pass_const_fold_run fn_obj
                         inst.extra_list = ssa_instr_empty_list()
                         ssa_value_remove_use(cond_val, inst)
 
-                        true_bb = ir_function_find_block(fn_obj, true_lbl)
-                        const_fold_prune_phi_incoming(true_bb, bb.label)
+                        if true_lbl != false_lbl
+                            true_bb = ir_function_find_block(fn_obj, true_lbl)
+                            const_fold_prune_phi_incoming(true_bb, bb.label)
+                        end
 
                     folded = 1
                     folds_count = folds_count + 1
+                    if true_lbl != false_lbl
+                        cfg_rebuild_edges(fn_obj)
+                    end
 
             ii = ii + 1
         end

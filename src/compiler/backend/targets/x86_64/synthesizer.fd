@@ -13,6 +13,11 @@ include "src/compiler/backend/targets/x86_64/codegen_loops.fd"
 include "src/compiler/backend/targets/x86_64/codegen_stmt.fd"
 include "src/compiler/backend/targets/x86_64/silicon_encoder.fd"
 
+global G_X86_LAST_SSA_LOG = ""
+
+fn x86_synth_get_last_ssa_log
+    return G_X86_LAST_SSA_LOG
+
 //── Function Definition Synthesizer ───────────────────────────────────────────
 
 fn x86_synth_compile_fn_def s toks pos_box
@@ -907,6 +912,7 @@ fn x86_synth_compile_fn_def s toks pos_box
 //── 8. Master Program Synthesizer Entry Point ──────────────────────────────────
 
 fn x86_synth_compile_program_opt_internal tokens opt_const_names opt_const_vals reg_names reg_regs ssa_lower_res
+    G_X86_LAST_SSA_LOG = ""
     say "    [x86_synth] Initializing synthesizer..."
     s = x86_synth_new()
     s.synth_ssa_lower_res = ssa_lower_res
@@ -1453,7 +1459,8 @@ fn x86_synth_attach_ssa_lower_res s ssa_lower_res
             end
         end
         if g_x86_ssa_codegen == 1
-            say "    [x86_synth] --ssa-codegen active: replaced " + str(s.synth_ssa_replaced_cnt) + "/" + str(ssa_lower_res.slr_fn_names.len()) + " functions directly from SSA CFG (" + str(s.synth_ssa_replaced_bytes) + " bytes native IR, " + str(ssa_lower_res.slr_total_insts) + " IR insts, " + str(attached_cnt) + " auxiliary, 0 duplicates)"
+            G_X86_LAST_SSA_LOG = "    [x86_synth] --ssa-codegen active: replaced " + str(s.synth_ssa_replaced_cnt) + "/" + str(ssa_lower_res.slr_fn_names.len()) + " functions directly from SSA CFG (" + str(s.synth_ssa_replaced_bytes) + " bytes native IR, " + str(ssa_lower_res.slr_total_insts) + " IR insts, " + str(attached_cnt) + " auxiliary, 0 duplicates)"
+            say G_X86_LAST_SSA_LOG
         end
     end
     return 0

@@ -1,0 +1,157 @@
+//============================================================================
+// Fondi 0.0.01 — Srota Ring-0 Bare-Metal Unikernel PAL (Multiboot2/UEFI/OpenSBI)
+// Module: src/srota/pal_bare.fd
+//============================================================================
+// WHY: Provides Ring-0 / Supervisor-Mode bare-metal Platform Abstraction Layer
+// descriptors across Multiboot2 (x86_64), UEFI (x86_64/ARM64), and OpenSBI
+// (RISC-V 64) unikernels, including Ring-0 `IA32_UARCH_MISC_CTL` DOITM /
+// ARM64 `DIT` MSR descriptors and physical-page region management.
+
+import "src/srota/srota_abi.fd"
+
+// ── 1. Bare-Metal Boot & Firmware Constants ──────────────────────────────────
+fn SROTA_BARE_MULTIBOOT2() -> i64 return 1 end
+fn SROTA_BARE_UEFI() -> i64       return 2 end
+fn SROTA_BARE_OPENSBI() -> i64    return 3 end
+
+fn SROTA_MB2_MAGIC() -> i64       return 919036553 end  // 0x36D76289
+fn SROTA_COM1_IOPORT() -> i64     return 1016 end       // 0x3F8
+fn SROTA_RV_UART0_BASE() -> i64   return 268435456 end  // 0x10000000
+fn SROTA_ARM_PL011_BASE() -> i64  return 150994944 end  // 0x09000000
+
+// Ring-0 Hardware Timing-Mitigation MSR / System Register Descriptors:
+//   x86_64 IA32_UARCH_MISC_CTL = 0x1B01 (6913), DOITM = bit 0 (1)
+//   x86_64 IA32_SPEC_CTRL       = 0x0048 (72),   IBRS = 1, STIBP = 2, SSBD = 4
+//   ARM64  PSTATE.DIT           = bit 24 (16777216)
+fn SROTA_MSR_IA32_UARCH_MISC_CTL() -> i64 return 6913     end
+fn SROTA_MSR_DOITM_BIT() -> i64           return 1        end
+fn SROTA_MSR_IA32_SPEC_CTRL() -> i64      return 72       end
+fn SROTA_MSR_SPEC_SSBD_BIT() -> i64       return 4        end
+fn SROTA_ARM64_PSTATE_DIT_BIT() -> i64    return 16777216 end
+
+// OpenSBI v2.0 EID Constants
+fn SROTA_SBI_EID_BASE() -> i64            return 16         end
+fn SROTA_SBI_EID_TIME() -> i64            return 1414090053 end
+fn SROTA_SBI_EID_SRST() -> i64            return 1397904212 end
+fn SROTA_SBI_EID_DBCN() -> i64            return 1145193294 end
+
+// ── 2. Bare-Metal Unikernel PAL & Mitigation Descriptors ─────────────────────
+struct BareMitigationDescriptor
+    bmd_arch_id: i64
+    bmd_msr_addr: i64
+    bmd_enable_mask: i64
+    bmd_spec_ctrl_msr: i64
+    bmd_spec_ctrl_mask: i64
+    bmd_ring0_only: i64
+end
+
+struct BareMemRegion
+    bmr_base: i64
+    bmr_limit: i64
+    bmr_cursor: i64
+    bmr_prot: i64
+end
+
+struct BarePalDescriptor
+    bp_os_id: i64
+    bp_arch_id: i64
+    bp_boot_proto: i64
+    bp_console_addr: i64
+    bp_console_is_mmio: i64
+    bp_mitigation: BareMitigationDescriptor
+    bp_ring: SrotaRing
+end
+
+// ── 3. Ring-0 DOITM / DIT MSR Descriptor Builders ────────────────────────────
+fn srota_bare_doitm_msr_addr() -> i64
+    return SROTA_MSR_IA32_UARCH_MISC_CTL()
+end
+
+fn srota_bare_doitm_enable_mask() -> i64
+    return SROTA_MSR_DOITM_BIT()
+end
+
+fn srota_bare_dit_msr_descriptor(arch_id: i64) -> BareMitigationDescriptor
+    // WHY: Encodes the exact Ring-0 MSR / PSTATE constant-time mitigation target
+    // for x86_64 (IA32_UARCH_MISC_CTL.DOITM) or ARM64 (PSTATE.DIT) without
+    // executing privileged WRMSR/MSR instructions outside Ring-0 boot code.
+    d = BareMitigationDescriptor()
+    d.bmd_arch_id = arch_id
+    d.bmd_ring0_only = 1
+    if arch_id == SROTA_ARCH_ARM64()
+        d.bmd_msr_addr = 0
+        d.bmd_enable_mask = SROTA_ARM64_PSTATE_DIT_BIT()
+        d.bmd_spec_ctrl_msr = 0
+        d.bmd_spec_ctrl_mask = 0
+    elif arch_id == SROTA_ARCH_RV64()
+        // RISC-V Zkt (data-independent execution latency) requires no MSR toggle
+        d.bmd_msr_addr = 0
+        d.bmd_enable_mask = 0
+        d.bmd_spec_ctrl_msr = 0
+        d.bmd_spec_ctrl_mask = 0
+    else
+        d.bmd_msr_addr = SROTA_MSR_IA32_UARCH_MISC_CTL()
+        d.bmd_enable_mask = SROTA_MSR_DOITM_BIT()
+        d.bmd_spec_ctrl_msr = SROTA_MSR_IA32_SPEC_CTRL()
+        d.bmd_spec_ctrl_mask = SROTA_MSR_SPEC_SSBD_BIT()
+    end
+    return d
+end
+
+// ── 4. Bare-Metal Unikernel PAL & Physical Memory Region Helpers ─────────────
+fn srota_bare_pal_init(arch_id: i64, boot_proto: i64, ring_entries: i64) -> BarePalDescriptor
+    ent = ring_entries
+    if ent < 4
+        ent = 32
+    end
+    bp = BarePalDescriptor()
+    bp.bp_os_id = SROTA_OS_BARE()
+    bp.bp_arch_id = arch_id
+    bp.bp_boot_proto = boot_proto
+    if arch_id == SROTA_ARCH_RV64()
+        bp.bp_console_addr = SROTA_RV_UART0_BASE()
+        bp.bp_console_is_mmio = 1
+    elif arch_id == SROTA_ARCH_ARM64()
+        bp.bp_console_addr = SROTA_ARM_PL011_BASE()
+        bp.bp_console_is_mmio = 1
+    else
+        bp.bp_console_addr = SROTA_COM1_IOPORT()
+        bp.bp_console_is_mmio = 0
+    end
+    bp.bp_mitigation = srota_bare_dit_msr_descriptor(arch_id)
+    bp.bp_ring = srota_ring_new(SROTA_OS_BARE(), arch_id, ent)
+    return bp
+end
+
+fn srota_bare_mb2_magic_valid(magic: i64) -> i64
+    if (magic & 4294967295) == SROTA_MB2_MAGIC()
+        return 1
+    end
+    return 0
+end
+
+fn srota_bare_region_new(base: i64, size: i64, prot: i64) -> BareMemRegion
+    r = BareMemRegion()
+    r.bmr_base = base
+    r.bmr_limit = base + size
+    r.bmr_cursor = base
+    if srota_wx_is_valid(prot) == 1
+        r.bmr_prot = prot
+    else
+        r.bmr_prot = SROTA_PROT_READ() | SROTA_PROT_WRITE()
+    end
+    return r
+end
+
+fn srota_bare_region_alloc(r: BareMemRegion, bytes: i64) -> i64
+    if r == 0 or bytes <= 0
+        return 0
+    end
+    aligned = _srota_page_align(bytes)
+    if (r.bmr_cursor + aligned) > r.bmr_limit
+        return 0
+    end
+    addr = r.bmr_cursor
+    r.bmr_cursor = r.bmr_cursor + aligned
+    return addr
+end

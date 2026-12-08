@@ -309,13 +309,12 @@
 @fn math_proof_engine_new()
   allocs = [
     "alloc", "malloc", "heap_alloc", "mem_alloc", "sys_alloc", "slab_alloc", "স্ল্যাব_বরাদ্দ",
-    "sys_mmap", "buffer_alloc", "gc_alloc", "_fondi_alloc",
-    "বরাদ্দ", "মেমরি_বরাদ্দ",
-    "list", "map", "list_new", "map_new", "buffer_new", "string_new", "make"
+    "sys_mmap", "buffer_alloc", "buffer_new", "buf_new", "gc_alloc", "_fondi_alloc",
+    "বরাদ্দ", "মেমরি_বরাদ্দ"
   ]
   deallocs = [
     "free", "dealloc", "drop", "mem_free", "sys_free",
-    "sys_munmap", "buffer_free", "release", "close", "destroy", "_fondi_free",
+    "sys_munmap", "buffer_free", "buf_free", "release", "close", "destroy", "_fondi_free",
     "মুক্ত", "মেমরি_মুক্তি"
   ]
   amap = dict()
@@ -408,14 +407,191 @@
     return math_proof_is_allocator(mpe, call_name)
   @end
 
-  @if str_eq(k, "ArrayLit") == 1 || tag == AST_TAG_ARRAY_LIT() || str_eq(k, "Array") == 1
+  return 0
+@end
+
+@fn math_proof_transfer_var_name(st, vname)
+  // WHY: Transfers ownership of an allocated local handle when returned, stored into a struct
+  // field / heap container, or wrapped into a factory return value (ΔLeaked = 0 without a denylist).
+  @if st == 0 || vname == "" return 0 @end
+  existing = math_proof_state_lookup_var(st, vname)
+  @if existing != 0 && existing.mvr_is_allocated == 1
+    existing.mvr_is_allocated = 0
+    st.mps_balance = st.mps_balance - 1
+    st.mps_free_count = st.mps_free_count + 1
+    st.mps_active_count = st.mps_active_count - 1
     return 1
   @end
-  @if str_eq(k, "MapLit") == 1 || tag == AST_TAG_MAP_LIT() || str_eq(k, "Map") == 1
+  return 0
+@end
+
+@fn math_proof_transfer_expr_vars(st, expr, depth)
+  @if st == 0 || expr == 0 || depth > 8 return 0 @end
+  ek = expr.kind
+  etag = expr.tag
+  @if str_eq(ek, "Variable") == 1 || str_eq(ek, "IDENT") == 1 || str_eq(ek, "Identifier") == 1 || etag == AST_TAG_VARIABLE()
+    vn = expr.name
+    @if vn == "" vn = expr.target @end
+    return math_proof_transfer_var_name(st, vn)
+  @end
+  moved = 0
+  @if str_eq(ek, "Call") == 1 || etag == AST_TAG_CALL()
+    // Only struct/type constructor calls (Uppercase) move argument ownership;
+    // regular helper calls like buf_to_str(line_bb) borrow their inputs.
+    cname = expr.name
+    @if cname == "" && expr.func != 0
+      cname = expr.func.name
+    @end
+    is_ctor = 0
+    @if cname != "" && cname.len() > 0
+      c0 = mem_byte_read(cname, 0) & 255
+      @if c0 >= 65 && c0 <= 90
+        is_ctor = 1
+      @end
+    @end
+    @if is_ctor == 1
+      cargs = expr.args
+      @if cargs == 0 cargs = expr.params @end
+      @if cargs != 0
+        ai = 0
+        @while ai < cargs.len()
+          moved = moved + math_proof_transfer_expr_vars(st, cargs[ai], depth + 1)
+          ai = ai + 1
+        @end
+      @end
+    @end
+    return moved
+  @end
+  @if (str_eq(ek, "ArrayLit") == 1 || etag == AST_TAG_ARRAY_LIT() || str_eq(ek, "Array") == 1) && expr.elements != 0
+    ei = 0
+    @while ei < expr.elements.len()
+      moved = moved + math_proof_transfer_expr_vars(st, expr.elements[ei], depth + 1)
+      ei = ei + 1
+    @end
+    return moved
+  @end
+  @if expr.left != 0 moved = moved + math_proof_transfer_expr_vars(st, expr.left, depth + 1) @end
+  @if expr.right != 0 moved = moved + math_proof_transfer_expr_vars(st, expr.right, depth + 1) @end
+  @if expr.expr != 0 moved = moved + math_proof_transfer_expr_vars(st, expr.expr, depth + 1) @end
+  return moved
+@end
+
+@fn math_proof_root_var_name(expr)
+  cur = expr
+  depth = 0
+  @while cur != 0 && depth < 8
+    ek = cur.kind
+    etag = cur.tag
+    @if str_eq(ek, "MemberAccess") == 1 || etag == AST_TAG_MEMBER_ACCESS() || str_eq(ek, "Index") == 1 || etag == AST_TAG_INDEX()
+      nxt = cur.left
+      @if nxt == 0 nxt = cur.target @end
+      cur = nxt
+      depth = depth + 1
+    @else
+      nm = cur.name
+      @if nm == "" nm = cur.target @end
+      @if nm == "" nm = cur.variable @end
+      return nm
+    @end
+  @end
+  return ""
+@end
+
+@fn _mp_var_name(node)
+  @if node == 0 return "" @end
+  k = node.kind
+  tag = node.tag
+  @if str_eq(k, "Variable") == 1 || str_eq(k, "IDENT") == 1 || str_eq(k, "Identifier") == 1 || tag == AST_TAG_VARIABLE()
+    nm = node.name
+    @if nm == "" nm = node.target @end
+    return nm
+  @end
+  return ""
+@end
+
+@fn _mp_is_zero_lit(node)
+  @if node == 0 return 0 @end
+  k = node.kind
+  tag = node.tag
+  @if str_eq(k, "LiteralInt") == 1 || str_eq(k, "IntLit") == 1 || str_eq(k, "Number") == 1 || tag == AST_TAG_LITERAL_INT()
+    @if node.val == 0 return 1 @end
+  @end
+  return 0
+@end
+
+@fn math_proof_extract_null_guard(cond_expr)
+  // Returns [var_name, branch_idx] where branch_idx == 0 means `then` is null-path
+  // and branch_idx == 1 means `else` is null-path; returns ["", -1] otherwise.
+  @if cond_expr == 0 return ["", 0 - 1] @end
+  ek = cond_expr.kind
+  etag = cond_expr.tag
+  @if str_eq(ek, "BinaryOp") == 1 || etag == AST_TAG_BINARY_OP()
+    op = cond_expr.op
+    l = cond_expr.left
+    r = cond_expr.right
+    lnm = _mp_var_name(l)
+    rnm = _mp_var_name(r)
+    lz = _mp_is_zero_lit(l)
+    rz = _mp_is_zero_lit(r)
+    @if lnm != "" && rz == 1
+      @if str_eq(op, "==") == 1 || str_eq(op, "<=") == 1 || str_eq(op, "<") == 1
+        return [lnm, 0]
+      @elif str_eq(op, "!=") == 1 || str_eq(op, ">") == 1
+        return [lnm, 1]
+      @end
+    @elif rnm != "" && lz == 1
+      @if str_eq(op, "==") == 1 || str_eq(op, ">=") == 1 || str_eq(op, ">") == 1
+        return [rnm, 0]
+      @elif str_eq(op, "!=") == 1 || str_eq(op, "<") == 1
+        return [rnm, 1]
+      @end
+    @end
+  @end
+  return ["", 0 - 1]
+@end
+
+@fn math_proof_is_container_sink(cname)
+  @if cname == "push" || cname == "list_push" || cname == "list_set" || cname == "map_set" || cname == "dict_set"
     return 1
   @end
-  @if str_eq(k, "Closure") == 1 || tag == AST_TAG_CLOSURE()
+  return 0
+@end
+
+@fn math_proof_sink_value_start(cname)
+  @if cname == "list_set" || cname == "map_set" || cname == "dict_set"
+    return 2
+  @end
+  @if cname == "push" || cname == "list_push"
     return 1
+  @end
+  return 0
+@end
+
+@fn math_proof_transfer_call_rhs(st, rhs)
+  @if st == 0 || rhs == 0 return 0 @end
+  rk = rhs.kind
+  rtag = rhs.tag
+  @if str_eq(rk, "Call") == 1 || rtag == AST_TAG_CALL()
+    cname = rhs.name
+    @if cname == "" && rhs.func != 0
+      cname = rhs.func.name
+    @end
+    @if math_proof_is_container_sink(cname) == 1
+      sargs = rhs.args
+      @if sargs == 0 sargs = rhs.params @end
+      @if sargs != 0
+        sai = math_proof_sink_value_start(cname)
+        @while sai < sargs.len()
+          math_proof_transfer_expr_vars(st, sargs[sai], 0)
+          sai = sai + 1
+        @end
+      @end
+      return 1
+    @end
+    return math_proof_transfer_expr_vars(st, rhs, 0)
+  @end
+  @if str_eq(rk, "ArrayLit") == 1 || rtag == AST_TAG_ARRAY_LIT() || str_eq(rk, "Array") == 1
+    return math_proof_transfer_expr_vars(st, rhs, 0)
   @end
   return 0
 @end
@@ -643,6 +819,19 @@
     then_id = cfg_create_block(cfg, "if_then", ctx.cbc_scope_depth + 1)
     merge_id = cfg_create_block(cfg, "if_merge", ctx.cbc_scope_depth)
 
+    ng_cond = stmt.condition
+    @if ng_cond == 0 ng_cond = stmt.cond @end
+    ng_info = math_proof_extract_null_guard(ng_cond)
+    ng_vn = ng_info[0]
+    ng_br = ng_info[1]
+    @if ng_vn != "" && ng_br == 0
+      ng_ast = ast_node("NullAllocGuard")
+      ng_ast.name = ng_vn
+      ng_ast.span = stmt.span
+      ng_tblk = cfg.cfg_blocks[then_id]
+      ng_tblk.cbb_stmts = ng_tblk.cbb_stmts.push(ng_ast)
+    @end
+
     branch_targets = [then_id]
     cfg_add_edge(cfg, cond_id, then_id)
 
@@ -698,6 +887,13 @@
 
     @if has_else == 1
       else_id = cfg_create_block(cfg, "if_else", ctx.cbc_scope_depth + 1)
+      @if ng_vn != "" && ng_br == 1
+        ng_ast2 = ast_node("NullAllocGuard")
+        ng_ast2.name = ng_vn
+        ng_ast2.span = stmt.span
+        ng_eblk = cfg.cfg_blocks[else_id]
+        ng_eblk.cbb_stmts = ng_eblk.cbb_stmts.push(ng_ast2)
+      @end
       branch_targets = branch_targets.push(else_id)
       cfg_add_edge(cfg, prev_cond_id, else_id)
 
@@ -961,6 +1157,17 @@
       k = stmt.kind
       tag = stmt.tag
 
+      // Null-allocation guard (`if ptr == 0 ...`): along the proven-NULL branch
+      // no live heap block was obtained, so consume the allocation state cleanly.
+      @if str_eq(k, "NullAllocGuard") == 1
+        ng_v = math_proof_state_lookup_var(st, stmt.name)
+        @if ng_v != 0 && ng_v.mvr_is_allocated == 1
+          ng_v.mvr_is_allocated = 0
+          st.mps_balance = st.mps_balance - 1
+          st.mps_active_count = st.mps_active_count - 1
+        @end
+      @end
+
       // Param declaration
       @if str_eq(k, "ParamDecl") == 1
         pv = math_proof_var_new(stmt.name, 0, 0, stmt.span)
@@ -1004,13 +1211,21 @@
         @end
       @end
 
-      // Case A: Assignment `target = value`
-      @if str_eq(k, "Assign") == 1 || tag == AST_TAG_ASSIGN() || str_eq(k, "AssignOp") == 1 || tag == AST_TAG_ASSIGN_OP()
+      // Case A: Assignment `target = value`, FieldAssign `obj.f = value`, or IndexAssign `arr[i] = value`
+      @if str_eq(k, "Assign") == 1 || tag == AST_TAG_ASSIGN() || str_eq(k, "AssignOp") == 1 || tag == AST_TAG_ASSIGN_OP() || str_eq(k, "FieldAssign") == 1 || str_eq(k, "IndexAssign") == 1
         target = stmt.target
         @if target == "" target = stmt.name @end
         rhs = stmt.value
         @if rhs == 0 rhs = stmt.expr @end
         @if rhs == 0 rhs = stmt.right @end
+
+        // Storing an owned handle into a struct field or indexed slot transfers ownership out of local scope.
+        // Avoid probing non-existent `.obj` field on plain ASTNode (which collides with another struct offset).
+        @if str_eq(k, "FieldAssign") == 1 || str_eq(k, "IndexAssign") == 1 || stmt.index != 0 || (target != "" && (str_contains(target, ".") == 1 || str_contains(target, "[") == 1))
+          math_proof_transfer_expr_vars(st, rhs, 0)
+        @else
+          math_proof_transfer_call_rhs(st, rhs)
+        @end
 
         is_alloc = math_proof_expr_is_alloc(mpe, rhs)
         nested_a = math_proof_count_nested_allocs(mpe, rhs)
@@ -1069,64 +1284,74 @@
           st.mps_active_count = st.mps_active_count + 1
         @end
 
+        // Container sink call transfers ownership of stored element/value arguments (skipping container at arg 0).
+        @if math_proof_is_container_sink(cname) == 1
+          sargs = call_node.args
+          @if sargs == 0 sargs = call_node.params @end
+          @if sargs != 0
+            sai = math_proof_sink_value_start(cname)
+            @while sai < sargs.len()
+              math_proof_transfer_expr_vars(st, sargs[sai], 0)
+              sai = sai + 1
+            @end
+          @end
+        @end
+
         // Check deallocator
         @if math_proof_is_deallocator(mpe, cname) == 1
-          st.mps_balance = st.mps_balance - 1
-          st.mps_free_count = st.mps_free_count + 1
-
           target_arg = ""
           call_args = call_node.args
           @if call_args == 0 call_args = call_node.params @end
           @if call_args != 0 && call_args.len() > 0
             arg0 = call_args[0]
             @if arg0 != 0
-              target_arg = arg0.name
-              @if target_arg == "" target_arg = arg0.target @end
-              @if target_arg == "" target_arg = arg0.variable @end
+              target_arg = math_proof_root_var_name(arg0)
             @end
           @end
 
+          is_param_dtor = 0
+          existing = 0
           @if target_arg != ""
             existing = math_proof_state_lookup_var(st, target_arg)
-            @if existing != 0
-              @if existing.mvr_is_allocated == 0 && existing.mvr_is_param == 0
-                // Double free detected!
-                viol = math_proof_violation_new(ERR_MATH_PROOF_DOUBLE_FREE(), "Double free detected: variable '" + target_arg + "' was already deallocated", stmt.span, -1, "double_free")
-                mpe.mpe_violations = mpe.mpe_violations.push(viol)
+            @if existing != 0 && existing.mvr_is_param == 1 && existing.mvr_is_allocated == 0
+              is_param_dtor = 1
+            @end
+          @end
+
+          @if is_param_dtor == 1
+            st.mps_free_count = st.mps_free_count + 1
+          @else
+            st.mps_balance = st.mps_balance - 1
+            st.mps_free_count = st.mps_free_count + 1
+
+            @if target_arg != ""
+              @if existing != 0
+                @if existing.mvr_is_allocated == 0 && existing.mvr_is_param == 0
+                  // Double free detected!
+                  viol = math_proof_violation_new(ERR_MATH_PROOF_DOUBLE_FREE(), "Double free detected: variable '" + target_arg + "' was already deallocated", stmt.span, -1, "double_free")
+                  mpe.mpe_violations = mpe.mpe_violations.push(viol)
+                @else
+                  existing.mvr_is_allocated = 0
+                  st.mps_active_count = st.mps_active_count - 1
+                @end
               @else
-                existing.mvr_is_allocated = 0
-                st.mps_active_count = st.mps_active_count - 1
-              @end
-            @else
-              // Untracked free detected!
-              @if mpe.mpe_strict_mode == 1
-                viol = math_proof_violation_new(ERR_MATH_PROOF_UNTRACKED_FREE(), "Untracked or illegal free detected on variable '" + target_arg + "' (never allocated in routine)", stmt.span, -1, "untracked_free")
-                mpe.mpe_violations = mpe.mpe_violations.push(viol)
+                // Untracked free detected!
+                @if mpe.mpe_strict_mode == 1
+                  viol = math_proof_violation_new(ERR_MATH_PROOF_UNTRACKED_FREE(), "Untracked or illegal free detected on variable '" + target_arg + "' (never allocated in routine)", stmt.span, -1, "untracked_free")
+                  mpe.mpe_violations = mpe.mpe_violations.push(viol)
+                @end
               @end
             @end
           @end
         @end
       @end
 
-      // Case C: Return ownership move/transfer (`return buf` transfers ownership to caller, `return 0` does not)
+      // Case C: Return ownership move/transfer (`return buf`, `return Foo(buf)`, `return [buf]`, `return malloc(...)`)
       @if str_eq(k, "Return") == 1 || str_eq(k, "ফেরত") == 1 || tag == AST_TAG_RETURN()
         ret_e = stmt.value
         @if ret_e == 0 ret_e = stmt.expr @end
         @if ret_e != 0
-          rk = ret_e.kind
-          @if str_eq(rk, "Variable") == 1 || str_eq(rk, "IDENT") == 1 || str_eq(rk, "Identifier") == 1 || ret_e.tag == AST_TAG_VARIABLE()
-            rname = ret_e.name
-            @if rname == "" rname = ret_e.target @end
-            @if rname != ""
-              existing_r = math_proof_state_lookup_var(st, rname)
-              @if existing_r != 0 && existing_r.mvr_is_allocated == 1
-                existing_r.mvr_is_allocated = 0
-                st.mps_balance = st.mps_balance - 1
-                st.mps_free_count = st.mps_free_count + 1
-                st.mps_active_count = st.mps_active_count - 1
-              @end
-            @end
-          @end
+          math_proof_transfer_expr_vars(st, ret_e, 0)
         @end
       @end
     @end
@@ -1225,6 +1450,14 @@
   return cfg_trace_path_to_target(mpe, cfg, succ_id, target_id, out_st, depth_limit - 1)
 @end
 
+@fn cfg_path_reaches_target(cfg, start_id, target_id, depth_limit)
+  @if start_id == target_id return 1 @end
+  @if depth_limit <= 0 return 0 @end
+  blk = cfg.cfg_blocks[start_id]
+  @if blk.cbb_succs.len() == 0 return 0 @end
+  return cfg_path_reaches_target(cfg, blk.cbb_succs[0], target_id, depth_limit - 1)
+@end
+
 @fn cfg_verify_branch_symmetry(mpe, cfg, bdesc, base_state)
   mpe.mpe_paths_checked = mpe.mpe_paths_checked + 1
   cond_id = bdesc.cbd_cond_id
@@ -1236,22 +1469,24 @@
   cond_blk = cfg.cfg_blocks[cond_id]
   s_cond = cfg_execute_block(mpe, cond_blk, base_state)
 
-  first_target = targets[0]
-  s_first = cfg_trace_path_to_target(mpe, cfg, first_target, merge_id, s_cond, 30)
-  first_delta = s_first.mps_balance - s_cond.mps_balance
-
-  ti = 1
+  has_first = 0
+  first_delta = 0
+  ti = 0
   @while ti < targets.len()
-    mpe.mpe_paths_checked = mpe.mpe_paths_checked + 1
     t_id = targets[ti]
-    s_branch = cfg_trace_path_to_target(mpe, cfg, t_id, merge_id, s_cond, 30)
-    branch_delta = s_branch.mps_balance - s_cond.mps_balance
-
-    @if branch_delta != first_delta
-      msg = "Branch path imbalance: path[" + to_str(ti) + "] delta (" + to_str(branch_delta) + ") != primary path delta (" + to_str(first_delta) + ")"
-      viol = math_proof_violation_new(ERR_MATH_PROOF_BRANCH_IMBALANCE(), msg, cond_blk.cbb_span, branch_delta, "branch_asymmetry")
-      mpe.mpe_violations = mpe.mpe_violations.push(viol)
-      return 0
+    @if cfg_path_reaches_target(cfg, t_id, merge_id, 30) == 1
+      mpe.mpe_paths_checked = mpe.mpe_paths_checked + 1
+      s_branch = cfg_trace_path_to_target(mpe, cfg, t_id, merge_id, s_cond, 30)
+      branch_delta = s_branch.mps_balance - s_cond.mps_balance
+      @if has_first == 0
+        has_first = 1
+        first_delta = branch_delta
+      @elif branch_delta != first_delta
+        msg = "Branch path imbalance: path[" + to_str(ti) + "] delta (" + to_str(branch_delta) + ") != primary path delta (" + to_str(first_delta) + ")"
+        viol = math_proof_violation_new(ERR_MATH_PROOF_BRANCH_IMBALANCE(), msg, cond_blk.cbb_span, branch_delta, "branch_asymmetry")
+        mpe.mpe_violations = mpe.mpe_violations.push(viol)
+        return 0
+      @end
     @end
     ti = ti + 1
   @end
@@ -1441,9 +1676,6 @@
   @if expr == 0 return 0 @end
   tag = expr.tag
   k = expr.kind
-  @if tag == AST_TAG_ARRAY_LIT() || tag == AST_TAG_MAP_LIT() || tag == AST_TAG_CLOSURE() || str_eq(k, "ArrayLit") == 1 || str_eq(k, "Array") == 1 || str_eq(k, "MapLit") == 1 || str_eq(k, "Map") == 1 || str_eq(k, "Closure") == 1
-    return 1
-  @end
   @if tag == AST_TAG_CALL() || str_eq(k, "Call") == 1
     cn = expr.name
     @if cn == "" && expr.func != 0

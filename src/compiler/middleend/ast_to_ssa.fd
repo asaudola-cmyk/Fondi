@@ -889,6 +889,7 @@ fn ast_to_ssa_lower_expr ctx expr
                 el_v = ast_to_ssa_lower_expr(ctx, get(expr.elements, aei))
                 if el_v.vtype == "f64"
                     ctx.ctx_has_float_dict = 1
+                    ctx.ctx_has_unsupported = 1
                 end
                 p_tmp = fn_obj.new_val("i64")
                 p_inst = ir_build_call(ctx.ctx_inst_counter, p_tmp, "_fondi_list_push", [arr_v, el_v])

@@ -43,6 +43,11 @@ fn dce_prune_phi_edges_for_block fn_obj dead_bb
                         pi = pi + 1
                     inst.operands = new_operands
                     inst.extra_list = new_bbs
+                    ri_phi = 0
+                    while ri_phi < len(new_operands)
+                        ssa_value_add_use(get(new_operands, ri_phi), inst)
+                        ri_phi = ri_phi + 1
+                    end
                 ii = ii + 1
         si = si + 1
     return 1
@@ -100,6 +105,15 @@ fn dce_sweep_unreachable_blocks fn_obj
         // Ensure we never delete the canonical entry block
         if dead_bb != fn_obj.entry_block
             dce_prune_phi_edges_for_block(fn_obj, dead_bb)
+            dii = 0
+            while dii < len(dead_bb.instructions)
+                d_inst = get(dead_bb.instructions, dii)
+                if d_inst != 0
+                    ssa_instr_remove_from_operands_use_lists(d_inst)
+                    d_inst.is_dead = 1
+                end
+                dii = dii + 1
+            end
             ir_function_remove_block(fn_obj, dead_bb)
             eliminated_blocks = eliminated_blocks + 1
         ui = ui + 1

@@ -20,7 +20,7 @@ import "utso/core/string"
 
 //── Layer 3: Zero-Copy Serialization & Formatting ─────────────────────────────
 //WHY: Fast JSON AST and in-place byte slicing without unnecessary heap allocations.
-import "utso/core/json_fast"
+import "utso/core/json"
 
 //── Layer 4: Hardware Silicon SIMD & Cryptography ─────────────────────────────
 //WHY: Direct AVX2/AVX-512 hardware vector instructions and FIPS-compliant SHA-256 hashing.

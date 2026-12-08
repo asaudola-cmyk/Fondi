@@ -71,7 +71,7 @@ end
 
 fn egraph_val_key v
     if v == 0 return "null" end
-    if v.kind == VAL_KIND_CONST
+    if v.val_kind == VAL_KIND_CONST
         return "C:" + str(v.const_val)
     end
     return "V:" + v.id
@@ -93,7 +93,7 @@ fn egraph_intern_leaf ec_parents ec_best_val ec_is_const ec_const_val ec_has_lea
     push(ec_parents, nid)
     push(ec_best_val, val_obj)
     push(ec_has_leaf, is_leaf)
-    if val_obj.kind == VAL_KIND_CONST
+    if val_obj.val_kind == VAL_KIND_CONST
         push(ec_is_const, 1)
         push(ec_const_val, val_obj.const_val)
     else
@@ -214,14 +214,26 @@ fn egraph_materialize_ec bb anchor_inst fn_obj ec_parents ec_is_const ec_const_v
         return mat_cache[ck]
     end
     bv = get(ec_best_val, c)
-    if bv != 0 and bv.def_inst != anchor_inst and (bv.def_inst == 0 or bv.def_inst.is_dead == 0)
+    anchor_idx = 0 - 1
+    def_pos_map = 0
+    if len(visiting) >= 4
+        anchor_idx = visiting[2]
+        def_pos_map = visiting[3]
+    end
+    bv_dom_ok = 1
+    if bv != 0 and anchor_idx >= 0 and def_pos_map != 0 and bv.def_inst != 0 and bv.def_inst.parent_bb == bb
+        if has_key(def_pos_map, bv.id) == 1 and def_pos_map[bv.id] >= anchor_idx
+            bv_dom_ok = 0
+        end
+    end
+    if bv_dom_ok == 1 and bv != 0 and bv.def_inst != anchor_inst and (bv.def_inst == 0 or bv.def_inst.is_dead == 0)
         mat_cache[ck] = bv
         return bv
     end
     // Check if best DP node exists and can materialize without cycle
     ni = get(ec_best_node, c)
     if ni < 0 or has_key(visiting[1], ck) == 1
-        if bv != 0 and (bv.def_inst == 0 or bv.def_inst.is_dead == 0)
+        if bv_dom_ok == 1 and bv != 0 and (bv.def_inst == 0 or bv.def_inst.is_dead == 0)
             mat_cache[ck] = bv
             return bv
         end
@@ -268,8 +280,18 @@ fn egraph_run_block bb fn_obj
     tracked_orig_cost = list()
     orig_tree_cost = dict()
 
-    ii = 0
+    def_pos_map = dict()
+    di_p = 0
     ni_len = bb.instructions.len()
+    while di_p < ni_len
+        d_inst = get(bb.instructions, di_p)
+        if d_inst != 0 and d_inst.result != 0 and d_inst.result.id != ""
+            def_pos_map[d_inst.result.id] = di_p
+        end
+        di_p = di_p + 1
+    end
+
+    ii = 0
     while ii < ni_len and ec_parents.len() < 480
         inst = get(bb.instructions, ii)
         if inst != 0 and inst.is_dead == 0 and inst.result != 0 and len(inst.operands) == 2
@@ -278,11 +300,11 @@ fn egraph_run_block bb fn_obj
                 r_v = get(inst.operands, 1)
                 if egraph_is_int_val(l_v) == 1 and egraph_is_int_val(r_v) == 1
                     l_is_leaf = 0
-                    if l_v.kind != VAL_KIND_INST or l_v.def_inst == 0 or l_v.def_inst.parent_bb != bb or egraph_is_pure_int_op(l_v.def_inst.op) == 0
+                    if l_v.val_kind != VAL_KIND_INST or l_v.def_inst == 0 or l_v.def_inst.parent_bb != bb or egraph_is_pure_int_op(l_v.def_inst.op) == 0
                         l_is_leaf = 1
                     end
                     r_is_leaf = 0
-                    if r_v.kind != VAL_KIND_INST or r_v.def_inst == 0 or r_v.def_inst.parent_bb != bb or egraph_is_pure_int_op(r_v.def_inst.op) == 0
+                    if r_v.val_kind != VAL_KIND_INST or r_v.def_inst == 0 or r_v.def_inst.parent_bb != bb or egraph_is_pure_int_op(r_v.def_inst.op) == 0
                         r_is_leaf = 1
                     end
                     l_ec = egraph_intern_leaf(ec_parents, ec_best_val, ec_is_const, ec_const_val, ec_has_leaf, val_to_ec, l_v, l_is_leaf)
@@ -592,15 +614,20 @@ fn egraph_run_block bb fn_obj
     hits = 0
     dead_indices = dict()
     insert_before_map = dict()
-    mat_cache = dict()
     ti = 0
     while ti < tracked_idx.len()
         idx_i = get(tracked_idx, ti)
         ec_i = egraph_uf_find(ec_parents, get(tracked_ec, ti))
         inst_t = get(bb.instructions, idx_i)
         best_v = get(ec_best_val, ec_i)
-        if best_v != 0 and best_v != inst_t.result and (best_v.def_inst == 0 or best_v.def_inst.is_dead == 0)
-            if best_v.kind == VAL_KIND_CONST or best_v.vtype == inst_t.result.vtype
+        best_dom_ok = 1
+        if best_v != 0 and best_v.def_inst != 0 and best_v.def_inst.parent_bb == bb
+            if has_key(def_pos_map, best_v.id) == 1 and def_pos_map[best_v.id] >= idx_i
+                best_dom_ok = 0
+            end
+        end
+        if best_dom_ok == 1 and best_v != 0 and best_v != inst_t.result and (best_v.def_inst == 0 or best_v.def_inst.is_dead == 0)
+            if best_v.val_kind == VAL_KIND_CONST or best_v.vtype == inst_t.result.vtype
                 ssa_value_replace_all_uses_with(inst_t.result, best_v)
                 ssa_instr_remove_from_operands_use_lists(inst_t)
                 inst_t.is_dead = 1
@@ -615,11 +642,15 @@ fn egraph_run_block bb fn_obj
         if inst_t.is_dead == 0 and best_ni >= 0 and get(node_orig, best_ni) == 0 and get(ec_cost, ec_i) < orig_cost and fn_obj != 0
             // Materialize lower-cost synthesized node tree before inst_t
             new_insts_out = list()
-            visiting = [ec_i, dict()]
-            mat_v = egraph_materialize_ec(bb, inst_t, fn_obj, ec_parents, ec_is_const, ec_const_val, ec_best_val, ec_best_node, node_op, node_l, node_r, visiting, mat_cache, new_insts_out)
+            visiting = [ec_i, dict(), idx_i, def_pos_map]
+            local_cache = dict()
+            mat_v = egraph_materialize_ec(bb, inst_t, fn_obj, ec_parents, ec_is_const, ec_const_val, ec_best_val, ec_best_node, node_op, node_l, node_r, visiting, local_cache, new_insts_out)
             if mat_v != 0 and mat_v != inst_t.result and (mat_v.def_inst == 0 or mat_v.def_inst.is_dead == 0)
                 if inst_t.result != 0 and inst_t.result.vtype != ""
                     mat_v.vtype = inst_t.result.vtype
+                end
+                if mat_v.id != ""
+                    def_pos_map[mat_v.id] = idx_i
                 end
                 ssa_value_replace_all_uses_with(inst_t.result, mat_v)
                 ssa_instr_remove_from_operands_use_lists(inst_t)
@@ -634,7 +665,9 @@ fn egraph_run_block bb fn_obj
                 // Clean up any partial unattached instruction uses on rollback
                 ri_c = 0
                 while ri_c < new_insts_out.len()
-                    ssa_instr_remove_from_operands_use_lists(get(new_insts_out, ri_c))
+                    r_bad = get(new_insts_out, ri_c)
+                    ssa_instr_remove_from_operands_use_lists(r_bad)
+                    if r_bad != 0 r_bad.is_dead = 1 end
                     ri_c = ri_c + 1
                 end
             end

@@ -6,7 +6,7 @@
 //==============================================================================
 
 include "utso/channel.fd"
-include "utso/core/fiber_reactor.fd"
+include "utso/std/flow.fd"
 
 fn assert_true cond test_name
     if cond == 0

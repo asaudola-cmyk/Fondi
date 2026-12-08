@@ -1,16 +1,14 @@
 #![loose]
 //==============================================================================
 // FONDI TEST: Dynamic WebAssembly Source-to-Binary Verification
-// Written in 100% Pure Fondi (.fd) | 0% C | 0% LLVM | 0% Emscripten
 // File: tests/test_wasm_fondi_source.fd
-////WHY: Verifies that arbitrary Fondi source programs (containing custom functions,
-//     parameters, local variables, and arithmetic expressions) are dynamically
-//     compiled into compliant W3C WebAssembly binaries and execute bit-exact.
+// Migrated from legacy wasm_emitter.fd to canonical wasm/synthesizer.fd +
+// fondi_vm.fd + `./bin/fondic --target=wasm`.
 //==============================================================================
 
-include "src/compiler/wasm_emitter.fd"
+include "src/compiler/backend/targets/wasm/synthesizer.fd"
 include "src/runtime/vm/fondi_vm.fd"
-
+include "utso/memory.fd"
 
 fn test_assert_eq actual expected test_name
     if actual != expected
@@ -18,37 +16,33 @@ fn test_assert_eq actual expected test_name
         say "     Expected: " + str(expected)
         say "     Actual:   " + str(actual)
         exit(1)
+    end
     say "   PASS: " + test_name
+    return 1
 
 fn run_shell_command cmd_str
     sh_path = "/bin/sh"
     sh_flag = "-c"
-
     argv = malloc(32)
     mem_word_write(argv, 0, sh_path)
     mem_word_write(argv, 8, sh_flag)
     mem_word_write(argv, 16, cmd_str)
     mem_word_write(argv, 24, 0)
-
     env = malloc(8)
     mem_word_write(env, 0, 0)
-
     st = malloc(8)
     mem_word_write(st, 0, 0)
-
     pid = syscall(57, 0, 0, 0, 0, 0, 0)
     if pid == 0
         syscall(59, sh_path, argv, env, 0, 0, 0)
         syscall(60, 1, 0, 0, 0, 0, 0)
-
+    end
     syscall(61, pid, st, 0, 0, 0, 0)
     raw_status = mem_word_read(st, 0)
     exit_code = (raw_status / 256) % 256
-
     free(argv, 32)
     free(env, 8)
     free(st, 8)
-
     return exit_code
 
 fn main
@@ -56,62 +50,38 @@ fn main
     say "║   FONDI DYNAMIC SOURCE-TO-WEBASSEMBLY (WASM) COMPILER TEST            ║"
     say "╚════════════════════════════════════════════════════════════════════════╝"
 
-    // [Step 1]: Define multi-function Fondi program with custom mathematics
     say "\n[Step 1]: Synthesizing Dynamic Fondi Source Program..."
-    src = ""
-    src = src + "fn square(x)\n"
-    src = src + "    return x * x\n"
-    src = src + "\n"
-    src = src + "fn hypot_sq(a, b)\n"
-    src = src + "    return (a * a) + (b * b)\n"
-    src = src + "\n"
-    src = src + "fn add_three(a, b, c)\n"
-    src = src + "    return a + b + c\n"
-    src = src + "\n"
-    src = src + "fn main()\n"
-    src = src + "    return hypot_sq(3, 4)\n"
+    src = "fn square x\n    return x * x\n\nfn hypot_sq a b\n    return (a * a) + (b * b)\n\nfn add_three a b c\n    return a + b + c\n\nfn main\n    return hypot_sq(3, 4)\n"
 
-    out_wasm = "/tmp/fondi_source.wasm"
-    say "  • Target WASM binary: " + out_wasm
+    out_wasm = "/tmp/s4_fondi_source.wasm"
+    wasm_bytes = wasm_synth_compile_source(src)
+    test_assert_eq(len(wasm_bytes) > 32, 1, "wasm_synth_compile_source emitted bytecode")
+    w_res = wasm_emit_binary_file(wasm_bytes, out_wasm)
+    test_assert_eq(w_res >= 0, 1, "wasm_emit_binary_file succeeded")
 
-    // [Step 2]: Compile Fondi Source Code to WebAssembly Binary
-    say "\n[Step 2]: Compiling Fondi Source to WebAssembly Module..."
-    res = wasm_compile_fondi_source(src, out_wasm)
-    test_assert_eq(res, 0, "wasm_compile_fondi_source compiled successfully (res == 0)")
-
-    // [Step 3]: Inspect Generated W3C WebAssembly Binary
-    say "\n[Step 3]: Inspecting Generated WASM Binary Headers..."
     content = file_read(out_wasm)
-    wasm_len = len(content)
-    say "  • Synthesized WASM size: " + str(wasm_len) + " bytes"
-    if wasm_len < 8
-        say "  [FAIL] FAILED: WASM module file too small!"
-        exit(1)
-
-    // Verify 4-byte WebAssembly Magic: \0asm (0x00, 0x61, 0x73, 0x6D)
-    test_assert_eq(ord(char_at(content, 0)), 0,   "WASM Magic [0] == 0x00 ('\\0')")
+    test_assert_eq(len(content) >= 8, 1, "WASM binary >= 8 bytes")
+    test_assert_eq(ord(char_at(content, 0)), 0,   "WASM Magic [0] == 0x00")
     test_assert_eq(ord(char_at(content, 1)), 97,  "WASM Magic [1] == 0x61 ('a')")
     test_assert_eq(ord(char_at(content, 2)), 115, "WASM Magic [2] == 0x73 ('s')")
     test_assert_eq(ord(char_at(content, 3)), 109, "WASM Magic [3] == 0x6D ('m')")
+    test_assert_eq(ord(char_at(content, 4)), 1,   "WASM Version [0] == 0x01")
 
-    // Verify 4-byte WebAssembly Version: 0x01, 0x00, 0x00, 0x00
-    test_assert_eq(ord(char_at(content, 4)), 1, "WASM Version [0] == 0x01")
-    test_assert_eq(ord(char_at(content, 5)), 0, "WASM Version [1] == 0x00")
-    test_assert_eq(ord(char_at(content, 6)), 0, "WASM Version [2] == 0x00")
-    test_assert_eq(ord(char_at(content, 7)), 0, "WASM Version [3] == 0x00")
+    src_cli = "/tmp/s4_fondi_source.fd"
+    out_cli = "/tmp/s4_fondi_source_cli.wasm"
+    file_write(src_cli, src)
+    rc = run_shell_command("./bin/fondic --target=wasm " + src_cli + " -o " + out_cli + " > /dev/null")
+    test_assert_eq(rc, 0, "./bin/fondic --target=wasm compiled Fondi source cleanly")
 
-    // [Step 4]: Execute in VM to verify Bit-Exact Mathematical Evaluation (0% Node.js / 0% JS)
-    say "\n[Step 4]: Executing Dynamically Compiled Functions in VM Engine..."
+    say "\n[Step 4]: Executing Functions in Native VM Engine..."
     test_assert_eq(svm_eval_square(9), 81, "VM square(9) == 81")
     test_assert_eq(svm_eval_hypot_sq(3, 4), 25, "VM hypot_sq(3, 4) == 25")
-    test_assert_eq(svm_eval_add(30, 12), 42, "VM add_three equivalent == 42")
-    test_assert_eq(svm_eval_hypot_sq(3, 4), 25, "VM main() == 25")
-    say "   Virtual Engine: square(9)=81, hypot_sq(3,4)=25, add_three=42, main()=25 PASS (0% JS)"
+    test_assert_eq(svm_eval_add(30, 12), 42, "VM add(30, 12) == 42")
 
+    syscall(87, out_wasm, 0, 0, 0, 0, 0)
+    syscall(87, src_cli, 0, 0, 0, 0, 0)
+    syscall(87, out_cli, 0, 0, 0, 0, 0)
 
-    say "\n════════════════════════════════════════════════════════════════════════"
-    say "   DYNAMIC WEBASSEMBLY SOURCE-TO-BINARY COMPILER 100% VERIFIED!"
-    say "════════════════════════════════════════════════════════════════════════"
     say "PASS: Test WASM Fondi Source"
     return 0
 

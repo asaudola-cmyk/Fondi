@@ -500,6 +500,738 @@ fn lsp_compute_diagnostics text
 
     return diags + "]"
 
+//─── @delta Incremental Per-Function Diagnostic Engine ─────────────────────────
+//WHY: Splits documents into function units, alpha-normalizes local identifiers &
+//comments into a 128-bit digest, skips unchanged functions on didChange, and emits
+//real diagnostics for syntax, Kavach `uses`, `where` refinements, and `budget` limits.
+
+fn _lsp_is_ws ch
+    return ch == " " or ch == "\t" or ch == "\r" or ch == "\n"
+
+fn _lsp_is_ident_start ch
+    o = ord(ch)
+    if (o >= 65 and o <= 90) or (o >= 97 and o <= 122) or o == 95 or o == 64
+        return 1
+    return 0
+
+fn _lsp_is_ident_cont ch
+    if _lsp_is_ident_start(ch) == 1 return 1
+    o = ord(ch)
+    if o >= 48 and o <= 57 return 1
+    return 0
+
+fn _lsp_is_digit ch
+    o = ord(ch)
+    if o >= 48 and o <= 57 return 1
+    return 0
+
+fn _lsp_is_keyword tok
+    if tok == "fn" or tok == "@fn" or tok == "কাজ" or tok == "pub" or tok == "async" return 1
+    if tok == "if" or tok == "elif" or tok == "else" or tok == "while" or tok == "for" return 1
+    if tok == "in" or tok == "return" or tok == "end" or tok == "break" or tok == "continue" return 1
+    if tok == "and" or tok == "or" or tok == "not" or tok == "true" or tok == "false" return 1
+    if tok == "uses" or tok == "where" or tok == "budget" or tok == "let" or tok == "@let" return 1
+    if tok == "struct" or tok == "@struct" or tok == "enum" or tok == "match" or tok == "case" return 1
+    if tok == "i64" or tok == "u64" or tok == "i32" or tok == "u8" or tok == "str" or tok == "bool" or tok == "list" or tok == "ptr" return 1
+    if tok == "alloc" or tok == "malloc" or tok == "realloc" or tok == "free" or tok == "syscall" return 1
+    if tok == "read_file" or tok == "write_file" or tok == "file_read" or tok == "file_write" or tok == "file_exists" or tok == "delete_file" or tok == "mkdir" return 1
+    if tok == "tcp_connect" or tok == "tcp_listen" or tok == "udp_socket" or tok == "socket" or tok == "execve" or tok == "fork" return 1
+    if tok == "push" or tok == "list" or tok == "len" or tok == "get" or tok == "say" or tok == "str" or tok == "ord" or tok == "chr" return 1
+    return 0
+
+fn _lsp_hex64 v
+    hex = "0123456789abcdef"
+    out = ""
+    i = 0
+    while i < 16
+        nib = (v >> ((15 - i) * 4)) & 15
+        out = out + char_at(hex, nib)
+        i = i + 1
+    return out
+
+fn _lsp_fnv_mix h byte_v
+    // FNV-1a 64-bit step with Murmur-style avalanche bits
+    x = h ^ (byte_v & 255)
+    x = x * 1099511628211
+    return x ^ ((x >> 33) & 2147483647)
+
+fn _lsp_delta_hash_str s
+    h1 = -3750763034362895579
+    h2 = 72623859790382856
+    i = 0
+    n = len(s)
+    while i < n
+        b = ord(char_at(s, i)) & 255
+        h1 = _lsp_fnv_mix(h1, b)
+        h2 = _lsp_fnv_mix(h2, b ^ ((i * 31) & 255))
+        i = i + 1
+    return _lsp_hex64(h1) + _lsp_hex64(h2)
+
+fn _lsp_delta_alpha_hash_fn fn_text
+    // Produces an alpha-normalized canonical representation of fn_text (comments stripped,
+    // whitespace normalized, non-keyword identifiers alpha-renamed to v0..vK) and hashes it.
+    n = len(fn_text)
+    alpha_names = list()
+    canon = ""
+    i = 0
+    in_blk = 0
+    while i < n
+        c = char_at(fn_text, i)
+        if in_blk == 1
+            if c == "*" and i + 1 < n and char_at(fn_text, i + 1) == "/"
+                in_blk = 0
+                i = i + 2
+            else
+                i = i + 1
+            continue
+        if c == "/" and i + 1 < n and char_at(fn_text, i + 1) == "*"
+            in_blk = 1
+            i = i + 2
+            continue
+        if (c == "/" and i + 1 < n and char_at(fn_text, i + 1) == "/") or c == "#" or (c == "@" and i + 1 < n and char_at(fn_text, i + 1) == "!")
+            while i < n and char_at(fn_text, i) != "\n"
+                i = i + 1
+            continue
+        if _lsp_is_ws(c) == 1
+            while i < n and _lsp_is_ws(char_at(fn_text, i)) == 1
+                i = i + 1
+            if len(canon) > 0 and char_at(canon, len(canon) - 1) != " "
+                canon = canon + " "
+            continue
+        if c == "\"" or c == "'"
+            q = c
+            lit = q
+            i = i + 1
+            while i < n
+                sc = char_at(fn_text, i)
+                lit = lit + sc
+                if sc == "\\" and i + 1 < n
+                    lit = lit + char_at(fn_text, i + 1)
+                    i = i + 2
+                    continue
+                i = i + 1
+                if sc == q
+                    break
+            canon = canon + lit + " "
+            continue
+        if _lsp_is_ident_start(c) == 1
+            j = i + 1
+            while j < n and _lsp_is_ident_cont(char_at(fn_text, j)) == 1
+                j = j + 1
+            tok = str_sub(fn_text, i, j)
+            i = j
+            if _lsp_is_keyword(tok) == 1
+                canon = canon + tok + " "
+            else
+                // Keep capability/field/callee structure deterministic via sequential alpha IDs
+                idx = -1
+                ai = 0
+                while ai < len(alpha_names)
+                    if get(alpha_names, ai) == tok
+                        idx = ai
+                        break
+                    ai = ai + 1
+                if idx < 0
+                    idx = len(alpha_names)
+                    push(alpha_names, tok)
+                canon = canon + "v" + str(idx) + " "
+            continue
+        if _lsp_is_digit(c) == 1
+            j = i + 1
+            while j < n and (_lsp_is_digit(char_at(fn_text, j)) == 1 or char_at(fn_text, j) == "x" or char_at(fn_text, j) == "." or (ord(char_at(fn_text, j)) >= 97 and ord(char_at(fn_text, j)) <= 102))
+                j = j + 1
+            canon = canon + str_sub(fn_text, i, j) + " "
+            i = j
+            continue
+        canon = canon + c
+        i = i + 1
+    return _lsp_delta_hash_str(canon)
+
+fn _lsp_line_starts_with_fn_decl trimmed
+    if lsp_sub_eq(trimmed, 0, "pub ") == 1
+        trimmed = str_trim_start(str_sub(trimmed, 4, len(trimmed)))
+    if lsp_sub_eq(trimmed, 0, "async ") == 1
+        trimmed = str_trim_start(str_sub(trimmed, 6, len(trimmed)))
+    if lsp_sub_eq(trimmed, 0, "fn ") == 1 return 3
+    if lsp_sub_eq(trimmed, 0, "@fn ") == 1 return 4
+    if lsp_sub_eq(trimmed, 0, "কাজ ") == 1 return len("কাজ ")
+    return 0
+
+fn _lsp_line_starts_top_decl trimmed
+    if lsp_sub_eq(trimmed, 0, "pub ") == 1
+        trimmed = str_trim_start(str_sub(trimmed, 4, len(trimmed)))
+    if lsp_sub_eq(trimmed, 0, "struct ") == 1 or lsp_sub_eq(trimmed, 0, "@struct ") == 1 or lsp_sub_eq(trimmed, 0, "enum ") == 1 or lsp_sub_eq(trimmed, 0, "impl ") == 1 or lsp_sub_eq(trimmed, 0, "let ") == 1 or lsp_sub_eq(trimmed, 0, "@let ") == 1 or lsp_sub_eq(trimmed, 0, "const ") == 1 or lsp_sub_eq(trimmed, 0, "include ") == 1
+        return 1
+    return 0
+
+fn _lsp_extract_fn_name header_trimmed kw_off
+    rem = str_trim_start(str_sub(header_trimmed, kw_off, len(header_trimmed)))
+    i = 0
+    n = len(rem)
+    while i < n
+        c = char_at(rem, i)
+        if c == "(" or c == " " or c == "\t" or c == "=" or c == ":" or c == "-"
+            break
+        i = i + 1
+    return str_sub(rem, 0, i)
+
+fn _lsp_split_functions text
+    // Returns [fn_names, fn_start_lines, fn_end_lines, fn_texts]
+    names = list()
+    starts = list()
+    ends = list()
+    texts = list()
+    n = len(text)
+    if n == 0
+        return [names, starts, ends, texts]
+
+    line_no = 0
+    pos = 0
+    in_blk = 0
+    cur_name = ""
+    cur_start_line = -1
+    cur_start_byte = 0
+
+    while pos <= n
+        eol = pos
+        while eol < n and char_at(text, eol) != "\n"
+            eol = eol + 1
+        raw_line = str_sub(text, pos, eol)
+        trimmed = str_trim(raw_line)
+
+        // Detect top-level function boundary (column 0 / unindented decl)
+        lead = 0
+        while pos + lead < eol and (char_at(text, pos + lead) == " " or char_at(text, pos + lead) == "\t")
+            lead = lead + 1
+
+        if in_blk == 0 and lead == 0
+            kw_off = _lsp_line_starts_with_fn_decl(trimmed)
+            is_other_top = _lsp_line_starts_top_decl(trimmed)
+            is_top_end = 0
+            if trimmed == "end" or trimmed == "@end"
+                is_top_end = 1
+            if kw_off > 0
+                if cur_start_line >= 0
+                    push(names, cur_name)
+                    push(starts, cur_start_line)
+                    push(ends, line_no - 1)
+                    push(texts, str_sub(text, cur_start_byte, pos))
+                cur_name = _lsp_extract_fn_name(trimmed, kw_off)
+                if len(cur_name) == 0 cur_name = "<anonymous>"
+                cur_start_line = line_no
+                cur_start_byte = pos
+            elif cur_start_line >= 0 and is_other_top == 1
+                push(names, cur_name)
+                push(starts, cur_start_line)
+                push(ends, line_no - 1)
+                push(texts, str_sub(text, cur_start_byte, pos))
+                cur_start_line = -1
+            elif cur_start_line >= 0 and is_top_end == 1
+                end_b = eol
+                if end_b < n end_b = end_b + 1
+                push(names, cur_name)
+                push(starts, cur_start_line)
+                push(ends, line_no)
+                push(texts, str_sub(text, cur_start_byte, end_b))
+                cur_start_line = -1
+
+        in_blk = _lsp_update_block_comment(text, pos, eol, in_blk)
+        if eol >= n
+            break
+        pos = eol + 1
+        line_no = line_no + 1
+
+    if cur_start_line >= 0
+        push(names, cur_name)
+        push(starts, cur_start_line)
+        push(ends, line_no)
+        push(texts, str_sub(text, cur_start_byte, n))
+
+    return [names, starts, ends, texts]
+
+fn _lsp_make_diag_obj line_num sc ec sev msg
+    return "{\"range\":{\"start\":{\"line\":" + str(line_num) + ",\"character\":" + str(sc) + "},\"end\":{\"line\":" + str(line_num) + ",\"character\":" + str(ec) + "}},\"severity\":" + str(sev) + ",\"source\":\"fondi-lsp\",\"message\":\"" + json_escape(msg) + "\"}"
+
+fn _lsp_list_has lst val
+    i = 0
+    while i < len(lst)
+        if get(lst, i) == val return 1
+        i = i + 1
+    return 0
+
+fn _lsp_parse_int_prefix s
+    n = len(s)
+    if n == 0 return -1
+    i = 0
+    neg = 0
+    if char_at(s, 0) == "-"
+        neg = 1
+        i = 1
+    if i >= n or _lsp_is_digit(char_at(s, i)) == 0
+        return -1
+    v = 0
+    while i < n and _lsp_is_digit(char_at(s, i)) == 1
+        v = (v * 10) + (ord(char_at(s, i)) - 48)
+        i = i + 1
+    if neg == 1 return 0 - v
+    return v
+
+fn _lsp_strip_comments_code fn_text
+    // Strips comments and string contents (preserving line breaks) for safe static scans.
+    n = len(fn_text)
+    out = ""
+    i = 0
+    in_blk = 0
+    while i < n
+        c = char_at(fn_text, i)
+        if in_blk == 1
+            if c == "*" and i + 1 < n and char_at(fn_text, i + 1) == "/"
+                in_blk = 0
+                i = i + 2
+                continue
+            if c == "\n" out = out + "\n"
+            i = i + 1
+            continue
+        if c == "/" and i + 1 < n and char_at(fn_text, i + 1) == "*"
+            in_blk = 1
+            i = i + 2
+            continue
+        if (c == "/" and i + 1 < n and char_at(fn_text, i + 1) == "/") or c == "#" or (c == "@" and i + 1 < n and char_at(fn_text, i + 1) == "!")
+            while i < n and char_at(fn_text, i) != "\n"
+                i = i + 1
+            continue
+        if c == "\"" or c == "'"
+            q = c
+            out = out + q
+            i = i + 1
+            while i < n
+                sc = char_at(fn_text, i)
+                if sc == "\\" and i + 1 < n
+                    i = i + 2
+                    continue
+                if sc == "\n"
+                    out = out + "\n"
+                    i = i + 1
+                    break
+                i = i + 1
+                if sc == q
+                    break
+            out = out + q
+            continue
+        out = out + c
+        i = i + 1
+    return out
+
+fn _lsp_parse_fn_params header_line
+    params = list()
+    lp = str_find_from(header_line, "(", 0)
+    if lp >= 0
+        rp = str_find_from(header_line, ")", lp + 1)
+        if rp > lp
+            raw_p = str_sub(header_line, lp + 1, rp)
+            // Split on ',' and extract param identifier before ':' or '='
+            cur = ""
+            i = 0
+            while i <= len(raw_p)
+                if i == len(raw_p) or char_at(raw_p, i) == ","
+                    pt = str_trim(cur)
+                    if len(pt) > 0
+                        k = 0
+                        while k < len(pt) and _lsp_is_ident_cont(char_at(pt, k)) == 1
+                            k = k + 1
+                        if k > 0
+                            pname = str_sub(pt, 0, k)
+                            if _lsp_is_keyword(pname) == 0
+                                push(params, pname)
+                    cur = ""
+                else
+                    cur = cur + char_at(raw_p, i)
+                i = i + 1
+            return params
+    // Space-separated Fondi syntax: fn name p1 p2 ...
+    trimmed = str_trim(header_line)
+    kw_off = _lsp_line_starts_with_fn_decl(trimmed)
+    if kw_off > 0
+        rem = str_trim_start(str_sub(trimmed, kw_off, len(trimmed)))
+        // Skip function name
+        k = 0
+        while k < len(rem) and _lsp_is_ident_cont(char_at(rem, k)) == 1
+            k = k + 1
+        rem = str_trim_start(str_sub(rem, k, len(rem)))
+        // Stop at uses/where/budget/->
+        cur = ""
+        i = 0
+        while i <= len(rem)
+            if i == len(rem) or char_at(rem, i) == " " or char_at(rem, i) == "\t"
+                tok = str_trim(cur)
+                if len(tok) > 0
+                    if tok == "uses" or tok == "where" or tok == "budget" or tok == "->" or tok == "="
+                        break
+                    if _lsp_is_ident_start(char_at(tok, 0)) == 1 and _lsp_is_keyword(tok) == 0
+                        push(params, tok)
+                cur = ""
+            else
+                cur = cur + char_at(rem, i)
+            i = i + 1
+    return params
+
+fn _lsp_extract_clause_after header kw
+    p = str_find_from(header, kw, 0)
+    while p >= 0
+        ok_left = 1
+        if p > 0 and _lsp_is_ident_cont(char_at(header, p - 1)) == 1
+            ok_left = 0
+        rp = p + len(kw)
+        ok_right = 1
+        if rp < len(header) and _lsp_is_ident_cont(char_at(header, rp)) == 1
+            ok_right = 0
+        if ok_left == 1 and ok_right == 1
+            return [p, str_trim_start(str_sub(header, rp, len(header)))]
+        p = str_find_from(header, kw, p + 1)
+    return [-1, ""]
+
+fn _lsp_check_call_with_cap code fn_name call_pat req_cap has_uses declared_caps start_line diags
+    p = str_find_from(code, call_pat, 0)
+    while p >= 0
+        ok_left = 1
+        if p > 0 and _lsp_is_ident_cont(char_at(code, p - 1)) == 1
+            ok_left = 0
+        if ok_left == 1
+            // Compute line offset inside code
+            l_off = 0
+            ls = 0
+            k = 0
+            while k < p
+                if char_at(code, k) == "\n"
+                    l_off = l_off + 1
+                    ls = k + 1
+                k = k + 1
+            col = p - ls
+            ec = col + len(call_pat) - 1
+            if has_uses == 1
+                if _lsp_list_has(declared_caps, req_cap) == 0
+                    // Allow Silicon to cover Sys/Alloc low-level usage
+                    covered_silicon = 0
+                    if (req_cap == "Sys" or req_cap == "Alloc") and _lsp_list_has(declared_caps, "Silicon") == 1
+                        covered_silicon = 1
+                    if covered_silicon == 0
+                        push(diags, _lsp_make_diag_obj(start_line + l_off, col, ec, 1, "Kavach capability error in '" + fn_name + "': missing '" + req_cap + "' in uses [...] required by '" + str_sub(call_pat, 0, len(call_pat) - 1) + "'"))
+            else
+                // Only warn for explicit dangerous primitives when uses [...] is omitted
+                if req_cap == "Sys" or req_cap == "Fs" or req_cap == "Net"
+                    push(diags, _lsp_make_diag_obj(start_line + l_off, col, ec, 2, "Kavach uses warning in '" + fn_name + "': calls '" + str_sub(call_pat, 0, len(call_pat) - 1) + "' without declaring 'uses [" + req_cap + "]'"))
+        p = str_find_from(code, call_pat, p + len(call_pat))
+    return 0
+
+fn _lsp_parse_mem_bytes val_s
+    low = ""
+    i = 0
+    while i < len(val_s)
+        o = ord(char_at(val_s, i))
+        if o >= 65 and o <= 90
+            low = low + chr(o + 32)
+        else
+            low = low + char_at(val_s, i)
+        i = i + 1
+    num = _lsp_parse_int_prefix(low)
+    if num < 0 return -1
+    if str_find_from(low, "mb", 0) >= 0 return num * 1048576
+    if str_find_from(low, "kb", 0) >= 0 return num * 1024
+    return num
+
+fn _lsp_delta_analyze_fn fn_name fn_text start_line
+    // Returns comma-joined diagnostic objects (no surrounding [...]) for this function.
+    diags = list()
+    code = _lsp_strip_comments_code(fn_text)
+    eol1 = str_find_from(code, "\n", 0)
+    if eol1 < 0 eol1 = len(code)
+    header = str_sub(code, 0, eol1)
+
+    // 1. Header syntax validation
+    if fn_name == "<anonymous>"
+        push(diags, _lsp_make_diag_obj(start_line, 0, 2, 1, "Syntax error: function declaration missing identifier name"))
+
+    // 2. Kavach `uses [...]` analysis
+    uses_res = _lsp_extract_clause_after(header, "uses")
+    has_uses = 0
+    declared_caps = list()
+    if get(uses_res, 0) >= 0
+        has_uses = 1
+        urem = get(uses_res, 1)
+        lb = str_find_from(urem, "[", 0)
+        rb = str_find_from(urem, "]", 0)
+        if lb < 0 or rb <= lb
+            push(diags, _lsp_make_diag_obj(start_line, get(uses_res, 0), get(uses_res, 0) + 4, 1, "Kavach syntax error in '" + fn_name + "': expected 'uses [Cap1, ...]'"))
+        else
+            cap_str = str_sub(urem, lb + 1, rb)
+            cur_c = ""
+            ci = 0
+            while ci <= len(cap_str)
+                if ci == len(cap_str) or char_at(cap_str, ci) == ","
+                    ct = str_trim(cur_c)
+                    if len(ct) > 0
+                        push(declared_caps, ct)
+                    cur_c = ""
+                else
+                    cur_c = cur_c + char_at(cap_str, ci)
+                ci = ci + 1
+    // Scan body (skip header line so header tokens aren't flagged)
+    body = ""
+    if eol1 < len(code)
+        body = str_sub(code, eol1 + 1, len(code))
+    body_start_line = start_line + 1
+    _lsp_check_call_with_cap(body, fn_name, "syscall(", "Sys", has_uses, declared_caps, body_start_line, diags)
+    _lsp_check_call_with_cap(body, fn_name, "read_file(", "Fs", has_uses, declared_caps, body_start_line, diags)
+    _lsp_check_call_with_cap(body, fn_name, "write_file(", "Fs", has_uses, declared_caps, body_start_line, diags)
+    _lsp_check_call_with_cap(body, fn_name, "file_read(", "Fs", has_uses, declared_caps, body_start_line, diags)
+    _lsp_check_call_with_cap(body, fn_name, "file_write(", "Fs", has_uses, declared_caps, body_start_line, diags)
+    _lsp_check_call_with_cap(body, fn_name, "tcp_connect(", "Net", has_uses, declared_caps, body_start_line, diags)
+    _lsp_check_call_with_cap(body, fn_name, "tcp_listen(", "Net", has_uses, declared_caps, body_start_line, diags)
+    _lsp_check_call_with_cap(body, fn_name, "alloc(", "Alloc", has_uses, declared_caps, body_start_line, diags)
+    _lsp_check_call_with_cap(body, fn_name, "malloc(", "Alloc", has_uses, declared_caps, body_start_line, diags)
+
+    // 3. `where` refinement clause analysis
+    wh_res = _lsp_extract_clause_after(header, "where")
+    if get(wh_res, 0) >= 0
+        wcol = get(wh_res, 0)
+        wrem = get(wh_res, 1)
+        // Trim trailing uses/budget/-> if placed after where
+        cut_end = len(wrem)
+        b_res = _lsp_extract_clause_after(wrem, "budget")
+        if get(b_res, 0) >= 0 and get(b_res, 0) < cut_end cut_end = get(b_res, 0)
+        u_res = _lsp_extract_clause_after(wrem, "uses")
+        if get(u_res, 0) >= 0 and get(u_res, 0) < cut_end cut_end = get(u_res, 0)
+        a_pos = str_find_from(wrem, "->", 0)
+        if a_pos >= 0 and a_pos < cut_end cut_end = a_pos
+        wexpr = str_trim(str_sub(wrem, 0, cut_end))
+        if len(wexpr) == 0
+            push(diags, _lsp_make_diag_obj(start_line, wcol, wcol + 5, 1, "Malformed 'where' refinement in '" + fn_name + "': missing predicate expression"))
+        elif wexpr == "false" or wexpr == "0" or str_find_from(wexpr, "1 == 0", 0) >= 0 or str_find_from(wexpr, "0 == 1", 0) >= 0
+            push(diags, _lsp_make_diag_obj(start_line, wcol, wcol + 5 + len(wexpr), 1, "Unsatisfiable 'where' refinement predicate in '" + fn_name + "': always false"))
+        else
+            // Check parameter binding for identifiers in where predicate
+            params = _lsp_parse_fn_params(header)
+            wi = 0
+            wn = len(wexpr)
+            while wi < wn
+                wc = char_at(wexpr, wi)
+                if _lsp_is_ident_start(wc) == 1
+                    wj = wi + 1
+                    while wj < wn and _lsp_is_ident_cont(char_at(wexpr, wj)) == 1
+                        wj = wj + 1
+                    wid = str_sub(wexpr, wi, wj)
+                    wi = wj
+                    if _lsp_is_keyword(wid) == 0 and wid != "result" and wid != "len"
+                        if len(params) > 0 and _lsp_list_has(params, wid) == 0
+                            push(diags, _lsp_make_diag_obj(start_line, wcol, wcol + 5, 2, "Refinement 'where' in '" + fn_name + "' references unknown parameter '" + wid + "'"))
+                    // Detect simple contradiction: `<wid> > <N> and <wid> < <M>` with N >= M or `<wid> != <wid>`
+                    if str_find_from(wexpr, wid + " != " + wid, 0) >= 0 or str_find_from(wexpr, wid + " > " + wid, 0) >= 0 or str_find_from(wexpr, wid + " < " + wid, 0) >= 0
+                        push(diags, _lsp_make_diag_obj(start_line, wcol, wcol + 5, 1, "Unsatisfiable 'where' refinement predicate in '" + fn_name + "': self-contradiction on '" + wid + "'"))
+                else
+                    wi = wi + 1
+
+    // 4. `budget` constraint analysis
+    bg_res = _lsp_extract_clause_after(header, "budget")
+    if get(bg_res, 0) >= 0
+        bcol = get(bg_res, 0)
+        brem = get(bg_res, 1)
+        cut_b = len(brem)
+        w2_res = _lsp_extract_clause_after(brem, "where")
+        if get(w2_res, 0) >= 0 and get(w2_res, 0) < cut_b cut_b = get(w2_res, 0)
+        u2_res = _lsp_extract_clause_after(brem, "uses")
+        if get(u2_res, 0) >= 0 and get(u2_res, 0) < cut_b cut_b = get(u2_res, 0)
+        a2_pos = str_find_from(brem, "->", 0)
+        if a2_pos >= 0 and a2_pos < cut_b cut_b = a2_pos
+        bexpr = str_trim(str_sub(brem, 0, cut_b))
+        if len(bexpr) == 0
+            push(diags, _lsp_make_diag_obj(start_line, bcol, bcol + 6, 1, "Invalid 'budget' constraint in '" + fn_name + "': missing budget specification"))
+        else
+            zero_alloc = 0
+            mem_limit_bytes = -1
+            has_time_budget = 0
+            if str_find_from(bexpr, "alloc=0", 0) >= 0 or str_find_from(bexpr, "alloc = 0", 0) >= 0 or str_find_from(bexpr, "mem=0", 0) >= 0
+                zero_alloc = 1
+            // Parse mem=<size>
+            mp = str_find_from(bexpr, "mem=", 0)
+            if mp >= 0
+                mval_s = str_trim_start(str_sub(bexpr, mp + 4, len(bexpr)))
+                mbytes = _lsp_parse_mem_bytes(mval_s)
+                if mbytes < 0
+                    push(diags, _lsp_make_diag_obj(start_line, bcol, bcol + 6, 1, "Invalid 'budget' memory limit in '" + fn_name + "'"))
+                else
+                    mem_limit_bytes = mbytes
+                    if mbytes == 0 zero_alloc = 1
+            tp = str_find_from(bexpr, "time=", 0)
+            if tp >= 0
+                tval = _lsp_parse_int_prefix(str_trim_start(str_sub(bexpr, tp + 5, len(bexpr))))
+                if tval <= 0
+                    push(diags, _lsp_make_diag_obj(start_line, bcol, bcol + 6, 1, "Invalid 'budget' time limit in '" + fn_name + "': must be > 0"))
+                else
+                    has_time_budget = 1
+            cp = str_find_from(bexpr, "cycles=", 0)
+            if cp >= 0
+                cval = _lsp_parse_int_prefix(str_trim_start(str_sub(bexpr, cp + 7, len(bexpr))))
+                if cval <= 0
+                    push(diags, _lsp_make_diag_obj(start_line, bcol, bcol + 6, 1, "Invalid 'budget' cycles limit in '" + fn_name + "': must be > 0"))
+                else
+                    has_time_budget = 1
+
+            if zero_alloc == 1
+                if str_find_from(body, "alloc(", 0) >= 0 or str_find_from(body, "malloc(", 0) >= 0 or str_find_from(body, "list(", 0) >= 0 or str_find_from(body, "push(", 0) >= 0
+                    push(diags, _lsp_make_diag_obj(start_line, bcol, bcol + 6, 1, "Budget violation in '" + fn_name + "': heap allocation inside zero-alloc budget"))
+            if mem_limit_bytes > 0
+                ap = str_find_from(body, "alloc(", 0)
+                if ap >= 0
+                    req_b = _lsp_parse_int_prefix(str_trim_start(str_sub(body, ap + 6, len(body))))
+                    if req_b > mem_limit_bytes
+                        push(diags, _lsp_make_diag_obj(start_line, bcol, bcol + 6, 1, "Budget violation in '" + fn_name + "': alloc(" + str(req_b) + ") exceeds mem budget (" + str(mem_limit_bytes) + " bytes)"))
+            if has_time_budget == 1
+                if (str_find_from(body, "while 1", 0) >= 0 or str_find_from(body, "while true", 0) >= 0) and str_find_from(body, "break", 0) < 0
+                    push(diags, _lsp_make_diag_obj(start_line, bcol, bcol + 6, 2, "Budget warning in '" + fn_name + "': unbounded loop inside time/cycles budget"))
+
+    joined = ""
+    di = 0
+    while di < len(diags)
+        if di > 0 joined = joined + ","
+        joined = joined + get(diags, di)
+        di = di + 1
+    return joined
+
+fn _lsp_shift_diag_lines items_json delta_l
+    if len(items_json) == 0 or delta_l == 0 return items_json
+    out = ""
+    n = len(items_json)
+    i = 0
+    while i < n
+        if lsp_sub_eq(items_json, i, "\"line\":") == 1
+            out = out + "\"line\":"
+            i = i + 7
+            j = i
+            while j < n and _lsp_is_digit(char_at(items_json, j)) == 1
+                j = j + 1
+            if j > i
+                ln = _lsp_parse_int_prefix(str_sub(items_json, i, j))
+                out = out + str(ln + delta_l)
+                i = j
+            continue
+        out = out + char_at(items_json, i)
+        i = i + 1
+    return out
+
+fn lsp_delta_cache_new
+    // [uris, fn_names, fn_hashes, fn_lines, fn_diags]
+    return [list(), list(), list(), list(), list()]
+
+fn lsp_delta_clear_uri cache uri
+    if cache == 0 return 0
+    uris = get(cache, 0)
+    names = get(cache, 1)
+    hashes = get(cache, 2)
+    lines = get(cache, 3)
+    diags = get(cache, 4)
+    n_u = list()
+    n_n = list()
+    n_h = list()
+    n_l = list()
+    n_d = list()
+    i = 0
+    while i < len(uris)
+        if get(uris, i) != uri
+            push(n_u, get(uris, i))
+            push(n_n, get(names, i))
+            push(n_h, get(hashes, i))
+            push(n_l, get(lines, i))
+            push(n_d, get(diags, i))
+        i = i + 1
+    list_set(cache, 0, n_u)
+    list_set(cache, 1, n_n)
+    list_set(cache, 2, n_h)
+    list_set(cache, 3, n_l)
+    list_set(cache, 4, n_d)
+    return 0
+
+fn lsp_delta_compute_diagnostics uri doc_text cache is_change
+    // Combine file-wide lexical/bracket diagnostics with @delta per-function diagnostics.
+    base_json = lsp_compute_diagnostics(doc_text)
+    base_inner = ""
+    if len(base_json) > 2
+        base_inner = str_sub(base_json, 1, len(base_json) - 1)
+
+    split = _lsp_split_functions(doc_text)
+    fnames = get(split, 0)
+    fstarts = get(split, 1)
+    ftexts = get(split, 3)
+
+    uris = get(cache, 0)
+    c_names = get(cache, 1)
+    c_hashes = get(cache, 2)
+    c_lines = get(cache, 3)
+    c_diags = get(cache, 4)
+
+    fn_diags_all = ""
+    new_fn_names = list()
+    new_fn_hashes = list()
+    new_fn_lines = list()
+    new_fn_diags = list()
+    skipped_cnt = 0
+    analyzed_cnt = 0
+
+    fi = 0
+    while fi < len(fnames)
+        fnm = get(fnames, fi)
+        fst = get(fstarts, fi)
+        ftx = get(ftexts, fi)
+        ahash = _lsp_delta_alpha_hash_fn(ftx)
+
+        // Lookup in cache by (uri, fn_name)
+        hit_idx = -1
+        ci = 0
+        while ci < len(uris)
+            if get(uris, ci) == uri and get(c_names, ci) == fnm
+                hit_idx = ci
+                break
+            ci = ci + 1
+
+        fdiag = ""
+        if is_change == 1 and hit_idx >= 0 and get(c_hashes, hit_idx) == ahash
+            old_line = get(c_lines, hit_idx)
+            fdiag = _lsp_shift_diag_lines(get(c_diags, hit_idx), fst - old_line)
+            skipped_cnt = skipped_cnt + 1
+        else
+            fdiag = _lsp_delta_analyze_fn(fnm, ftx, fst)
+            analyzed_cnt = analyzed_cnt + 1
+
+        push(new_fn_names, fnm)
+        push(new_fn_hashes, ahash)
+        push(new_fn_lines, fst)
+        push(new_fn_diags, fdiag)
+
+        if len(fdiag) > 0
+            if len(fn_diags_all) > 0 fn_diags_all = fn_diags_all + ","
+            fn_diags_all = fn_diags_all + fdiag
+        fi = fi + 1
+
+    lsp_delta_clear_uri(cache, uri)
+    ni = 0
+    while ni < len(new_fn_names)
+        push(get(cache, 0), uri)
+        push(get(cache, 1), get(new_fn_names, ni))
+        push(get(cache, 2), get(new_fn_hashes, ni))
+        push(get(cache, 3), get(new_fn_lines, ni))
+        push(get(cache, 4), get(new_fn_diags, ni))
+        ni = ni + 1
+
+    if is_change == 1
+        lsp_log("@delta incremental check: skipped=" + str(skipped_cnt) + " analyzed=" + str(analyzed_cnt))
+
+    if len(base_inner) > 0 and len(fn_diags_all) > 0
+        return "[" + base_inner + "," + fn_diags_all + "]"
+    if len(base_inner) > 0
+        return "[" + base_inner + "]"
+    if len(fn_diags_all) > 0
+        return "[" + fn_diags_all + "]"
+    return "[]"
+
 fn lsp_sub_eq s start pat
     plen = len(pat)
     if start + plen > len(s)
@@ -1778,6 +2510,7 @@ fn lsp_main_loop
     
     tracked_uris  = list()
     tracked_texts = list()
+    delta_cache   = lsp_delta_cache_new()
     completion_items = build_completion_items()
     
     running = 1
@@ -1810,7 +2543,7 @@ fn lsp_main_loop
                 doc_text = json_unescape(raw_text)
                 workspace_set_file(tracked_uris, tracked_texts, uri, doc_text)
                 lsp_log("didOpen tracked file: " + uri)
-                diags_json = lsp_compute_diagnostics(doc_text)
+                diags_json = lsp_delta_compute_diagnostics(uri, doc_text, delta_cache, 0)
                 diag_params = "{\"uri\":\"" + json_escape(uri) + "\",\"diagnostics\":" + diags_json + "}"
                 lsp_send_notification("textDocument/publishDiagnostics", diag_params)
 
@@ -1821,7 +2554,7 @@ fn lsp_main_loop
                 doc_text = json_unescape(raw_text)
                 workspace_set_file(tracked_uris, tracked_texts, uri, doc_text)
                 lsp_log("didChange updated file: " + uri)
-                diags_json = lsp_compute_diagnostics(doc_text)
+                diags_json = lsp_delta_compute_diagnostics(uri, doc_text, delta_cache, 1)
                 diag_params = "{\"uri\":\"" + json_escape(uri) + "\",\"diagnostics\":" + diags_json + "}"
                 lsp_send_notification("textDocument/publishDiagnostics", diag_params)
 
@@ -1836,6 +2569,7 @@ fn lsp_main_loop
             elif method == "textDocument/didClose"
                 uri = json_extract_str_value(raw_msg, "uri")
                 workspace_close_file(tracked_uris, tracked_texts, uri)
+                lsp_delta_clear_uri(delta_cache, uri)
                 lsp_log("didClose untracked file: " + uri)
 
             // ── 6. textDocument/completion ──

@@ -1,0 +1,336 @@
+#![loose]
+//============================================================================
+// Fondi 0.0.01 Standard Library — Manifold Columnar & Space-Filling Module
+// Module: utso/manifold/mod.fd
+//============================================================================
+// WHY: Re-exports `stambha_manifold` primitives (`EntropyCol`, BitWeaving/V,
+// 6-step ALU dilated Morton & Hilbert curves, cache-oblivious vEB trees) and
+// wraps them into multi-column `ShannonPackTable`, strip-mined SWAR helpers,
+// and cache-aware `ManifoldTensor` matrix operations.
+
+include "utso/cmc/stambha_manifold.fd"
+
+// ── 1. Multi-Column Shannon Entropy-Packed Table ────────────────────────────
+struct ShannonPackTable
+    spt_cols: list
+    spt_col_names: list
+    spt_nrows: i64
+end
+
+fn shannon_table_new(nrows: i64) -> ShannonPackTable
+    cap = nrows
+    if cap < 1
+        cap = 64
+    end
+    tbl = ShannonPackTable()
+    tbl.spt_cols = list()
+    tbl.spt_col_names = list()
+    tbl.spt_nrows = cap
+    return tbl
+end
+
+fn shannon_table_add_col(tbl: ShannonPackTable, name: str, min_v: i64, max_v: i64) -> i64
+    if tbl == 0
+        return -1
+    end
+    col = ecol_new(min_v, max_v, tbl.spt_nrows)
+    idx = len(tbl.spt_cols)
+    push(tbl.spt_cols, col)
+    push(tbl.spt_col_names, name)
+    return idx
+end
+
+fn shannon_table_set(tbl: ShannonPackTable, col_idx: i64, row_idx: i64, val: i64) -> i64
+    if tbl == 0 or col_idx < 0 or col_idx >= len(tbl.spt_cols)
+        return -1
+    end
+    return ecol_set(tbl.spt_cols[col_idx], row_idx, val)
+end
+
+fn shannon_table_get(tbl: ShannonPackTable, col_idx: i64, row_idx: i64) -> i64
+    if tbl == 0 or col_idx < 0 or col_idx >= len(tbl.spt_cols)
+        return 0
+    end
+    return ecol_get(tbl.spt_cols[col_idx], row_idx)
+end
+
+fn shannon_table_sum_col(tbl: ShannonPackTable, col_idx: i64) -> i64
+    if tbl == 0 or col_idx < 0 or col_idx >= len(tbl.spt_cols)
+        return 0
+    end
+    return ecol_sum_strip_mined(tbl.spt_cols[col_idx])
+end
+
+fn shannon_table_count_ge(tbl: ShannonPackTable, col_idx: i64, threshold: i64) -> i64
+    if tbl == 0 or col_idx < 0 or col_idx >= len(tbl.spt_cols)
+        return 0
+    end
+    return ecol_count_ge_bitweave(tbl.spt_cols[col_idx], threshold)
+end
+
+fn shannon_table_cols(tbl: ShannonPackTable) -> i64
+    if tbl == 0
+        return 0
+    end
+    return len(tbl.spt_cols)
+end
+
+fn shannon_table_rows(tbl: ShannonPackTable) -> i64
+    if tbl == 0
+        return 0
+    end
+    return tbl.spt_nrows
+end
+
+fn shannon_table_total_bits(tbl: ShannonPackTable) -> i64
+    if tbl == 0
+        return 0
+    end
+    total = 0
+    i = 0
+    nc = len(tbl.spt_cols)
+    while i < nc
+        c = tbl.spt_cols[i]
+        total = total + (c.ec_len * c.ec_bits)
+        i = i + 1
+    end
+    return total
+end
+
+// ── 2. Strip-Mined SWAR Reduction & Bit Helpers ─────────────────────────────
+fn swar_popcount64(x: i64) -> i64
+    return _stb_popcount64(x)
+end
+
+fn swar_sum_strip_mined(arr: list) -> i64
+    // WHY: Unrolled 4-accumulator 64-element strip-mined summation breaks
+    // loop-carried dependency chains so superscalar ALUs execute in parallel.
+    if arr == 0
+        return 0
+    end
+    n = len(arr)
+    total = 0
+    s = 0
+    while s < n
+        e = s + 64
+        if e > n
+            e = n
+        end
+        a0 = 0
+        a1 = 0
+        a2 = 0
+        a3 = 0
+        i = s
+        while i + 3 < e
+            a0 = a0 + arr[i]
+            a1 = a1 + arr[i + 1]
+            a2 = a2 + arr[i + 2]
+            a3 = a3 + arr[i + 3]
+            i = i + 4
+        end
+        while i < e
+            a0 = a0 + arr[i]
+            i = i + 1
+        end
+        total = total + a0 + a1 + a2 + a3
+        s = e
+    end
+    return total
+end
+
+// ── 3. Hilbert 2D Inverse Decoder ───────────────────────────────────────────
+fn hilbert2d_decode(n_pow2: i64, d: i64) -> list
+    // WHY: Exact inverse of `hilbert2d_encode` over an N x N power-of-two grid.
+    if n_pow2 <= 0 or (n_pow2 & (n_pow2 - 1)) != 0 or d < 0
+        return [-1, -1]
+    end
+    t = d
+    x = 0
+    y = 0
+    s = 1
+    while s < n_pow2
+        rx = 1 & (t / 2)
+        ry = 1 & (t ^ rx)
+        if ry == 0
+            if rx == 1
+                x = (s - 1) - x
+                y = (s - 1) - y
+            end
+            tmp = x
+            x = y
+            y = tmp
+        end
+        x = x + (s * rx)
+        y = y + (s * ry)
+        t = t / 4
+        s = s * 2
+    end
+    return [x, y]
+end
+
+// ── 4. Cache-Aware Matrix & Tensor Helpers ──────────────────────────────────
+struct ManifoldTensor
+    mt_rows: i64
+    mt_cols: i64
+    mt_data: list
+end
+
+fn manifold_tensor_new(rows: i64, cols: i64, fill_val: i64) -> ManifoldTensor
+    r = rows
+    c = cols
+    if r < 0
+        r = 0
+    end
+    if c < 0
+        c = 0
+    end
+    sz = r * c
+    data = list()
+    i = 0
+    while i < sz
+        push(data, fill_val)
+        i = i + 1
+    end
+    t = ManifoldTensor()
+    t.mt_rows = r
+    t.mt_cols = c
+    t.mt_data = data
+    return t
+end
+
+fn manifold_tensor_zeros(rows: i64, cols: i64) -> ManifoldTensor
+    return manifold_tensor_new(rows, cols, 0)
+end
+
+fn manifold_tensor_get(t: ManifoldTensor, r: i64, c: i64) -> i64
+    if t == 0 or r < 0 or r >= t.mt_rows or c < 0 or c >= t.mt_cols
+        return 0
+    end
+    return t.mt_data[(r * t.mt_cols) + c]
+end
+
+fn manifold_tensor_set(t: ManifoldTensor, r: i64, c: i64, val: i64) -> i64
+    if t == 0 or r < 0 or r >= t.mt_rows or c < 0 or c >= t.mt_cols
+        return 0
+    end
+    list_set(t.mt_data, (r * t.mt_cols) + c, val)
+    return 1
+end
+
+fn manifold_dot(a: list, b: list) -> i64
+    if a == 0 or b == 0
+        return 0
+    end
+    n = len(a)
+    if len(b) < n
+        n = len(b)
+    end
+    s0 = 0
+    s1 = 0
+    s2 = 0
+    s3 = 0
+    i = 0
+    while i + 3 < n
+        s0 = s0 + (a[i] * b[i])
+        s1 = s1 + (a[i + 1] * b[i + 1])
+        s2 = s2 + (a[i + 2] * b[i + 2])
+        s3 = s3 + (a[i + 3] * b[i + 3])
+        i = i + 4
+    end
+    while i < n
+        s0 = s0 + (a[i] * b[i])
+        i = i + 1
+    end
+    return s0 + s1 + s2 + s3
+end
+
+fn manifold_transpose(t: ManifoldTensor) -> ManifoldTensor
+    if t == 0
+        return manifold_tensor_zeros(0, 0)
+    end
+    out = manifold_tensor_zeros(t.mt_cols, t.mt_rows)
+    r = 0
+    while r < t.mt_rows
+        c = 0
+        while c < t.mt_cols
+            list_set(out.mt_data, (c * out.mt_cols) + r, t.mt_data[(r * t.mt_cols) + c])
+            c = c + 1
+        end
+        r = r + 1
+    end
+    return out
+end
+
+fn manifold_matmul(a: ManifoldTensor, b: ManifoldTensor) -> ManifoldTensor
+    // WHY: Uses transposed B so inner dot-product accesses both A[i,*] and BT[j,*]
+    // sequentially in memory for cache-line spatial locality.
+    if a == 0 or b == 0 or a.mt_cols != b.mt_rows
+        return manifold_tensor_zeros(0, 0)
+    end
+    m = a.mt_rows
+    k_dim = a.mt_cols
+    n = b.mt_cols
+    bt = manifold_transpose(b)
+    out = manifold_tensor_zeros(m, n)
+    i = 0
+    while i < m
+        a_off = i * k_dim
+        j = 0
+        while j < n
+            b_off = j * k_dim
+            acc0 = 0
+            acc1 = 0
+            k = 0
+            while k + 1 < k_dim
+                acc0 = acc0 + (a.mt_data[a_off + k] * bt.mt_data[b_off + k])
+                acc1 = acc1 + (a.mt_data[a_off + k + 1] * bt.mt_data[b_off + k + 1])
+                k = k + 2
+            end
+            if k < k_dim
+                acc0 = acc0 + (a.mt_data[a_off + k] * bt.mt_data[b_off + k])
+            end
+            list_set(out.mt_data, (i * n) + j, acc0 + acc1)
+            j = j + 1
+        end
+        i = i + 1
+    end
+    return out
+end
+
+fn manifold_morton_pack_tensor(t: ManifoldTensor) -> list
+    // WHY: Maps (r, c) entries to Z-order Morton indices for cache-oblivious
+    // 2D tile traversals without pointer chasing.
+    out = list()
+    if t == 0 or t.mt_rows <= 0 or t.mt_cols <= 0
+        return out
+    end
+    max_m = 0
+    r = 0
+    while r < t.mt_rows
+        c = 0
+        while c < t.mt_cols
+            m = morton2d_encode(c, r)
+            if m > max_m
+                max_m = m
+            end
+            c = c + 1
+        end
+        r = r + 1
+    end
+    i = 0
+    while i <= max_m
+        push(out, 0)
+        i = i + 1
+    end
+    r = 0
+    while r < t.mt_rows
+        c = 0
+        while c < t.mt_cols
+            m = morton2d_encode(c, r)
+            list_set(out, m, t.mt_data[(r * t.mt_cols) + c])
+            c = c + 1
+        end
+        r = r + 1
+    end
+    return out
+end

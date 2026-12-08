@@ -18,7 +18,7 @@ include "src/compiler/middleend/ir/ir_verifier.fd"
 
 fn _prb_is_const_val v
     if v == 0 return 0 end
-    if v.kind == VAL_KIND_CONST return 1 end
+    if v.val_kind == VAL_KIND_CONST return 1 end
     return 0
 end
 

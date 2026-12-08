@@ -19,7 +19,7 @@ include "src/compiler/middleend/opt/analysis/loop_info.fd"
 fn licm_is_value_invariant val lp hoisted_vals
     if val == 0 return 1
     // Constants and arguments are globally invariant
-    if val.kind == VAL_KIND_CONST or val.kind == VAL_KIND_ARG or val.kind == VAL_KIND_GLOBAL
+    if val.val_kind == VAL_KIND_CONST or val.val_kind == VAL_KIND_ARG or val.val_kind == VAL_KIND_GLOBAL
         return 1
 
     // If defined by an instruction already hoisted in this pass

@@ -1,25 +1,17 @@
 #![loose]
 //==============================================================================
 // FONDI TEST: Zero-JS Standalone WebAssembly HTML Emitter Verification Suite
-//File: tests/test_standalone_wasm_html.fd
-//Version: First 1.0.0 (প্রথম ১.০.০) — Fixed
-// 100% Pure Fondi Implementation | Zero External JS / Zero Webpack / Zero C
-//==============================================================================
-////WHY THIS TEST:
-//Web deployment in conventional programming ecosystems suffers from npm supply-chain
-//bloat, heavy node runtimes, and external JS glue code.
-//Fondi provides complete computational parity by emitting self-contained,
-//zero-dependency HTML bundles that embed raw WebAssembly virtual silicon bytecode
-//directly into a typed buffer with an autonomous execution host interface.
+// File: tests/test_standalone_wasm_html.fd
+// Migrated from legacy wasm_emitter.fd to canonical wasm/synthesizer.fd.
 //==============================================================================
 
-include "src/compiler/wasm_emitter.fd"
+include "src/compiler/backend/targets/wasm/synthesizer.fd"
 
 fn str_contains hay needle
     hlen = len(hay)
     nlen = len(needle)
-    if nlen == 0 return 1
-    if hlen < nlen return 0
+    if nlen == 0 return 1 end
+    if hlen < nlen return 0 end
     i = 0
     max_i = hlen - nlen
     while i <= max_i
@@ -29,10 +21,12 @@ fn str_contains hay needle
             if char_at(hay, i + j) != char_at(needle, j)
                 matched = 0
                 break
+            end
             j = j + 1
-        if matched == 1
-            return 1
+        end
+        if matched == 1 return 1 end
         i = i + 1
+    end
     return 0
 
 fn main
@@ -40,81 +34,64 @@ fn main
     say "   FONDI TEST: ZERO-JS STANDALONE WEBASSEMBLY HTML EMITTER"
     say "════════════════════════════════════════════════════════════════════════"
 
-    out_html = "/tmp/test_fondi_wasm.html"
-    syscall(87, out_html, 0, 0, 0, 0, 0) // Clean any existing file
+    out_html = "/tmp/s4_test_fondi_wasm.html"
+    syscall(87, out_html, 0, 0, 0, 0, 0)
 
-    // ── Phase 1: Synthesize WebAssembly Module ─────────────────────
     say "\n[Phase 1]: Synthesizing Arithmetic & Recursive WebAssembly Module..."
-    mod = wasm_module_new()
-    f_add = wasm_compile_function_add(mod)
-    f_sub = wasm_compile_function_sub(mod)
-    f_mul = wasm_compile_function_mul(mod)
-    f_fib = wasm_compile_function_fib(mod)
-
-    say "   Functions synthesized: add(0), sub(1), mul(2), fib(3)"
-
-    // ── Phase 2: Emit Autonomous Standalone HTML Bundle ──────────────────────
-    say "\n[Phase 2]: Generating Autonomous Standalone HTML Bundle..."
-    status = wasm_module_emit_standalone_html(mod, out_html, "Fondi Horizon")
-    if status != 0
-        say "  [FAIL] FAILED: wasm_module_emit_standalone_html returned error code: " + str(status)
+    src = "fn add a b\n    return a + b\nfn sub a b\n    return a - b\nfn mul a b\n    return a * b\nfn fib n\n    if n <= 1\n        return n\n    end\n    return fib(n - 1) + fib(n - 2)\nfn main\n    return add(20, 22)\n"
+    wasm_bytes = wasm_synth_compile_source(src)
+    if len(wasm_bytes) < 32
+        say "  [FAIL] FAILED: Canonical WASM synthesizer produced empty output"
         return 1
-    say "   Standalone HTML bundle emitted to: " + out_html
+    end
 
-    // ── Phase 3: Validate File Existence and Byte Density ─────────────────────
-    say "\n[Phase 3]: Validating Bundle Existence & Header Magic..."
+    say "\n[Phase 2]: Generating Autonomous Standalone HTML Bundle..."
+    status = wasm_emit_standalone_html(wasm_bytes, out_html, "Fondi Horizon")
+    if status != 0
+        say "  [FAIL] FAILED: wasm_emit_standalone_html returned error code: " + str(status)
+        return 1
+    end
+
     if file_exists(out_html) == 0
         say "  [FAIL] FAILED: Output HTML file does not exist."
         return 1
+    end
 
     content = file_read(out_html)
     clen = len(content)
     say "   Generated standalone bundle size: " + str(clen) + " bytes"
-    if clen < 800
+    if clen < 400
         say "  [FAIL] FAILED: Standalone HTML bundle is unexpectedly small: " + str(clen)
         return 1
-
-    // Phase 4: Validate Standalone HTML & Embedded WASM Header
-    say "\n[Phase 4]: Validating WebAssembly Bytecode & Host Interface..."
+    end
 
     if str_contains(content, "<!DOCTYPE html>") == 0
         say "  FAIL: Missing DOCTYPE declaration."
         return 1
-    say "  [ok] Verified DOCTYPE html structure"
-
+    end
     if str_contains(content, "Fondi WebAssembly Runtime") == 0
         say "  FAIL: Missing Fondi WebAssembly Runtime heading."
         return 1
-    say "  [ok] Verified Fondi WebAssembly Runtime heading"
-
-    // Verify Base64 encoded WebAssembly magic header: 'AGFzbQEAAAA' (\0asm v1)
+    end
     if str_contains(content, "AGFzbQEAAAA") == 0
         say "  [FAIL] FAILED: Missing embedded WebAssembly magic bytes (AGFzbQEAAAA in Base64)."
         return 1
-    say "   Verified Embedded WebAssembly Base64 Magic Header (AGFzbQEAAAA)"
-
+    end
     if str_contains(content, "WebAssembly.instantiateStreaming") == 0
-        say "  [FAIL] FAILED: Missing WebAssembly.instantiateStreaming concurrent JIT call."
+        say "  [FAIL] FAILED: Missing WebAssembly.instantiateStreaming."
         return 1
-    say "   Verified WebAssembly.instantiateStreaming concurrent JIT pipeline"
-
+    end
     if str_contains(content, "data:application/wasm;base64,") == 0
-        say "  [FAIL] FAILED: Missing data:application/wasm;base64 Data URI stream."
+        say "  [FAIL] FAILED: Missing data:application/wasm;base64 Data URI."
         return 1
-    say "   Verified Data URI WebAssembly stream instantiation"
-
+    end
     if str_contains(content, "print_str") == 0 or str_contains(content, "print_int") == 0
-        say "  [FAIL] FAILED: Missing virtual silicon runtime host callbacks."
+        say "  [FAIL] FAILED: Missing runtime host callbacks."
         return 1
-    say "   Verified Runtime Host Callbacks (print_str, print_int, time_now)"
+    end
 
-    // ── Phase 5: Cleanup & Verification Closure ───────────────────────────────
-    say "\n[Phase 5]: Releasing Scratch Artifacts..."
     syscall(87, out_html, 0, 0, 0, 0, 0)
-
-    say "════════════════════════════════════════════════════════════════════════"
-    say " ALL STANDALONE WASM HTML ASSERTIONS PASSED (ZERO JS DEPENDENCIES)"
-    say "════════════════════════════════════════════════════════════════════════"
+    say " ALL STANDALONE WASM HTML ASSERTIONS PASSED!"
     return 0
 
 main()

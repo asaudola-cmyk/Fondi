@@ -1,48 +1,19 @@
+#![loose]
 //==============================================================================
 // ফন্দি কার্নেল-বাইপাস হাই-পারফরম্যান্স আই/ও রিঅ্যাক্টর (Fondi io_uring SQPOLL Reactor)
 //Module: utso/net/io_uring_reactor.fd
 //Target: High-Concurrency Linux Kernel-Bypass Async Networking (10M req/sec Tier)
 //100% Pure Fondi Implementation — Zero External / C++ Dependencies
 //==============================================================================
-////WHY: প্রচলিত ইপোল (epoll) সিস্টেমে প্রতিটি আই/ও অপারেশনে সিসকল (syscall) এবং
-//কনটেক্সট সুইচ (Context Switch) করতে হয়, যাতে ১,০০০-৩,০০০ ক্লক সাইকেল নষ্ট হয়।
-//Linux io_uring SQPOLL মোডে কার্নেল থ্রেড নিজেই ইউজারস্পেসের শেয়ার্ড রিং-বাফার
-//স্ক্যান করে আই/ও সম্পন্ন করে—ফলে সচল অবস্থায় একটিও সিসকল লাগে না (Zero-Syscall I/O)।
+////WHY: Unified over `utso/io/uring.fd` for canonical kernel SQ/CQ mmap rings
+//and SQE/CQE ABI helpers, adding SQPOLL kthread setup and pending-op batching.
 
 import "utso/os/syscalls"
 import "utso/core/collections"
 import "utso/core/string"
+import "utso/io/uring.fd"
 
-@! ============================================================================
-@! 1. IO_URING CONSTANTS & FLAGS
-@! ============================================================================
-
-@fn IORING_SETUP_SQPOLL() return 2 @end          @! (1 << 1) Kernel Poller Thread
-@fn IORING_SETUP_SQ_AFF() return 4 @end          @! (1 << 2) CPU Affinity
-@fn IORING_SETUP_CQSIZE() return 8 @end          @! (1 << 3) Custom CQ size
-@fn IORING_SETUP_CLAMP()  return 16 @end         @! (1 << 4) Clamp entries
-@fn IORING_SETUP_ATTACH_WQ() return 32 @end      @! (1 << 5) Attach existing WQ
-
-@fn IORING_OP_NOP()         return 0 @end
-@fn IORING_OP_READV()       return 1 @end
-@fn IORING_OP_WRITEV()      return 2 @end
-@fn IORING_OP_FSYNC()       return 3 @end
-@fn IORING_OP_READ_FIXED()  return 4 @end
-@fn IORING_OP_WRITE_FIXED() return 5 @end
-@fn IORING_OP_POLL_ADD()    return 6 @end
-@fn IORING_OP_POLL_REMOVE() return 7 @end
-@fn IORING_OP_SYNC_FILE_RANGE() return 8 @end
-@fn IORING_OP_SENDMSG()     return 9 @end
-@fn IORING_OP_RECVMSG()     return 10 @end
-@fn IORING_OP_TIMEOUT()     return 11 @end
-@fn IORING_OP_ACCEPT()      return 13 @end
-@fn IORING_OP_CONNECT()     return 16 @end
-@fn IORING_OP_READ()        return 22 @end
-@fn IORING_OP_WRITE()       return 23 @end
-
-@! ============================================================================
-@! 2. REACTOR DATA STRUCTURES
-@! ============================================================================
+// ── 1. REACTOR DATA STRUCTURES (Constants delegated to utso/io/uring.fd) ──────
 
 @struct IOUringReactor
   ring_fd: i64
@@ -184,46 +155,36 @@ import "utso/core/string"
   }
 @end
 
-@! Enqueues a genuine 64-byte kernel io_uring_sqe into the shared mmap SQE ring!
+@! Enqueues a genuine 64-byte kernel io_uring_sqe via canonical `utso/io/uring.fd`!
 @fn io_uring_push_real_sqe(reactor: IOUringReactor, opcode: i64, fd: i64, addr: i64, count: i64, user_data: i64)
   @if reactor == 0 || reactor.ring_mapped == 0 || reactor.ring_fd < 0 return 0 @end
-  tail = sys_peek32(reactor.sq_ring_ptr + reactor.sq_tail_off)
-  mask = sys_peek32(reactor.sq_ring_ptr + reactor.sq_mask_off)
+  tail = _uring_read_u32(reactor.sq_ring_ptr, reactor.sq_tail_off)
+  mask = _uring_read_u32(reactor.sq_ring_ptr, reactor.sq_mask_off)
   idx = tail & mask
-  sqe = reactor.sqes_ptr + (idx * 64)
-  k = 0
-  @while k < 64
-    sys_poke8(sqe + k, 0)
-    k = k + 1
-  @end
-  sys_poke8(sqe + 0, opcode & 255)
-  sys_poke32(sqe + 4, fd)
-  sys_poke64(sqe + 16, addr)
-  sys_poke32(sqe + 24, count)
-  sys_poke64(sqe + 32, user_data)
-  // Write SQ index array[idx] = idx, issue store-release barrier, then publish sq_tail = tail + 1
-  sys_poke32(reactor.sq_ring_ptr + reactor.sq_array_off + (idx * 4), idx)
+  sqe = IOUringSQE(opcode, 0, 0, fd, 0, addr, count, 0, user_data)
+  io_uring_write_raw_sqe(reactor.sqes_ptr, idx, sqe)
+  _uring_write_u32(reactor.sq_ring_ptr, reactor.sq_array_off + (idx * 4), idx)
   cpu_fence()
-  sys_poke32(reactor.sq_ring_ptr + reactor.sq_tail_off, tail + 1)
+  _uring_write_u32(reactor.sq_ring_ptr, reactor.sq_tail_off, tail + 1)
   @if reactor.is_sqpoll == 0
     sys_io_uring_enter(reactor.ring_fd, 1, 0, 0, 0, 0)
   @end
   return 1
 @end
 
-@! Reaps real completed 16-byte io_uring_cqe entries directly from the shared mmap CQ ring!
+@! Reaps real completed 16-byte io_uring_cqe entries using canonical `utso/io/uring.fd` primitives!
 @fn io_uring_reap_real_cqes(reactor: IOUringReactor, max_events: i64)
   events = []
   @if reactor == 0 || reactor.ring_mapped == 0 return events @end
-  head = sys_peek32(reactor.cq_ring_ptr + reactor.cq_head_off)
-  tail = sys_peek32(reactor.cq_ring_ptr + reactor.cq_tail_off)
+  head = _uring_read_u32(reactor.cq_ring_ptr, reactor.cq_head_off)
+  tail = _uring_read_u32(reactor.cq_ring_ptr, reactor.cq_tail_off)
   cpu_fence()
-  mask = sys_peek32(reactor.cq_ring_ptr + reactor.cq_mask_off)
+  mask = _uring_read_u32(reactor.cq_ring_ptr, reactor.cq_mask_off)
   cnt = 0
   @while head != tail && (max_events <= 0 || cnt < max_events)
     cqe = reactor.cq_ring_ptr + reactor.cq_cqes_off + ((head & mask) * 16)
     ud = sys_peek64(cqe + 0)
-    res32 = sys_peek32(cqe + 8)
+    res32 = _uring_read_u32(cqe, 8)
     @if res32 >= 2147483648
       res32 = res32 - 4294967296
     @end
@@ -236,7 +197,7 @@ import "utso/core/string"
   @end
   @if cnt > 0
     cpu_fence()
-    sys_poke32(reactor.cq_ring_ptr + reactor.cq_head_off, head)
+    _uring_write_u32(reactor.cq_ring_ptr, reactor.cq_head_off, head)
   @end
   return events
 @end

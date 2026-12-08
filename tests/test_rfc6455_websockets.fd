@@ -4,7 +4,7 @@
 // Tests FIPS 180-1 SHA-1, RFC 4648 Base64, Handshake Derivation, and Frame Masking
 //==============================================================================
 
-include "utso/net/ws_engine.fd"
+include "utso/net/websocket.fd"
 
 fn assert_true cond test_name
     if cond == 0

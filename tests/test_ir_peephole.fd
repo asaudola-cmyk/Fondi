@@ -1,151 +1,82 @@
 #![loose]
-//tests/test_ir_peephole.fd
-//Validates 3AC IR-level Peephole Optimizer
-import "compiler/backend/fondi_ir"
-import "compiler/middleend/ir_peephole"
-import "utso/io"
+//==============================================================================
+// tests/test_ir_peephole.fd
+// Migrated from legacy middleend/ir_peephole.fd to canonical
+// src/compiler/middleend/ir/ir_module.fd +
+// src/compiler/middleend/opt/passes/pass_peephole.fd.
+//==============================================================================
 
-@fn main()
-  say("Testing IR Peephole Optimizer...")
-  
-  // Create an IR instruction: ADD r0, r1, 0
-  inst = {
-    inst_op: "ADD",
-    dest: "r0",
-    inst_type: 1,
-    op: "+",
-    left: 1,
-    right: 0,
-    ptr: 0,
-    inst_val: 0,
-    target: 0,
-    cond: 0,
-    true_target: 0,
-    false_target: 0,
-    nr: 0,
-    stride: 0,
-    args: [],
-    incoming: [],
-    is_terminator: 0,
-    cmp_op: "",
-    align: 0,
-    inst_elem_type: 0,
-    target_label: "",
-    then_label: "",
-    else_label: "",
-    callee: ""
-  }
-  
-  opt_inst = ir_peephole_simplify_inst(inst)
-  if ir_opt_str_eq(opt_inst.op, "MOV") == 1
-    say("PASS: x + 0 optimized to MOV x")
-  else
-    say("FAIL: x + 0 not optimized")
-  end
+include "src/compiler/middleend/ir/ir_module.fd"
+include "src/compiler/middleend/opt/passes/pass_peephole.fd"
 
-  // Create an IR instruction: MUL r2, r3, 1
-  inst2 = {
-    inst_op: "MUL",
-    dest: "r2",
-    inst_type: 1,
-    op: "*",
-    left: 3,
-    right: 1,
-    ptr: 0,
-    inst_val: 1,
-    target: 0,
-    cond: 0,
-    true_target: 0,
-    false_target: 0,
-    nr: 0,
-    stride: 0,
-    args: [],
-    incoming: [],
-    is_terminator: 0,
-    cmp_op: "",
-    align: 0,
-    inst_elem_type: 0,
-    target_label: "",
-    then_label: "",
-    else_label: "",
-    callee: ""
-  }
-  
-  opt_inst2 = ir_peephole_simplify_inst(inst2)
-  if ir_opt_str_eq(opt_inst2.op, "MOV") == 1
-    say("PASS: x * 1 optimized to MOV x")
-  else
-    say("FAIL: x * 1 not optimized")
-  end
+fn assert_true cond msg
+    if cond == 0
+        say "FAIL: " + msg
+        exit(1)
+    end
+    say "PASS: " + msg
+    return 1
 
-  // Test 3: MUL r4, r5, 8 -> SHL r4, r5, 3
-  inst3 = {
-    inst_op: "MUL",
-    dest: "r4",
-    inst_type: 1,
-    op: "*",
-    left: 5,
-    right: 8,
-    ptr: 0,
-    inst_val: 8,
-    target: 0,
-    cond: 0,
-    true_target: 0,
-    false_target: 0,
-    nr: 0,
-    stride: 0,
-    args: [],
-    incoming: [],
-    is_terminator: 0,
-    cmp_op: "",
-    align: 0,
-    inst_elem_type: 0,
-    target_label: "",
-    then_label: "",
-    else_label: "",
-    callee: ""
-  }
-  opt_inst3 = ir_peephole_simplify_inst(inst3)
-  if ir_opt_str_eq(opt_inst3.op, "SHL") == 1 && opt_inst3.inst_val == 3
-    say("PASS: x * 8 optimized to SHL x, 3")
-  else
-    say("FAIL: x * 8 not optimized to SHL")
-  end
+fn main
+    say "Testing Canonical SSA IR Peephole Optimizer..."
 
-  // Test 4: MOD r6, r7, 16 -> AND r6, r7, 15
-  inst4 = {
-    inst_op: "MOD",
-    dest: "r6",
-    inst_type: 1,
-    op: "%",
-    left: 7,
-    right: 16,
-    ptr: 0,
-    inst_val: 16,
-    target: 0,
-    cond: 0,
-    true_target: 0,
-    false_target: 0,
-    nr: 0,
-    stride: 0,
-    args: [],
-    incoming: [],
-    is_terminator: 0,
-    cmp_op: "",
-    align: 0,
-    inst_elem_type: 0,
-    target_label: "",
-    then_label: "",
-    else_label: "",
-    callee: ""
-  }
-  opt_inst4 = ir_peephole_simplify_inst(inst4)
-  if ir_opt_str_eq(opt_inst4.op, "AND") == 1 && opt_inst4.inst_val == 15
-    say("PASS: x % 16 optimized to AND x, 15")
-  else
-    say("FAIL: x % 16 not optimized to AND")
-  end
+    mod = ir_module_new("test_peephole")
+    fn_obj = ir_function_new("peep_fn", "i64")
+    p_x = ssa_value_new_arg("%x", "i64")
+    ir_function_add_param(fn_obj, p_x)
+    ir_module_add_function(mod, fn_obj)
+    bb = fn_obj.entry_block
 
-  say("ALL IR PEEPHOLE TESTS PASSED")
-  return 0
-@end
+    c0 = ssa_value_new_const(0, "i64")
+    c1 = ssa_value_new_const(1, "i64")
+    c8 = ssa_value_new_const(8, "i64")
+
+    // Test 1: x + 0 -> x
+    v1 = ssa_value_new_inst("%v1", "i64", 0)
+    i1 = ir_build_binop(1, OP_ADD, v1, p_x, c0)
+    r1 = peephole_simplify_inst(i1)
+    assert_true(r1 == p_x, "x + 0 simplified directly to x")
+
+    // Test 2: x * 1 -> x
+    v2 = ssa_value_new_inst("%v2", "i64", 0)
+    i2 = ir_build_binop(2, OP_MUL, v2, p_x, c1)
+    r2 = peephole_simplify_inst(i2)
+    assert_true(r2 == p_x, "x * 1 simplified directly to x")
+
+    // Test 3: x * 8 -> x << 3 (strength reduction in-place)
+    v3 = ssa_value_new_inst("%v3", "i64", 0)
+    i3 = ir_build_binop(3, OP_MUL, v3, p_x, c8)
+    r3 = peephole_simplify_inst(i3)
+    assert_true(r3 == 0 and i3.op == OP_SHL and get(i3.operands, 1).const_val == 3, "x * 8 strength-reduced to OP_SHL x, 3")
+
+    // Test 4: x - x -> 0, x ^ x -> 0
+    v4 = ssa_value_new_inst("%v4", "i64", 0)
+    i4 = ir_build_binop(4, OP_SUB, v4, p_x, p_x)
+    r4 = peephole_simplify_inst(i4)
+    assert_true(r4 != 0 and r4.kind == VAL_KIND_CONST and r4.const_val == 0, "x - x simplified to const 0")
+
+    v5 = ssa_value_new_inst("%v5", "i64", 0)
+    i5 = ir_build_binop(5, OP_XOR, v5, p_x, p_x)
+    r5 = peephole_simplify_inst(i5)
+    assert_true(r5 != 0 and r5.kind == VAL_KIND_CONST and r5.const_val == 0, "x ^ x simplified to const 0")
+
+    // Test 5: neg(neg(x)) -> x
+    v_neg1 = ssa_value_new_inst("%n1", "i64", 0)
+    i_neg1 = ir_build_neg(6, v_neg1, p_x)
+    v_neg2 = ssa_value_new_inst("%n2", "i64", 0)
+    i_neg2 = ir_build_neg(7, v_neg2, v_neg1)
+    r_neg = peephole_simplify_inst(i_neg2)
+    assert_true(r_neg == p_x, "neg(neg(x)) simplified to x")
+
+    // Test 6: Full pass_peephole_run across block
+    basic_block_append_inst(bb, i1)
+    basic_block_append_inst(bb, ir_build_ret(8, v1))
+    hits = pass_peephole_run(fn_obj)
+    assert_true(hits >= 1, "pass_peephole_run simplified block instructions")
+    ret_i = get(bb.instructions, len(bb.instructions) - 1)
+    assert_true(get(ret_i.operands, 0) == p_x, "pass_peephole_run rewrote return operand to x")
+
+    say "ALL IR PEEPHOLE TESTS PASSED"
+    return 0
+
+main()

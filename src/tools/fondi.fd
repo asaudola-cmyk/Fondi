@@ -2037,7 +2037,7 @@ fn main
             elif (cur == "--target" or cur == "-target") and ai + 1 < argc
                 ai = ai + 1
                 push(extra_flags, "--target=" + get(args, ai))
-            elif (cur == "--base-addr" or cur == "--entry" or cur == "--cache-dir" or cur == "--emit") and ai + 1 < argc
+            elif (cur == "--base-addr" or cur == "--entry" or cur == "--cache-dir" or cur == "--emit" or cur == "--sim-seed") and ai + 1 < argc
                 ai = ai + 1
                 push(extra_flags, cur + "=" + get(args, ai))
             elif cur == "--incremental" or cur == "-i"

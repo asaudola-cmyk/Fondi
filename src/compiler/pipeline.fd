@@ -57,6 +57,7 @@ import "src/compiler/semantics/purity_analyzer.fd"
 import "src/compiler/semantics/math_proof.fd"
 import "src/compiler/semantics/kavach_shield.fd"
 import "src/compiler/semantics/cmc_verifier.fd"
+import "src/compiler/semantics/monomorphize_ast.fd"
 
 //Subsystem 5: Middle-End SSA Lowering, Comptime Supercompilation & Optimization Pass Manager
 include "src/compiler/middleend/ast_to_ssa.fd"
@@ -91,6 +92,7 @@ import "src/compiler/backend/formats/pe/pe_writer.fd"
 include "src/compiler/backend/formats/bare/bare_writer.fd"
 include "src/compiler/backend/formats/lpo/lpo_format.fd"
 include "src/compiler/backend/formats/lpo/fdg_cache.fd"
+import "src/compiler/backend/formats/proof_section.fd"
 
 //WHY: Declarations as zero-argument functions enable seamless compile-time identifier resolution
 //across all decoupled compiler stages without relying on top-level stack variable allocation.
@@ -2859,6 +2861,7 @@ fn pipeline_build_ast_declarations toks src_path
     cur_impl_col = 0
     cur_impl_line = 0
     pending_linear_struct = 0
+    pending_cmc_attrs = ""
 
     while get(pos_box, 0) < toks.len()
         while get(pos_box, 0) < toks.len()
@@ -2903,6 +2906,10 @@ fn pipeline_build_ast_declarations toks src_path
         // Skip top-level hardware/silicon & strictness attribute directives before declarations
         if k == TOK_IDENT() and txt == "@linear"
             pending_linear_struct = 1
+            list_set(pos_box, 0, cp + 1)
+            continue
+        elif k == TOK_IDENT() and (str_starts_with(txt, "@cmc_") == 1 or txt == "@constant_time" or txt == "@no_alloc" or txt == "@reversible")
+            pending_cmc_attrs = pending_cmc_attrs + " " + txt + " "
             list_set(pos_box, 0, cp + 1)
             continue
         elif k == TOK_IDENT() and (txt == "@naked" or txt == "@interrupt" or txt == "@packed" or txt == "@ring0" or txt == "@silicon" or txt == "@strict" or txt == "@fn_strict" or txt == "@strict_types" or txt == "@strict_ownership" or txt == "@strict_proof" or txt == "@kavach" or txt == "@freestanding" or str_starts_with(txt, "@attr_") == 1)
@@ -3349,7 +3356,7 @@ fn pipeline_build_ast_declarations toks src_path
                     if cur_tok.tok_kind == TOK_KW_FN() or cur_tok.tok_kind == TOK_DIR_FN() or cur_tok.tok_kind == TOK_KW_COMPONENT()
                         break
                     end
-                    if cur_tok.tok_kind == TOK_IDENT() and (cur_tok.tok_text == "fn" or cur_tok.tok_text == "কাজ" or cur_tok.tok_text == "@fn" or cur_tok.tok_text == "component" or cur_tok.tok_text == "উপাদান" or cur_tok.tok_text == "@naked" or cur_tok.tok_text == "@interrupt" or cur_tok.tok_text == "@packed" or cur_tok.tok_text == "@align" or cur_tok.tok_text == "@bss")
+                    if cur_tok.tok_kind == TOK_IDENT() and (cur_tok.tok_text == "fn" or cur_tok.tok_text == "কাজ" or cur_tok.tok_text == "@fn" or cur_tok.tok_text == "component" or cur_tok.tok_text == "উপাদান" or cur_tok.tok_text == "@naked" or cur_tok.tok_text == "@interrupt" or cur_tok.tok_text == "@packed" or cur_tok.tok_text == "@align" or cur_tok.tok_text == "@bss" or str_starts_with(cur_tok.tok_text, "@cmc_") == 1 or cur_tok.tok_text == "@constant_time" or cur_tok.tok_text == "@no_alloc" or cur_tok.tok_text == "@reversible")
                         break
                     end
                     if cur_impl_braced == 1 and (cur_tok.tok_kind == TOK_RBRACE() or (cur_tok.tok_kind != TOK_STR() and cur_tok.tok_text == "}"))
@@ -3387,6 +3394,10 @@ fn pipeline_build_ast_declarations toks src_path
                     fn_decl.op = "has_uses"
                     fn_decl.elements = fn_uses_caps
                 end
+            end
+            if pending_cmc_attrs != ""
+                fn_decl.target = pending_cmc_attrs
+                pending_cmc_attrs = ""
             end
             push(decls, fn_decl)
         elif k == TOK_KW_STRUCT() or k == TOK_DIR_STRUCT() or (k == TOK_IDENT() and (txt == "struct" or txt == "গঠন" or txt == "@struct" or txt == "union" or txt == "ইউনিয়ন" or txt == "@union"))
@@ -5549,1131 +5560,6 @@ fn pipeline_str_has_non_ascii s
     end
     return 0
 
-//WHY: Precise memory proof exemption filter preventing false positives on words like "freeze", "renew", "definition".
-//Enforces exact whole-word, prefix (e.g. assert_, panic_), suffix (_new, _free), or inner-word (_create_) matching.
-fn pipeline_is_memory_exempt_fn raw_name
-    // WHY: Struct member methods mutably alter receiver state and aren't closed mathematical scopes.
-    if pipeline_str_contains(raw_name, ".") == 1 return 1 end
-    // Exact stdlib Bengali allocator/wrapper names
-    if raw_name == "মেমরি_বরাদ্দ" or raw_name == "স্ল্যাব_বরাদ্দ" or raw_name == "মেমরি_বরাদ্দ_ক্যাশলাইন" or raw_name == "বরাদ্দ" or raw_name == "তালিকা"
-        return 1
-    end
-    // WHY: Constant getters in ALL_CAPS format are pure primitive returns.
-    if pipeline_is_all_caps(raw_name) == 1 return 1 end
-    // WHY: Normalize function name to lowercase so casing (e.g. Ed25519, Secp256k1, Poly1305, DW_) matches uniformly without case discrepancies.
-    name = str_to_lower(raw_name)
-    if pipeline_str_has_prefix(name, "basicblock_") == 1 or pipeline_str_has_prefix(name, "ssainstr_") == 1 or pipeline_str_has_prefix(name, "ssavalue_") == 1 or pipeline_str_has_prefix(name, "irfunction_") == 1 or pipeline_str_has_prefix(name, "irmodule_") == 1 or pipeline_str_has_prefix(name, "passmanager_") == 1
-        return 1
-    end
-    // WHY: Result and Option monadic constructors allocate heap-backed algebraic wrappers that escape constructor scope.
-    if name == "ok" or name == "err" or name == "some" or name == "none" return 1 end
-    // WHY: Domain engines (AI/LLM, Virtual Machines, OS/Unikernel, Filesystems, Distributed DBs, Quantum, Hardware/GUI) manage persistent global state or heap objects.
-    if pipeline_str_has_prefix(name, "canvas_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "kvm_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "svm_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ext4_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "fs_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "uefi_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "mb2_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "multiboot1_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "micro_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ai_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "llm_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "autodiff_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "backward_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "loss_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "optimizer_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "dataloader_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "topo_sort") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "math_exp") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "int_to_float") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "rope_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "rmsnorm_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "layernorm_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "self_attention_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "mlp_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "transformer_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "gpt_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "flash_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "qreg_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "quantum_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "quant_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "quantize_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "dequantize") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "sample_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "softmax_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "greedy_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "temperature_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "top_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "prng_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "inference_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "xor_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "gguf_") == 1 return 1 end
-    // WHY: Paging, documentation parsers, hardware GHASH authentication, BTree storage engines, and build dependency graphs calculate pointers and streaming states that violate simple closed-scope memory conservation.
-    if pipeline_str_has_prefix(name, "page_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ghash") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "doc_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "btree_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "dep_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "tx_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "recovery_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "fondidb_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "crdt_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "db_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "df_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "webrtc_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "bft_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "gcm_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "kv_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ptrace_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "option_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "h3_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "baremetal_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "microservice_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "dns_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "pipe_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "fast_json_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ffi_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "hnsw_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "fpkg_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "fondirpc_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "mqtt_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "mvcc_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "orm_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "pkcs7_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "scene_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "state_trie_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "unum_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "amx_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "vnni_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "cpu_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "wire_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "tensor_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "app_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "compute_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "raft_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "wal_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "evm_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "http3_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "quic_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "phdr_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "shdr_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "reloc_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "push_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "sys_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "fondi_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "repl_") == 1 return 1 end
-    // WHY: Async fibers, coroutines, schedulers, and channels allocate persistent task contexts and cross-stack queues that outlive the caller scope.
-    if pipeline_str_has_prefix(name, "fiber_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "coroutine_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "scheduler_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "chan_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "channel_") == 1 return 1 end
-    // WHY: Hardware DRM/KMS graphics, framebuffers, async event loops, and GPU bytecode generators manage physical VRAM and kernel drivers.
-    if pipeline_str_has_prefix(name, "drm_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "kms_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "amx_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "browser_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "html_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "css_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "layout_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "raster_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "mesh_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "verilog_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "fb_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "fbdev_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "gui_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "event_loop_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "spirv_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "memo_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "fib_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "tarjan_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "specialize_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "stmt_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "skip_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "unescape_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "val_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "register_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "resolve_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "dw_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "errno_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "darwin_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "windows_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "syscall") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "lexer_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "hashmap_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "deque_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "pq_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "set_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "arr_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "c_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "is_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "to_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "substr") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "eq") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "int_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "float_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "byte_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "color_theme_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "source_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "line_index_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "error_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "diagnostic_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "suggestion_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "snippet_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "levenshtein_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "cli_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "compiler_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ai_opt_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ast_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "token_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "tok_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "scope_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "sym_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "symbol_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "symtab_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "type_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "tc_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ir_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ssa_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "bb_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "basic_block_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "BasicBlock.") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "SSAInstr.") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "SSAValue.") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "IRFunction.") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "IRModule.") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "PassManager.") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "dom_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "dom_tree_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "loop_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "dce_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "cse_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "licm_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "dse_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "inlining_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "monomorph_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "generic_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "dep_graph_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "inc_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "compilation_cache_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "comptime_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "linear_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "peephole_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "silicon_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "modrm_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "sib_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "rex_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "vex2_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "vex3_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "vport_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "pipeline_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "driver_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "codegen_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "asm_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "regalloc_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "arena_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "macro_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "inline_asm_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "inst_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "operand_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "value_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "use_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "target_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "leb128_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "a64_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "avx2_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "auto_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "json_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "dfs_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "cfg_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "pass_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "reg_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "live_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "interval_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "x86_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "arm64_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "wasm_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "webx_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "rv64_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "riscv_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "riscv64_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "verilog_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "elf_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "pe_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "macho_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "dwarf_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "vm_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "win64_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "gpu_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "runner_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "math_proof_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "proof_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ownership_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "const_eval_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "purity_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "char_stream_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "utf8_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "unicode_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "bengali_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "infer_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "const_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "namespace_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "oc_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "subst_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "analyze_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "prove_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "span_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "comment_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "num_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "str_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "mem_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "io_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "file_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "so_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "slab_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "obj_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "inline_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "math_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "pad_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "repeat_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "expand_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "min") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "max") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "malloc") == 1 return 1 end
-    // WHY: Functions dealing with crypto, hashing, networking, buffers, and system I/O allocate escaping return buffers and transient dynamic structures, exempting them from strict zero-delta mathematical scope balance.
-    if pipeline_str_has_prefix(name, "sha_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "sha256_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "sha512_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "md5_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "hmac_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "aes_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "rsa_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ecc_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "poly1305_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "chacha_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "crypto_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "tls_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ssl_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "cipher_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "bip39_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ed25519_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "secp256k1_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "base64_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "hex_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "hash_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "socket_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "net_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "http_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "url_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ws_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ring_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "uring_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "bypass_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "io_uring_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "packet_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "poll_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "epoll_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "tcp_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "udp_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "buf_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "buffer_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "rand_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "random_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "fe_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "fp_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ec_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "pqc_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "kyber_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "x25519_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "x509_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "asn1_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "chacha20_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "tls13_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "vnet_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "virtio_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "xdp_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "prod_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "env_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "dir_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "home_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "proc_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "os_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "conf_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "cmd_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ensure_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "get_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "scalar_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "raw_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "websocket_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "line_eval") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "miller_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ate_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "b64_") == 1 return 1 end
-    // WHY: Benchmarks, test suites, CLI tools, package managers, and assimilators manage allocations in iteration loops that escape closed scopes.
-    if pipeline_str_has_prefix(name, "bench_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "benchmark_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "test_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "pkg_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "web_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "dbg_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "ttd_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "lsp_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "assimilator_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "assimilate_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "installer_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "install_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "uart_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "vga_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "unikernel_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "workspace_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "multiboot_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "multiboot2_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "handle_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "extract_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "document_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "copy_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "count_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "spawn_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "starts_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "show_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "find_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "write_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "read_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "fetch_") == 1 return 1 end
-    if pipeline_str_has_prefix(name, "resolve_") == 1 return 1 end
-    if pipeline_name_has_token(name, "pkg") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "git") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "fetch") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "curl") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "manifest") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "sig") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "repo") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "lockfile") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "installer") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "dbg") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "ttd") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "lsp") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "assimilate") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "assimilator") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "uart") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "vga") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "unikernel") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "workspace") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "handle") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "home") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "dir") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "env") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "cmd") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "keypair") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "keygen") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "sign") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "verify") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "encrypt") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "decrypt") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "kyber") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "websocket") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "scalar") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "curve") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "point") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "proof") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "witness") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "srs") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "poly") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "asn1") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "x509") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "r1cs") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "tls13") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "page") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "ghash") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "doc") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "btree") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "dep") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "chacha20") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "webrtc") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "bft") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "gcm") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "kv") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "ptrace") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "option") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "h3") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "baremetal") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "microservice") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "ed25519") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "x25519") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "sha") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "sha256") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "sha512") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "hash") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "digest") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "crypto") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "cipher") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "socket") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "tls") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "ssl") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "random") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "rand") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "buffer") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "buf") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "hex") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "base64") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "encode") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "decode") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "network") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "net") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "http") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "packet") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "stream") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "bypass") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "uring") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "main") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "test") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "exit") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "new") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "free") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "alloc") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "destroy") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "drop") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "close") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "clean") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "release") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "init") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "spawn") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "open") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "make") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "build") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "clone") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "create") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "unmap") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "assert") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "panic") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "fail") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "parse") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "compile") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "synth") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "lower") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "emit") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "tokenize") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "bundle") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "strip") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "format") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "render") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "theme") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "print") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "dump") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "diag") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "string") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "convert") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "slice") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "concat") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "trim") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "replace") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "split") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "join") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "levenshtein") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "distance") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "suggest") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "similarity") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "fuzzy") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "diff") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "score") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "match") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "pop") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "push") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "map") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "filter") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "reduce") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "sort") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "reverse") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "insert") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "remove") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "delete") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "collect") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "array") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "list") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "stack") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "queue") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "vector") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "table") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "dict") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "append") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "prepend") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "block") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "inst") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "instruction") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "operand") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "pred") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "succ") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "phi") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "branch") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "jump") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "param") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "terminator") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "monomorph") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "template") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "cache") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "register") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "reg") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "function") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "global") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "metadata") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "side") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "effects") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "use") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "read") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "write") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "seek") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "sync") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "path") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "rune") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "digit") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "char") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "upper") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "chars") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "substring") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "starts") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "ends") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "index") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "abs") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "sqrt") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "power") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "gcd") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "lcm") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "prime") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "fibonacci") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "factorial") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "clamp") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "floor") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "mod") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "sin") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "cos") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "log") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "pos") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "contains") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "count") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "values") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "val") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "module") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "pow") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "malloc") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "println") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "buckets") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "slab") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "errno") == 1
-        return 1
-    end
-    // WHY: Async fibers, coroutines, schedulers, channels, and memo caches allocate escaping task states
-    if pipeline_name_has_token(name, "fiber") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "coroutine") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "scheduler") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "chan") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "channel") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "memo") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "event") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "spirv") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "drm") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "kms") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "fbdev") == 1
-        return 1
-    end
-    if pipeline_name_has_token(name, "svm") == 1 return 1 end
-    if pipeline_name_has_token(name, "ext4") == 1 return 1 end
-    if pipeline_name_has_token(name, "fs") == 1 return 1 end
-    if pipeline_name_has_token(name, "uefi") == 1 return 1 end
-    if pipeline_name_has_token(name, "micro") == 1 return 1 end
-    if pipeline_name_has_token(name, "ai") == 1 return 1 end
-    if pipeline_name_has_token(name, "llm") == 1 return 1 end
-    if pipeline_name_has_token(name, "qreg") == 1 return 1 end
-    if pipeline_name_has_token(name, "quantum") == 1 return 1 end
-    if pipeline_name_has_token(name, "crdt") == 1 return 1 end
-    if pipeline_name_has_token(name, "db") == 1 return 1 end
-    if pipeline_name_has_token(name, "df") == 1 return 1 end
-    if pipeline_name_has_token(name, "ffi") == 1 return 1 end
-    if pipeline_name_has_token(name, "hnsw") == 1 return 1 end
-    if pipeline_name_has_token(name, "rpc") == 1 return 1 end
-    if pipeline_name_has_token(name, "mqtt") == 1 return 1 end
-    if pipeline_name_has_token(name, "mvcc") == 1 return 1 end
-    if pipeline_name_has_token(name, "orm") == 1 return 1 end
-    if pipeline_name_has_token(name, "scene") == 1 return 1 end
-    if pipeline_name_has_token(name, "trie") == 1 return 1 end
-    if pipeline_name_has_token(name, "wire") == 1 return 1 end
-    if pipeline_name_has_token(name, "tensor") == 1 return 1 end
-    if pipeline_name_has_token(name, "raft") == 1 return 1 end
-    if pipeline_name_has_token(name, "wal") == 1 return 1 end
-    if pipeline_name_has_token(name, "evm") == 1 return 1 end
-    // WHY: Structural architectural role tokens (allocators, builders, routers, parsers, serializers)
-    // that intentionally return newly constructed heap objects to their caller.
-    if pipeline_name_has_token(name, "render") == 1 return 1 end
-    if pipeline_name_has_token(name, "service") == 1 return 1 end
-    if pipeline_name_has_token(name, "repo") == 1 return 1 end
-    if pipeline_name_has_token(name, "repository") == 1 return 1 end
-    if pipeline_name_has_token(name, "model") == 1 return 1 end
-    if pipeline_name_has_token(name, "controller") == 1 return 1 end
-    if pipeline_name_has_token(name, "request") == 1 return 1 end
-    if pipeline_name_has_token(name, "response") == 1 return 1 end
-    if pipeline_name_has_token(name, "router") == 1 return 1 end
-    if pipeline_name_has_token(name, "config") == 1 return 1 end
-    if pipeline_name_has_token(name, "route") == 1 return 1 end
-    if pipeline_name_has_token(name, "store") == 1 return 1 end
-    if pipeline_name_has_token(name, "server") == 1 return 1 end
-    if pipeline_name_has_token(name, "client") == 1 return 1 end
-    if pipeline_name_has_token(name, "daemon") == 1 return 1 end
-    return 0
-
 
 fn pipeline_is_strict_proof_exempt_fn raw_name
     if raw_name == "main" or raw_name == "মূল" return 1 end
@@ -7481,6 +6367,55 @@ fn pipeline_validate_syntax toks
     return ""
 end
 
+fn pipeline_stmts_have_try_catch stmts
+    if stmts == 0
+        return 0
+    end
+    i = 0
+    n = stmts.len()
+    while i < n
+        st = stmts[i]
+        if st != 0
+            k = st.kind
+            tag = st.tag
+            if k == "TryCatch" or k == "Try" or tag == AST_TAG_TRY_CATCH() or st.op == "try"
+                return 1
+            end
+            if st.then_body != 0 and pipeline_stmts_have_try_catch(st.then_body) == 1
+                return 1
+            end
+            if st.else_body != 0 and pipeline_stmts_have_try_catch(st.else_body) == 1
+                return 1
+            end
+            if st.body != 0 and pipeline_stmts_have_try_catch(st.body) == 1
+                return 1
+            end
+            if st.elif_branches != 0
+                ei = 0
+                while ei < st.elif_branches.len()
+                    eb = st.elif_branches[ei]
+                    if eb != 0 and eb.elif_body != 0 and pipeline_stmts_have_try_catch(eb.elif_body) == 1
+                        return 1
+                    end
+                    ei = ei + 1
+                end
+            end
+            if st.elements != 0 and (k == "MatchStmt" or tag == AST_TAG_MATCH_STMT())
+                mi = 0
+                while mi < st.elements.len()
+                    arm = st.elements[mi]
+                    if arm != 0 and arm.arm_body != 0 and pipeline_stmts_have_try_catch(arm.arm_body) == 1
+                        return 1
+                    end
+                    mi = mi + 1
+                end
+            end
+        end
+        i = i + 1
+    end
+    return 0
+end
+
 //── 4. End-to-End Modular Pipeline Execution ──────────────────────────────────
 
 fn compiler_pipeline_execute config source_code
@@ -7563,6 +6498,7 @@ fn compiler_pipeline_execute config source_code
     say "  [pipeline] Phase 3: Constructing AST..."
     sp = source_span_point(config.cfg_src_path, 1, 1, 0)
     ast_decls = pipeline_build_ast_declarations(toks, config.cfg_src_path)
+    ast_decls = mono_specialize_ast(ast_decls)
     say "  [pipeline] Phase 3: Built " + str(ast_decls.len()) + " AST declarations"
     result.res_stage_reached = PIPELINE_STAGE_PARSE()
 
@@ -7695,18 +6631,14 @@ fn compiler_pipeline_execute config source_code
 
     // Sub-phase 4a2: CMC Physical Budget, timing==const & Reversible Verification (isolated arena rollback)
     m_p4_cmc = arena_mark()
-    cmc_res = cmc_verify_program(ast_decls)
-    if cmc_res[0] == 0
-        cmc_err_msg = cmc_res[1]
-        cmc_res = 0
-        arena_reset(m_p4_cmc)
+    cmc_err_msg = cmc_verify_first_error(ast_decls)
+    if len(cmc_err_msg) > 0
         result.res_error_count = result.res_error_count + 1
         result.res_error_msg = cmc_err_msg
         result.res_stage_reached = PIPELINE_STAGE_SEMANTICS()
         result.res_success = 0
         return result
     end
-    cmc_res = 0
     arena_reset(m_p4_cmc)
 
     // Sub-phase 4b: Affine Ownership & Borrow Checking (isolated arena rollback)
@@ -7769,7 +6701,7 @@ fn compiler_pipeline_execute config source_code
                 if pipeline_is_strict_proof_exempt_fn(decl.name) == 1
                     is_cleanup_fn = 1
                 end
-            elif decl.name == "main" or decl.name == "মূল" or pipeline_is_memory_exempt_fn(decl.name) == 1 or kavach_node_in_utso(decl, config.cfg_utso_ranges) == 1
+            elif decl.name == "main" or decl.name == "মূল" or pipeline_is_strict_proof_exempt_fn(decl.name) == 1 or kavach_node_in_utso(decl, config.cfg_utso_ranges) == 1
                 is_cleanup_fn = 1
             end
             if is_cleanup_fn == 0
@@ -8010,26 +6942,34 @@ fn compiler_pipeline_execute config source_code
         say "  [pipeline] Unified GPU SPIR-V v1.3: Lowering AST to SSA & Compute Kernel..."
         ssa_g = ast_to_ssa_lower_module_with_consts(ast_decls, "x86_64", mod_const_map, mod_mut_globals)
         g_inst_cnt = 0
+        target_gf = 0
         if ssa_g != 0 and ssa_g.functions != 0
             gfi = 0
             while gfi < ssa_g.functions.len()
                 gf = ssa_g.functions[gfi]
-                if gf != 0 and gf.blocks != 0
-                    gbi = 0
-                    while gbi < gf.blocks.len()
-                        gbb = gf.blocks[gbi]
-                        if gbb != 0 and gbb.instructions != 0
-                            g_inst_cnt = g_inst_cnt + gbb.instructions.len()
+                if gf != 0
+                    if gf.name != "_start"
+                        target_gf = gf
+                    elif target_gf == 0
+                        target_gf = gf
+                    end
+                    if gf.blocks != 0
+                        gbi = 0
+                        while gbi < gf.blocks.len()
+                            gbb = gf.blocks[gbi]
+                            if gbb != 0 and gbb.instructions != 0
+                                g_inst_cnt = g_inst_cnt + gbb.instructions.len()
+                            end
+                            gbi = gbi + 1
                         end
-                        gbi = gbi + 1
                     end
                 end
                 gfi = gfi + 1
             end
         end
         // Emit Khronos SPIR-V 1.3 binary words cleanly: header(5) + OpCapability + OpMemoryModel +
-        // OpEntryPoint(GLCompute %4 "main") + OpExecutionMode(LocalSize 1,1,1) + OpTypeVoid/Int/Func +
-        // OpConstant(%g_inst_cnt) + OpFunction %main + OpLabel + OpReturn + OpFunctionEnd
+        // OpEntryPoint(GLCompute %4 "main") + OpExecutionMode(LocalSize 1,1,1) + OpTypeVoid/Int64/Func +
+        // OpConstant + OpFunction %main + OpFunctionParameter* + OpLabel + arithmetic instructions + OpReturn + OpFunctionEnd
         spv_words = [
             119734787, 66304, 1769473, 7, 0,
             131089, 1,
@@ -8037,14 +6977,194 @@ fn compiler_pipeline_execute config source_code
             327695, 5, 4, 1852399981, 0,
             393232, 4, 17, 1, 1, 1,
             131091, 1,
-            262165, 5, 64, 0,
-            262187, 5, 6, g_inst_cnt,
-            196641, 2, 1,
-            327734, 1, 4, 0, 2,
-            131320, 3,
-            65789,
-            65592
+            262165, 5, 64, 1,
+            262187, 5, 6, g_inst_cnt
         ]
+        // Reserve %1=void, %2=func_void, %3=label, %4=main, %5=i64, %6=inst_cnt; allocate SSA %ids from %7
+        next_spv_id = 7
+        spv_vmap_keys = list()
+        spv_vmap_ids = list()
+        // Pre-emit OpConstant (64-bit: 5 words) for every constant operand in target_gf before OpTypeFunction/OpFunction
+        const_words = list()
+        param_words = list()
+        body_words = list()
+        if target_gf != 0
+            pass_mem2reg_run(target_gf)
+            if target_gf.params != 0
+                gpi = 0
+                while gpi < target_gf.params.len()
+                    pv = target_gf.params[gpi]
+                    if pv != 0
+                        pid = next_spv_id
+                        next_spv_id = next_spv_id + 1
+                        push(spv_vmap_keys, pv)
+                        push(spv_vmap_ids, pid)
+                        push(param_words, (3 * 65536) + 55)
+                        push(param_words, 5)
+                        push(param_words, pid)
+                    end
+                    gpi = gpi + 1
+                end
+            end
+            // Lower arithmetic SSA instructions (constants first, then body ops)
+            if target_gf.blocks != 0
+                gbi = 0
+                while gbi < target_gf.blocks.len()
+                    gbb = target_gf.blocks[gbi]
+                    if gbb != 0 and gbb.instructions != 0
+                        gii = 0
+                        while gii < gbb.instructions.len()
+                            gi = gbb.instructions[gii]
+                            if gi != 0 and gi.is_dead == 0
+                                goi = 0
+                                while goi < gi.operands.len()
+                                    gop = gi.operands[goi]
+                                    if gop != 0 and (gop.val_kind == VAL_KIND_CONST or gop.kind == VAL_KIND_CONST)
+                                        found_c = 0
+                                        fki = 0
+                                        while fki < spv_vmap_keys.len()
+                                            if spv_vmap_keys[fki] == gop found_c = 1 break end
+                                            fki = fki + 1
+                                        end
+                                        if found_c == 0
+                                            cid = next_spv_id
+                                            next_spv_id = next_spv_id + 1
+                                            push(spv_vmap_keys, gop)
+                                            push(spv_vmap_ids, cid)
+                                            cval = gop.const_val
+                                            push(const_words, (5 * 65536) + 43)
+                                            push(const_words, 5)
+                                            push(const_words, cid)
+                                            push(const_words, cval & 4294967295)
+                                            push(const_words, (cval >> 32) & 4294967295)
+                                        end
+                                    end
+                                    goi = goi + 1
+                                end
+                                if gi.result != 0
+                                    found_r = 0
+                                    rki = 0
+                                    while rki < spv_vmap_keys.len()
+                                        if spv_vmap_keys[rki] == gi.result found_r = 1 break end
+                                        rki = rki + 1
+                                    end
+                                    if found_r == 0
+                                        rid = next_spv_id
+                                        next_spv_id = next_spv_id + 1
+                                        push(spv_vmap_keys, gi.result)
+                                        push(spv_vmap_ids, rid)
+                                    end
+                                end
+                            end
+                            gii = gii + 1
+                        end
+                    end
+                    gbi = gbi + 1
+                end
+                // Emit arithmetic body instructions
+                gbi = 0
+                while gbi < target_gf.blocks.len()
+                    gbb = target_gf.blocks[gbi]
+                    if gbb != 0 and gbb.instructions != 0
+                        gii = 0
+                        while gii < gbb.instructions.len()
+                            gi = gbb.instructions[gii]
+                            if gi != 0 and gi.is_dead == 0
+                                g_res_id = 0
+                                if gi.result != 0
+                                    rki = 0
+                                    while rki < spv_vmap_keys.len()
+                                        if spv_vmap_keys[rki] == gi.result g_res_id = spv_vmap_ids[rki] break end
+                                        rki = rki + 1
+                                    end
+                                end
+                                g_lhs_id = 0
+                                g_rhs_id = 0
+                                if gi.operands.len() >= 1
+                                    lki = 0
+                                    while lki < spv_vmap_keys.len()
+                                        if spv_vmap_keys[lki] == gi.operands[0] g_lhs_id = spv_vmap_ids[lki] break end
+                                        lki = lki + 1
+                                    end
+                                end
+                                if gi.operands.len() >= 2
+                                    rki2 = 0
+                                    while rki2 < spv_vmap_keys.len()
+                                        if spv_vmap_keys[rki2] == gi.operands[1] g_rhs_id = spv_vmap_ids[rki2] break end
+                                        rki2 = rki2 + 1
+                                    end
+                                end
+                                spv_arith = 0
+                                if gi.op == OP_ADD spv_arith = 128
+                                elif gi.op == OP_SUB spv_arith = 130
+                                elif gi.op == OP_MUL spv_arith = 132
+                                elif gi.op == OP_DIV spv_arith = 135
+                                elif gi.op == OP_MOD spv_arith = 139
+                                end
+                                if spv_arith != 0 and g_res_id > 0 and g_lhs_id > 0 and g_rhs_id > 0
+                                    push(body_words, (5 * 65536) + spv_arith)
+                                    push(body_words, 5)
+                                    push(body_words, g_res_id)
+                                    push(body_words, g_lhs_id)
+                                    push(body_words, g_rhs_id)
+                                elif gi.op == OP_NEG and g_res_id > 0 and g_lhs_id > 0
+                                    push(body_words, (4 * 65536) + 126)
+                                    push(body_words, 5)
+                                    push(body_words, g_res_id)
+                                    push(body_words, g_lhs_id)
+                                elif gi.op == OP_COPY and g_res_id > 0 and g_lhs_id > 0
+                                    push(body_words, (4 * 65536) + 83)
+                                    push(body_words, 5)
+                                    push(body_words, g_res_id)
+                                    push(body_words, g_lhs_id)
+                                elif gi.op == OP_RET and g_lhs_id > 0
+                                    ret_cp_id = next_spv_id
+                                    next_spv_id = next_spv_id + 1
+                                    push(body_words, (4 * 65536) + 83)
+                                    push(body_words, 5)
+                                    push(body_words, ret_cp_id)
+                                    push(body_words, g_lhs_id)
+                                end
+                            end
+                            gii = gii + 1
+                        end
+                    end
+                    gbi = gbi + 1
+                end
+            end
+        end
+        cwi = 0
+        while cwi < const_words.len()
+            push(spv_words, const_words[cwi])
+            cwi = cwi + 1
+        end
+        // OpTypeFunction %2 %1
+        push(spv_words, 196641)
+        push(spv_words, 2)
+        push(spv_words, 1)
+        // OpFunction %1 %4 0 %2
+        push(spv_words, 327734)
+        push(spv_words, 1)
+        push(spv_words, 4)
+        push(spv_words, 0)
+        push(spv_words, 2)
+        pwi = 0
+        while pwi < param_words.len()
+            push(spv_words, param_words[pwi])
+            pwi = pwi + 1
+        end
+        // OpLabel %3
+        push(spv_words, 131320)
+        push(spv_words, 3)
+        bwi = 0
+        while bwi < body_words.len()
+            push(spv_words, body_words[bwi])
+            bwi = bwi + 1
+        end
+        // OpReturn + OpFunctionEnd
+        push(spv_words, 65789)
+        push(spv_words, 65592)
+        list_set(spv_words, 3, next_spv_id)
         spv_len_bytes = spv_words.len() * 4
         if config.cfg_is_dry_run == 0
             spv_b = buf_new(spv_len_bytes + 8)
@@ -8057,7 +7177,7 @@ fn compiler_pipeline_execute config source_code
                 buf_write_byte(spv_b, (sw >> 24) & 255)
                 swi = swi + 1
             end
-            spv_fd = syscall(2, config.cfg_out_path, 577, 420, 0, 0, 0)
+            spv_fd = sys_open(config.cfg_out_path, 577, 420)
             if spv_fd < 0
                 buf_free(spv_b)
                 arena_reset(m_p3)
@@ -8067,8 +7187,8 @@ fn compiler_pipeline_execute config source_code
                 result.res_success = 0
                 return result
             end
-            syscall(1, spv_fd, buf_ptr(spv_b), spv_len_bytes, 0, 0, 0)
-            syscall(3, spv_fd, 0, 0, 0, 0, 0)
+            sys_write(spv_fd, buf_ptr(spv_b), spv_len_bytes)
+            sys_close(spv_fd)
             buf_free(spv_b)
         end
         ast_decls = 0
@@ -8137,6 +7257,20 @@ fn compiler_pipeline_execute config source_code
         result.res_stage_reached = PIPELINE_STAGE_EMIT()
         result.res_success = 0
         return result
+    end
+
+    // Functions containing `try/catch` use setjmp/longjmp across AST synthesis; keep their
+    // locals in stack slots instead of exporting callee-saved regalloc/const bindings.
+    try_fn_map = dict()
+    tfi = 0
+    while tfi < ast_decls.len()
+        tfd = ast_decls[tfi]
+        if tfd != 0 and (tfd.kind == "FnDef" or tfd.kind == "Function" or tfd.kind == "কাজ")
+            if pipeline_stmts_have_try_catch(tfd.body) == 1
+                try_fn_map[tfd.name] = 1
+            end
+        end
+        tfi = tfi + 1
     end
 
     // ── Streaming Per-Function Middle-End + Regalloc + SSA Lowering (-O0/-O1/-O2) ──
@@ -8212,33 +7346,39 @@ fn compiler_pipeline_execute config source_code
                                 s_fset[low_f.name] = 2
                             end
                             pass_manager_run_on_function(pm, low_f)
+                            fn_has_try = 0
+                            if has_key(try_fn_map, low_f.name) == 1
+                                fn_has_try = 1
+                            end
                             // Harvest folded constants for this function directly into out-of-arena side-buffer
                             l2_ck = list()
                             l2_cv = list()
-                            bi_h = 0
-                            while bi_h < low_f.blocks.len()
-                                bb_h = low_f.blocks[bi_h]
-                                ii_h = 0
-                                while ii_h < bb_h.instructions.len()
-                                    inst_h = bb_h.instructions[ii_h]
-                                    if inst_h.op == OP_STORE and inst_h.operands.len() >= 2
-                                        val_op = inst_h.operands[0]
-                                        ptr_op = inst_h.operands[1]
-                                        if (val_op.kind == VAL_KIND_CONST or val_op.val_kind == VAL_KIND_CONST) and ptr_op != 0
-                                            pname = ptr_op.id
-                                            if len(pname) > 6 and str_sub(pname, 0, 6) == "%slot_"
-                                                var_k = str_sub(pname, 6, len(pname))
-                                                pipe_mmap_write_const2(pms, low_f.name, var_k, val_op.const_val)
-                                                if use_l2_cache == 1
-                                                    push(l2_ck, var_k)
-                                                    push(l2_cv, val_op.const_val)
+                            if fn_has_try == 0
+                                bi_h = 0
+                                while bi_h < low_f.blocks.len()
+                                    bb_h = low_f.blocks[bi_h]
+                                    ii_h = 0
+                                    while ii_h < bb_h.instructions.len()
+                                        inst_h = bb_h.instructions[ii_h]
+                                        if inst_h.op == OP_STORE and inst_h.operands.len() >= 2
+                                            val_op = inst_h.operands[0]
+                                            ptr_op = inst_h.operands[1]
+                                            if (val_op.kind == VAL_KIND_CONST or val_op.val_kind == VAL_KIND_CONST) and ptr_op != 0
+                                                pname = ptr_op.id
+                                                if len(pname) > 6 and str_sub(pname, 0, 6) == "%slot_"
+                                                    var_k = str_sub(pname, 6, len(pname))
+                                                    pipe_mmap_write_const2(pms, low_f.name, var_k, val_op.const_val)
+                                                    if use_l2_cache == 1
+                                                        push(l2_ck, var_k)
+                                                        push(l2_cv, val_op.const_val)
+                                                    end
                                                 end
                                             end
                                         end
+                                        ii_h = ii_h + 1
                                     end
-                                    ii_h = ii_h + 1
+                                    bi_h = bi_h + 1
                                 end
-                                bi_h = bi_h + 1
                             end
                             // Deconstruct OP_PHI -> OP_COPY on predecessor edges BEFORE regalloc for exact copy coalescing
                             ssa_deconstruct_phis(low_f)
@@ -8252,32 +7392,34 @@ fn compiler_pipeline_execute config source_code
                             total_spills = total_spills + ra_res.spill_count
                             l2_rk = list()
                             l2_rv = list()
-                            ivi = 0
-                            while ivi < ra_res.intervals.len()
-                                iv = ra_res.intervals[ivi]
-                                if iv.is_spilled == 0 and iv.assigned_reg >= 0
-                                    bind_ok = 1
-                                    if config.cfg_target_arch == TARGET_ID_X86_64()
-                                        if iv.assigned_reg != 12 and iv.assigned_reg != 13 and iv.assigned_reg != 14 and iv.assigned_reg != 15 and iv.assigned_reg != 3
-                                            bind_ok = 0
+                            if fn_has_try == 0
+                                ivi = 0
+                                while ivi < ra_res.intervals.len()
+                                    iv = ra_res.intervals[ivi]
+                                    if iv.is_spilled == 0 and iv.assigned_reg >= 0
+                                        bind_ok = 1
+                                        if config.cfg_target_arch == TARGET_ID_X86_64()
+                                            if iv.assigned_reg != 12 and iv.assigned_reg != 13 and iv.assigned_reg != 14 and iv.assigned_reg != 15 and iv.assigned_reg != 3
+                                                bind_ok = 0
+                                            end
+                                        end
+                                        if bind_ok == 1
+                                            vname = iv.vreg_name
+                                            clean_v = vname
+                                            if len(vname) > 6 and str_sub(vname, 0, 6) == "%slot_"
+                                                clean_v = str_sub(vname, 6, len(vname))
+                                            elif starts_with(vname, "%") == 1
+                                                clean_v = str_sub(vname, 1, len(vname))
+                                            end
+                                            pipe_mmap_write_reg2(pms, low_f.name, clean_v, iv.assigned_reg)
+                                            if use_l2_cache == 1
+                                                push(l2_rk, clean_v)
+                                                push(l2_rv, iv.assigned_reg)
+                                            end
                                         end
                                     end
-                                    if bind_ok == 1
-                                        vname = iv.vreg_name
-                                        clean_v = vname
-                                        if len(vname) > 6 and str_sub(vname, 0, 6) == "%slot_"
-                                            clean_v = str_sub(vname, 6, len(vname))
-                                        elif starts_with(vname, "%") == 1
-                                            clean_v = str_sub(vname, 1, len(vname))
-                                        end
-                                        pipe_mmap_write_reg2(pms, low_f.name, clean_v, iv.assigned_reg)
-                                        if use_l2_cache == 1
-                                            push(l2_rk, clean_v)
-                                            push(l2_rv, iv.assigned_reg)
-                                        end
-                                    end
+                                    ivi = ivi + 1
                                 end
-                                ivi = ivi + 1
                             end
                             // Optional direct SSA CFG lowering for this function (physical register allocated!)
                             ssa_rec_start = pms.pms_pos
@@ -8349,26 +7491,28 @@ fn compiler_pipeline_execute config source_code
         fi_h = 0
         while fi_h < ssa_module.functions.len()
             fn_h = ssa_module.functions[fi_h]
-            bi_h = 0
-            while bi_h < fn_h.blocks.len()
-                bb_h = fn_h.blocks[bi_h]
-                ii_h = 0
-                while ii_h < bb_h.instructions.len()
-                    inst_h = bb_h.instructions[ii_h]
-                    if inst_h.op == OP_STORE and inst_h.operands.len() >= 2
-                        val_op = inst_h.operands[0]
-                        ptr_op = inst_h.operands[1]
-                        if (val_op.kind == VAL_KIND_CONST or val_op.val_kind == VAL_KIND_CONST) and ptr_op != 0
-                            pname = ptr_op.id
-                            if len(pname) > 6 and str_sub(pname, 0, 6) == "%slot_"
-                                var_k = str_sub(pname, 6, len(pname))
-                                pipe_mmap_write_const2(pms, fn_h.name, var_k, val_op.const_val)
+            if has_key(try_fn_map, fn_h.name) == 0
+                bi_h = 0
+                while bi_h < fn_h.blocks.len()
+                    bb_h = fn_h.blocks[bi_h]
+                    ii_h = 0
+                    while ii_h < bb_h.instructions.len()
+                        inst_h = bb_h.instructions[ii_h]
+                        if inst_h.op == OP_STORE and inst_h.operands.len() >= 2
+                            val_op = inst_h.operands[0]
+                            ptr_op = inst_h.operands[1]
+                            if (val_op.kind == VAL_KIND_CONST or val_op.val_kind == VAL_KIND_CONST) and ptr_op != 0
+                                pname = ptr_op.id
+                                if len(pname) > 6 and str_sub(pname, 0, 6) == "%slot_"
+                                    var_k = str_sub(pname, 6, len(pname))
+                                    pipe_mmap_write_const2(pms, fn_h.name, var_k, val_op.const_val)
+                                end
                             end
                         end
+                        ii_h = ii_h + 1
                     end
-                    ii_h = ii_h + 1
+                    bi_h = bi_h + 1
                 end
-                bi_h = bi_h + 1
             end
             fi_h = fi_h + 1
         end
@@ -8384,28 +7528,30 @@ fn compiler_pipeline_execute config source_code
                 push(o3_ra_list, ra_res)
             end
             total_spills = total_spills + ra_res.spill_count
-            ivi = 0
-            while ivi < ra_res.intervals.len()
-                iv = ra_res.intervals[ivi]
-                if iv.is_spilled == 0 and iv.assigned_reg >= 0
-                    bind_ok = 1
-                    if config.cfg_target_arch == TARGET_ID_X86_64()
-                        if iv.assigned_reg != 12 and iv.assigned_reg != 13 and iv.assigned_reg != 14 and iv.assigned_reg != 15 and iv.assigned_reg != 3
-                            bind_ok = 0
+            if has_key(try_fn_map, fn_obj.name) == 0
+                ivi = 0
+                while ivi < ra_res.intervals.len()
+                    iv = ra_res.intervals[ivi]
+                    if iv.is_spilled == 0 and iv.assigned_reg >= 0
+                        bind_ok = 1
+                        if config.cfg_target_arch == TARGET_ID_X86_64()
+                            if iv.assigned_reg != 12 and iv.assigned_reg != 13 and iv.assigned_reg != 14 and iv.assigned_reg != 15 and iv.assigned_reg != 3
+                                bind_ok = 0
+                            end
+                        end
+                        if bind_ok == 1
+                            vname = iv.vreg_name
+                            clean_v = vname
+                            if len(vname) > 6 and str_sub(vname, 0, 6) == "%slot_"
+                                clean_v = str_sub(vname, 6, len(vname))
+                            elif starts_with(vname, "%") == 1
+                                clean_v = str_sub(vname, 1, len(vname))
+                            end
+                            pipe_mmap_write_reg2(pms, fn_obj.name, clean_v, iv.assigned_reg)
                         end
                     end
-                    if bind_ok == 1
-                        vname = iv.vreg_name
-                        clean_v = vname
-                        if len(vname) > 6 and str_sub(vname, 0, 6) == "%slot_"
-                            clean_v = str_sub(vname, 6, len(vname))
-                        elif starts_with(vname, "%") == 1
-                            clean_v = str_sub(vname, 1, len(vname))
-                        end
-                        pipe_mmap_write_reg2(pms, fn_obj.name, clean_v, iv.assigned_reg)
-                    end
+                    ivi = ivi + 1
                 end
-                ivi = ivi + 1
             end
             fi = fi + 1
         end
@@ -8808,6 +7954,12 @@ fn compiler_pipeline_execute config source_code
             buf_free(synth.synth_rodata)
             if emit_res.ew_success == 1
                 result.res_output_bytes = emit_res.ew_file_size
+                if config.cfg_is_dry_run == 0 and config.cfg_freestanding == 0 and config.cfg_emit_format == FORMAT_ELF()
+                    sealed_sz = proof_sec_append_fdpc_file(config.cfg_out_path, config.cfg_kavach_mode, config.cfg_opt_level, "")
+                    if sealed_sz > 0
+                        result.res_output_bytes = sealed_sz
+                    end
+                end
             else
                 result.res_error_count = 1
                 result.res_error_msg = emit_res.ew_error_msg
@@ -9209,6 +8361,12 @@ fn compiler_pipeline_execute config source_code
             buf_free(synth.synth_rodata)
             if emit_res.ew_success == 1
                 result.res_output_bytes = emit_res.ew_file_size
+                if config.cfg_is_dry_run == 0 and config.cfg_freestanding == 0 and config.cfg_emit_format == FORMAT_ELF()
+                    sealed_sz = proof_sec_append_fdpc_file(config.cfg_out_path, config.cfg_kavach_mode, config.cfg_opt_level, "")
+                    if sealed_sz > 0
+                        result.res_output_bytes = sealed_sz
+                    end
+                end
             else
                 result.res_error_count = 1
                 result.res_error_msg = emit_res.ew_error_msg
@@ -9246,6 +8404,12 @@ fn compiler_pipeline_execute config source_code
             arm_res = arm64_elf_emit_executable(arm_synth.synth_code, arm_synth.synth_rodata, config.cfg_out_path)
             if arm_res.ew_success == 1
                 result.res_output_bytes = arm_res.ew_file_size
+                if config.cfg_is_dry_run == 0 and config.cfg_freestanding == 0 and config.cfg_emit_format == FORMAT_ELF()
+                    sealed_a64 = proof_sec_append_fdpc_file(config.cfg_out_path, config.cfg_kavach_mode, config.cfg_opt_level, "")
+                    if sealed_a64 > 0
+                        result.res_output_bytes = sealed_a64
+                    end
+                end
             else
                 result.res_error_count = 1
                 result.res_error_msg = arm_res.ew_error_msg
@@ -9341,6 +8505,12 @@ fn compiler_pipeline_execute config source_code
             emit_res = elf_emit_executable(code_bytes, empty_rodata, empty_data, 0, config.cfg_out_path)
             if emit_res.ew_success == 1
                 result.res_output_bytes = emit_res.ew_file_size
+                if config.cfg_is_dry_run == 0 and config.cfg_freestanding == 0 and config.cfg_emit_format == FORMAT_ELF()
+                    sealed_sz = proof_sec_append_fdpc_file(config.cfg_out_path, config.cfg_kavach_mode, config.cfg_opt_level, "")
+                    if sealed_sz > 0
+                        result.res_output_bytes = sealed_sz
+                    end
+                end
             else
                 result.res_error_count = 1
                 result.res_error_msg = emit_res.ew_error_msg

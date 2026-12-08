@@ -1,0 +1,539 @@
+//==============================================================================
+// FONDI 0.0.01 CANONICAL AST GENERIC MONOMORPHIZATION (monomorphize_ast.fd)
+// 100% Pure Fondi | Zero C | Zero Libc | Zero Legacy ssa_ir.fd Dependency
+//==============================================================================
+// WHY: Performs compile-time AST-level specialization (monomorphization) of
+//      generic functions and structs over concrete type arguments while
+//      preserving all non-generic AST declarations untouched.
+//      Works directly over canonical ASTNode / ASTParam / ASTField structs.
+//==============================================================================
+
+import "src/compiler/frontend/ast/ast_node.fd"
+import "src/compiler/frontend/ast/ast_expr.fd"
+import "src/compiler/frontend/ast/ast_stmt.fd"
+import "src/compiler/frontend/ast/ast_decl.fd"
+
+fn mono_known_concrete_types
+    kt = dict()
+    names = [
+        "", "void", "none", "any", "i64", "i32", "i16", "i8",
+        "u64", "u32", "u16", "u8", "f64", "f32", "bool",
+        "str", "string", "list", "array", "map", "dict", "ptr",
+        "SecretI64", "SecretBytes", "Component", "fn"
+    ]
+    i = 0
+    while i < len(names)
+        kt[get(names, i)] = 1
+        i = i + 1
+    end
+    return kt
+end
+
+fn mono_is_generic_placeholder ty known_types
+    if ty == 0 or ty == "" return 0 end
+    if has_key(known_types, ty) == 1 return 0 end
+    // Typical single-letter or T-prefixed generic type parameter names
+    n = len(ty)
+    if n == 1
+        b0 = mem_byte_read(ty, 0) & 255
+        if b0 >= 65 and b0 <= 90 return 1 end
+    end
+    if n == 2 and (mem_byte_read(ty, 0) & 255) == 84
+        b1 = mem_byte_read(ty, 1) & 255
+        if b1 >= 48 and b1 <= 57 return 1 end
+    end
+    return 0
+end
+
+fn mono_collect_decl_type_params(decl: ASTNode, known_types)
+    tparams = list()
+    seen = dict()
+    if decl == 0 return tparams end
+    if decl.op == "generic" and decl.elements != 0
+        ei = 0
+        while ei < len(decl.elements)
+            tp = get(decl.elements, ei)
+            if tp != 0 and has_key(seen, tp) == 0
+                seen[tp] = 1
+                push(tparams, tp)
+            end
+            ei = ei + 1
+        end
+    end
+    if decl.params != 0
+        pi = 0
+        while pi < len(decl.params)
+            prm = get(decl.params, pi)
+            if prm != 0
+                pt = ""
+                if decl.kind == "StructDef"
+                    pt = prm.field_type
+                else
+                    pt = prm.param_type
+                end
+                if mono_is_generic_placeholder(pt, known_types) == 1 and has_key(seen, pt) == 0
+                    seen[pt] = 1
+                    push(tparams, pt)
+                end
+            end
+            pi = pi + 1
+        end
+    end
+    if mono_is_generic_placeholder(decl.ret_type, known_types) == 1 and has_key(seen, decl.ret_type) == 0
+        seen[decl.ret_type] = 1
+        push(tparams, decl.ret_type)
+    end
+    return tparams
+end
+
+fn mono_mangle_name base_name concrete_types
+    out = base_name
+    i = 0
+    while i < len(concrete_types)
+        out = out + "__" + get(concrete_types, i)
+        i = i + 1
+    end
+    return out
+end
+
+fn mono_substitute_type ty subst_map
+    if ty == 0 or ty == "" return ty end
+    if subst_map != 0 and has_key(subst_map, ty) == 1
+        return subst_map[ty]
+    end
+    return ty
+end
+
+fn mono_clone_param prm subst_map
+    if prm == 0 return 0 end
+    pn = prm.param_name
+    if pn == "" pn = prm.name end
+    pt = mono_substitute_type(prm.param_type, subst_map)
+    np = ast_param_new(pn, pt, prm.param_default, prm.param_span)
+    np.param_is_variadic = prm.param_is_variadic
+    return np
+end
+
+fn mono_clone_field fld subst_map
+    if fld == 0 return 0 end
+    ft = mono_substitute_type(fld.field_type, subst_map)
+    return ast_field_new(fld.field_name, ft, fld.field_default, fld.field_index, fld.field_span)
+end
+
+fn mono_clone_ast_list lst subst_map is_params is_struct
+    if lst == 0 return list() end
+    out = list()
+    i = 0
+    while i < len(lst)
+        item = get(lst, i)
+        if is_params == 1
+            if is_struct == 1
+                push(out, mono_clone_field(item, subst_map))
+            else
+                push(out, mono_clone_param(item, subst_map))
+            end
+        else
+            push(out, mono_clone_ast_node(item, subst_map))
+        end
+        i = i + 1
+    end
+    return out
+end
+
+fn mono_clone_ast_node(node: ASTNode, subst_map)
+    if node == 0 return 0 end
+    c = ASTNode()
+    c.kind = node.kind
+    c.name = node.name
+    c.ret_type = mono_substitute_type(node.ret_type, subst_map)
+    c.val = node.val
+    c.op = node.op
+    c.target = node.target
+    c.variable = node.variable
+    c.tag = node.tag
+    c.span = node.span
+    c.proof_flags = node.proof_flags
+
+    is_struct = 0
+    if node.kind == "StructDef" is_struct = 1 end
+    is_fn_or_struct = 0
+    if node.kind == "FnDef" or node.kind == "Function" or node.kind == "কাজ" or node.kind == "StructDef"
+        is_fn_or_struct = 1
+    end
+
+    c.params = mono_clone_ast_list(node.params, subst_map, is_fn_or_struct, is_struct)
+    c.body = mono_clone_ast_list(node.body, subst_map, 0, 0)
+    c.then_body = mono_clone_ast_list(node.then_body, subst_map, 0, 0)
+    c.else_body = mono_clone_ast_list(node.else_body, subst_map, 0, 0)
+    c.args = mono_clone_ast_list(node.args, subst_map, 0, 0)
+
+    if node.kind == "StructDef"
+        c.elements = c.params
+    elif node.kind == "MatchStmt" and node.elements != 0
+        arms = list()
+        mi = 0
+        while mi < len(node.elements)
+            arm = get(node.elements, mi)
+            if arm != 0
+                push(arms, ast_match_arm_new(mono_clone_ast_node(arm.arm_pattern, subst_map), mono_clone_ast_list(arm.arm_body, subst_map, 0, 0)))
+            end
+            mi = mi + 1
+        end
+        c.elements = arms
+    elif node.kind == "ArrayLit" or node.kind == "MapLit"
+        c.elements = mono_clone_ast_list(node.elements, subst_map, 0, 0)
+    else
+        c.elements = node.elements
+    end
+
+    if node.elif_branches != 0 and len(node.elif_branches) > 0
+        ebs = list()
+        ei = 0
+        while ei < len(node.elif_branches)
+            eb = get(node.elif_branches, ei)
+            if eb != 0
+                push(ebs, ast_elif_branch_new(mono_clone_ast_node(eb.elif_condition, subst_map), mono_clone_ast_list(eb.elif_body, subst_map, 0, 0), eb.elif_span))
+            end
+            ei = ei + 1
+        end
+        c.elif_branches = ebs
+    else
+        c.elif_branches = list()
+    end
+
+    c.left = mono_clone_ast_node(node.left, subst_map)
+    c.right = mono_clone_ast_node(node.right, subst_map)
+    c.expr = mono_clone_ast_node(node.expr, subst_map)
+    c.condition = mono_clone_ast_node(node.condition, subst_map)
+    c.cond = c.condition
+    if c.cond == 0 and node.cond != 0
+        c.cond = mono_clone_ast_node(node.cond, subst_map)
+    end
+    c.value = mono_clone_ast_node(node.value, subst_map)
+    c.func = mono_clone_ast_node(node.func, subst_map)
+    c.iterable = mono_clone_ast_node(node.iterable, subst_map)
+    c.index = mono_clone_ast_node(node.index, subst_map)
+    return c
+end
+
+fn mono_infer_expr_type(expr: ASTNode, var_types, fn_ret_map)
+    if expr == 0 return "i64" end
+    k = expr.kind
+    if k == "LiteralInt" or k == "LiteralBool" return "i64" end
+    if k == "LiteralFloat" return "f64" end
+    if k == "LiteralStr" return "string" end
+    if k == "ArrayLit" return "array" end
+    if k == "MapLit" return "map" end
+    if k == "Variable"
+        if var_types != 0 and has_key(var_types, expr.name) == 1
+            return var_types[expr.name]
+        end
+        if expr.ret_type != "" return expr.ret_type end
+        return "i64"
+    end
+    if k == "BinaryOp"
+        lt = mono_infer_expr_type(expr.left, var_types, fn_ret_map)
+        rt = mono_infer_expr_type(expr.right, var_types, fn_ret_map)
+        if lt == "f64" or rt == "f64" return "f64" end
+        if lt == "string" or rt == "string" return "string" end
+        return "i64"
+    end
+    if k == "UnaryOp"
+        return mono_infer_expr_type(expr.expr, var_types, fn_ret_map)
+    end
+    if k == "Call"
+        if fn_ret_map != 0 and has_key(fn_ret_map, expr.name) == 1
+            return fn_ret_map[expr.name]
+        end
+        if expr.ret_type != "" return expr.ret_type end
+    end
+    if expr.ret_type != "" return expr.ret_type end
+    return "i64"
+end
+
+fn mono_build_subst_for_call(gen_decl: ASTNode, tparams, call_node: ASTNode, var_types, fn_ret_map)
+    subst = dict()
+    conc_list = list()
+    // Case 1: explicit generic_args stored on call_node.elements
+    if call_node.op == "generic_args" and call_node.elements != 0 and len(call_node.elements) > 0
+        ti = 0
+        while ti < len(tparams) and ti < len(call_node.elements)
+            tp = get(tparams, ti)
+            ct = get(call_node.elements, ti)
+            subst[tp] = ct
+            push(conc_list, ct)
+            ti = ti + 1
+        end
+        return [subst, conc_list]
+    end
+    // Case 2: infer concrete type for each generic param from call arguments
+    if gen_decl.params != 0 and call_node.args != 0
+        pi = 0
+        while pi < len(gen_decl.params) and pi < len(call_node.args)
+            prm = get(gen_decl.params, pi)
+            arg = get(call_node.args, pi)
+            pt = ""
+            if gen_decl.kind == "StructDef"
+                pt = prm.field_type
+            else
+                pt = prm.param_type
+            end
+            if has_key(subst, pt) == 0
+                ti = 0
+                while ti < len(tparams)
+                    if get(tparams, ti) == pt
+                        ct = mono_infer_expr_type(arg, var_types, fn_ret_map)
+                        subst[pt] = ct
+                        break
+                    end
+                    ti = ti + 1
+                end
+            end
+            pi = pi + 1
+        end
+    end
+    ti = 0
+    while ti < len(tparams)
+        tp = get(tparams, ti)
+        ct = "i64"
+        if has_key(subst, tp) == 1
+            ct = subst[tp]
+        else
+            subst[tp] = ct
+        end
+        push(conc_list, ct)
+        ti = ti + 1
+    end
+    return [subst, conc_list]
+end
+
+fn mono_rewrite_expr(node: ASTNode, gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+    if node == 0 return 0 end
+    k = node.kind
+    if k == "Call"
+        // First rewrite argument subexpressions
+        if node.args != 0
+            ai = 0
+            while ai < len(node.args)
+                mono_rewrite_expr(get(node.args, ai), gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+                ai = ai + 1
+            end
+        end
+        cname = node.name
+        if cname == "" and node.func != 0
+            cname = node.func.name
+        end
+        if has_key(gen_map, cname) == 1
+            gen_decl = gen_map[cname]
+            tparams = gen_tparams[cname]
+            res_sub = mono_build_subst_for_call(gen_decl, tparams, node, var_types, fn_ret_map)
+            subst = get(res_sub, 0)
+            conc_types = get(res_sub, 1)
+            mangled = mono_mangle_name(cname, conc_types)
+
+            if has_key(spec_cache, mangled) == 0
+                cloned = mono_clone_ast_node(gen_decl, subst)
+                cloned.name = mangled
+                cloned.op = ""
+                cloned.elements = list()
+                spec_cache[mangled] = cloned
+                fn_ret_map[mangled] = cloned.ret_type
+                push(spec_queue, cloned)
+            end
+
+            node.name = mangled
+            node.op = ""
+            node.ret_type = fn_ret_map[mangled]
+            if node.func != 0
+                node.func.name = mangled
+            end
+        end
+    end
+
+    mono_rewrite_expr(node.left, gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+    mono_rewrite_expr(node.right, gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+    mono_rewrite_expr(node.expr, gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+    mono_rewrite_expr(node.value, gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+    mono_rewrite_expr(node.index, gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+    if node.elements != 0 and (k == "ArrayLit" or k == "MapLit")
+        ei = 0
+        while ei < len(node.elements)
+            mono_rewrite_expr(get(node.elements, ei), gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+            ei = ei + 1
+        end
+    end
+    return 0
+end
+
+fn mono_rewrite_stmt_list stmts gen_map gen_tparams spec_cache spec_queue var_types fn_ret_map known_types
+    if stmts == 0 return 0 end
+    si = 0
+    while si < len(stmts)
+        st: ASTNode = get(stmts, si)
+        if st != 0
+            sk = ast_get_kind(st)
+            if sk == "Assign" or sk == "AssignOp"
+                stv = ast_get_value(st)
+                mono_rewrite_expr(stv, gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+                if ast_get_target(st) != "" and stv != 0
+                    var_types[ast_get_target(st)] = mono_infer_expr_type(stv, var_types, fn_ret_map)
+                end
+            elif sk == "Return"
+                mono_rewrite_expr(ast_get_value(st), gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+            elif sk == "ExprStmt" or sk == "ExpressionStmt"
+                mono_rewrite_expr(ast_get_expr(st), gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+            elif sk == "IfStmt"
+                mono_rewrite_expr(ast_get_condition(st), gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+                mono_rewrite_stmt_list(st.then_body, gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+                if st.elif_branches != 0
+                    ebi = 0
+                    while ebi < len(st.elif_branches)
+                        eb = get(st.elif_branches, ebi)
+                        if eb != 0
+                            mono_rewrite_expr(eb.elif_condition, gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+                            mono_rewrite_stmt_list(eb.elif_body, gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+                        end
+                        ebi = ebi + 1
+                    end
+                end
+                mono_rewrite_stmt_list(st.else_body, gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+            elif sk == "WhileLoop"
+                mono_rewrite_expr(ast_get_condition(st), gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+                mono_rewrite_stmt_list(ast_get_body(st), gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+            elif sk == "ForLoop"
+                mono_rewrite_expr(ast_get_iterable(st), gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+                mono_rewrite_stmt_list(ast_get_body(st), gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+            elif sk == "Block"
+                mono_rewrite_stmt_list(ast_get_body(st), gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+            elif sk == "Call"
+                mono_rewrite_expr(st, gen_map, gen_tparams, spec_cache, spec_queue, var_types, fn_ret_map, known_types)
+            end
+        end
+        si = si + 1
+    end
+    return 0
+end
+
+fn mono_specialize_ast ast_decls
+    // WHY: Detects generic FnDef / StructDef AST declarations, specializes them
+    // for every concrete call site / instantiation, and preserves all non-generic
+    // AST declarations intact.
+    if ast_decls == 0 or len(ast_decls) == 0
+        return ast_decls
+    end
+
+    known_types = mono_known_concrete_types()
+    fn_ret_map = dict()
+    // First register all concrete struct/enum names
+    di = 0
+    while di < len(ast_decls)
+        d: ASTNode = get(ast_decls, di)
+        if d != 0 and (ast_get_kind(d) == "StructDef" or ast_get_kind(d) == "EnumDef") and ast_get_op(d) != "generic"
+            known_types[ast_get_name(d)] = 1
+            fn_ret_map[ast_get_name(d)] = ast_get_name(d)
+        end
+        di = di + 1
+    end
+
+    gen_map = dict()
+    gen_tparams = dict()
+    non_generic = list()
+    has_generics = 0
+
+    di = 0
+    while di < len(ast_decls)
+        d: ASTNode = get(ast_decls, di)
+        dk = ast_get_kind(d)
+        if d != 0 and (dk == "FnDef" or dk == "Function" or dk == "কাজ" or dk == "StructDef")
+            tps = mono_collect_decl_type_params(d, known_types)
+            if len(tps) > 0
+                gen_map[ast_get_name(d)] = d
+                gen_tparams[ast_get_name(d)] = tps
+                has_generics = 1
+                di = di + 1
+                continue
+            end
+            fn_ret_map[ast_get_name(d)] = ast_get_ret_type(d)
+        end
+        push(non_generic, d)
+        di = di + 1
+    end
+
+    // Fast-path: no generic declarations -> return original AST list untouched
+    if has_generics == 0
+        return ast_decls
+    end
+
+    spec_cache = dict()
+    spec_queue = list()
+
+    // Rewrite non-generic function bodies and top-level statements
+    ni = 0
+    while ni < len(non_generic)
+        nd: ASTNode = get(non_generic, ni)
+        if nd != 0
+            vt = dict()
+            ndk = ast_get_kind(nd)
+            if ndk == "FnDef" or ndk == "Function" or ndk == "কাজ"
+                ndp = ast_get_params(nd)
+                if ndp != 0
+                    pi = 0
+                    while pi < len(ndp)
+                        prm = get(ndp, pi)
+                        if prm != 0
+                            pn = prm.param_name
+                            if pn == "" pn = prm.name end
+                            vt[pn] = prm.param_type
+                        end
+                        pi = pi + 1
+                    end
+                end
+                mono_rewrite_stmt_list(ast_get_body(nd), gen_map, gen_tparams, spec_cache, spec_queue, vt, fn_ret_map, known_types)
+            else
+                mono_rewrite_stmt_list([nd], gen_map, gen_tparams, spec_cache, spec_queue, vt, fn_ret_map, known_types)
+            end
+        end
+        ni = ni + 1
+    end
+
+    // Transitively specialize any generic calls inside newly generated specializations
+    qi = 0
+    while qi < len(spec_queue) and qi < 256
+        sd: ASTNode = get(spec_queue, qi)
+        if sd != 0
+            sdk = ast_get_kind(sd)
+            if sdk == "FnDef" or sdk == "Function" or sdk == "কাজ"
+                vt2 = dict()
+                sdp = ast_get_params(sd)
+                if sdp != 0
+                    pi = 0
+                    while pi < len(sdp)
+                        prm = get(sdp, pi)
+                        if prm != 0
+                            pn = prm.param_name
+                            if pn == "" pn = prm.name end
+                            vt2[pn] = prm.param_type
+                        end
+                        pi = pi + 1
+                    end
+                end
+                mono_rewrite_stmt_list(ast_get_body(sd), gen_map, gen_tparams, spec_cache, spec_queue, vt2, fn_ret_map, known_types)
+            end
+        end
+        qi = qi + 1
+    end
+
+    // Assemble final AST: specialized definitions followed by non-generic declarations
+    out_decls = list()
+    si = 0
+    while si < len(spec_queue)
+        push(out_decls, get(spec_queue, si))
+        si = si + 1
+    end
+    ni = 0
+    while ni < len(non_generic)
+        push(out_decls, get(non_generic, ni))
+        ni = ni + 1
+    end
+    return out_decls
+end

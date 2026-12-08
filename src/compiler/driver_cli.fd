@@ -148,7 +148,85 @@ fn cli_verify_binary file_path
                 say "[verify] bare-metal ELF32 Multiboot1+2 kernel valid"
                 return 1
             end
-            say "[verify] Linux ELF64 header valid"
+            dlen = len(data)
+            if e_cls == 2 and proof_sec_elf_zero_rwe(data, dlen) == 0
+                say "error: [verify] W^X violation detected (PT_LOAD has PF_W|PF_X)"
+                return 0
+            end
+            if dlen >= 160
+                off = dlen - 160
+                if (mem_byte_read(data, off) & 255) == 70 and (mem_byte_read(data, off + 1) & 255) == 68 and (mem_byte_read(data, off + 2) & 255) == 80 and (mem_byte_read(data, off + 3) & 255) == 67 and (mem_byte_read(data, off + 4) & 255) == 1
+                    if (mem_byte_read(data, off + 5) & 255) != 1
+                        say "error: [verify] FDPC\\x01 W^X flag != 1"
+                        return 0
+                    end
+                    cert_len = proof_sec_read_u64_le(data, off + 24)
+                    if cert_len != off
+                        say "error: [verify] FDPC\\x01 binary length mismatch"
+                        return 0
+                    end
+                    sctx = sha256_init()
+                    blk64 = list()
+                    bi = 0
+                    while bi < 64
+                        push(blk64, 0)
+                        bi = bi + 1
+                    end
+                    hoff = 0
+                    while hoff + 64 <= cert_len
+                        bi = 0
+                        while bi < 64
+                            list_set(blk64, bi, mem_byte_read(data, hoff + bi) & 255)
+                            bi = bi + 1
+                        end
+                        sctx.sha_state = sha256_transform(sctx.sha_state, blk64)
+                        sctx.sha_count = sctx.sha_count + 64
+                        hoff = hoff + 64
+                    end
+                    tail = list()
+                    while hoff < cert_len
+                        push(tail, mem_byte_read(data, hoff) & 255)
+                        hoff = hoff + 1
+                    end
+                    if len(tail) > 0
+                        sctx = sha256_update(sctx, tail)
+                    end
+                    actual_dig = sha256_final(sctx)
+                    di = 0
+                    while di < 32
+                        if (get(actual_dig, di) & 255) != (mem_byte_read(data, off + 32 + di) & 255)
+                            say "error: [verify] FDPC\\x01 SHA-256 tamper detected"
+                            return 0
+                        end
+                        di = di + 1
+                    end
+                    tbs96 = list()
+                    ti = 0
+                    while ti < 96
+                        push(tbs96, mem_byte_read(data, off + ti) & 255)
+                        ti = ti + 1
+                    end
+                    pk32 = list()
+                    ki = 0
+                    while ki < 32
+                        push(pk32, mem_byte_read(data, off + 64 + ki) & 255)
+                        ki = ki + 1
+                    end
+                    sig64 = list()
+                    gi = 0
+                    while gi < 64
+                        push(sig64, mem_byte_read(data, off + 96 + gi) & 255)
+                        gi = gi + 1
+                    end
+                    if ed25519_verify(pk32, tbs96, sig64) != 1
+                        say "error: [verify] FDPC\\x01 Ed25519 signature invalid"
+                        return 0
+                    end
+                    say "[verify] Linux ELF64 header + W^X 0-RWE + FDPC\\x01 Ed25519 proof valid"
+                    return 1
+                end
+            end
+            say "[verify] Linux ELF64 header + W^X 0-RWE valid"
             return 1
         end
         if len(data) >= 8 and ord(char_at(data, 0)) == 214 and ord(char_at(data, 1)) == 80 and ord(char_at(data, 2)) == 82 and ord(char_at(data, 3)) == 232
@@ -400,6 +478,8 @@ fn main
     entry_sym_val = ""
     cache_dir_val = ""
     no_cache_mode = 0
+    sim_seed_val = 0
+    allow_ambient_bridge = 0
     emit_format = FORMAT_ELF()
     ai_opt_enabled = 0
     omni_mode = 0
@@ -528,6 +608,25 @@ fn main
             strict_proof_mode = 1
         elif arg == "--fuzz-cov"
             fuzz_cov_mode = 1
+        elif arg == "--sim-seed"
+            i = i + 1
+            if i < argc
+                sim_seed_val = cli_parse_u64_addr(get(args, i))
+            end
+        elif len(arg) > 11 and str_sub(arg, 0, 11) == "--sim-seed="
+            sim_seed_val = cli_parse_u64_addr(str_sub(arg, 11, len(arg)))
+        elif arg == "--allow-ambient-bridge"
+            allow_ambient_bridge = 1
+        elif arg == "--no-ambient"
+            kavach_mode = 1
+            strict_ownership_mode = 1
+            strict_proof_mode = 1
+        elif arg == "--kala-rev"
+            debug_mode = 1
+        elif arg == "--proof"
+            verify_only_mode = 1
+            prove_mode = 1
+            strict_proof_mode = 1
         elif arg == "-O0"
             opt_level = 0
         elif arg == "-O1"
@@ -596,6 +695,7 @@ fn main
     compiler_driver_set_entry_sym(entry_sym_val)
     compiler_driver_set_cache_dir(cache_dir_val)
     compiler_driver_set_no_cache(no_cache_mode)
+    compiler_driver_set_sim_seed(sim_seed_val)
 
     // Multi-target synthesis
     if omni_mode == 1

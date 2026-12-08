@@ -1,11 +1,12 @@
 #![loose]
 //==============================================================================
-// FONDI TEST: Universal Number Architecture & Gödel Synthesis Verification
-// Tests prime factorization coordinates, algebraic state reducer execution,
-//   register storage transitions, and mathematical program fingerprinting.
+// FONDI TEST: Canonical Multi-Target Synthesizer & TargetMachine Verification
+// Migrated from legacy unum_synthesizer.fd to canonical
+// src/compiler/backend/targets/target_machine.fd + `./bin/fondic --target=...`.
 //==============================================================================
 
-include "src/compiler/backend/unum_synthesizer.fd"
+include "src/compiler/backend/targets/target_machine.fd"
+include "utso/memory.fd"
 
 fn assert_eq actual expected test_name
     if actual != expected
@@ -13,124 +14,95 @@ fn assert_eq actual expected test_name
         say "     Expected: " + str(expected)
         say "     Actual:   " + str(actual)
         exit(1)
-    say "   " + test_name
+    end
+    say "   PASS: " + test_name
+    return 1
 
-say "========================================================"
-say " Testing Fondi Universal Number (Gödel) Synthesis Engine"
-say "========================================================"
+fn run_subcommand cmd_str
+    sh_path = "/bin/sh"
+    sh_flag = "-c"
+    argv = malloc(32)
+    mem_word_write(argv, 0, sh_path)
+    mem_word_write(argv, 8, sh_flag)
+    mem_word_write(argv, 16, cmd_str)
+    mem_word_write(argv, 24, 0)
+    env = malloc(8)
+    mem_word_write(env, 0, 0)
+    st = malloc(8)
+    mem_word_write(st, 0, 0)
+    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0
+        syscall(59, sh_path, argv, env, 0, 0, 0)
+        syscall(60, 1, 0, 0, 0, 0, 0)
+    end
+    syscall(61, pid, st, 0, 0, 0, 0)
+    raw_status = mem_word_read(st, 0)
+    exit_code = (raw_status / 256) % 256
+    free(argv, 32)
+    free(env, 8)
+    free(st, 8)
+    return exit_code
 
-//── Test 1: Mathematical Prime Sequence ───────────────────────────────────────
-say "[1/5] Testing Prime Sequence Coordinates..."
-assert_eq(unum_prime(0), 2, "Prime index 0 is 2")
-assert_eq(unum_prime(1), 3, "Prime index 1 is 3")
-assert_eq(unum_prime(2), 5, "Prime index 2 is 5")
-assert_eq(unum_prime(3), 7, "Prime index 3 is 7")
-assert_eq(unum_prime(4), 11, "Prime index 4 is 11")
-assert_eq(unum_prime(9), 29, "Prime index 9 is 29")
+fn main
+    say "========================================================"
+    say " Testing Canonical Multi-Target Machine & Synthesizers"
+    say "========================================================"
 
-//── Test 2: Gödel Program Synthesis ───────────────────────────────────────────
-say "[2/5] Testing Gödel Program Synthesis..."
-synth = unum_synthesizer_new()
+    // 1. Canonical TargetMachine Factory & Capability Queries
+    say "[1/3] Verifying TargetMachine Profiles..."
+    assert_eq(test_target_machine_subsystem(), 1, "test_target_machine_subsystem passed")
 
-//Program:
-//0: LOAD_CONST 10
-//1: ADD 25
-//2: STORE_REG 0
-//3: MUL 2
-//4: PRINT_ACC
-//5: HALT 0
-unum_emit_op(synth, UNUM_OP_LOAD_CONST, 10)
-unum_emit_op(synth, UNUM_OP_ADD, 25)
-unum_emit_op(synth, UNUM_OP_STORE_REG, 0)
-unum_emit_op(synth, UNUM_OP_MUL, 2)
-unum_emit_op(synth, UNUM_OP_PRINT_ACC, 0)
-unum_emit_op(synth, UNUM_OP_HALT, 0)
+    tm_win = target_machine_from_name("win64")
+    assert_eq(tm_win.os_id, OS_ID_WINDOWS(), "win64 OS_ID_WINDOWS")
+    assert_eq(tm_win.num_arg_registers, 4, "win64 ABI 4 register params")
 
-assert_eq(get(synth, 3), 6, "Synthesizer contains 6 statements")
+    tm_mac = target_machine_from_name("macos")
+    assert_eq(tm_mac.os_id, OS_ID_MACOS(), "macos OS_ID_MACOS")
+    assert_eq(tm_mac.arch_id, TARGET_ID_ARM64(), "macos ARM64 architecture")
 
-//Generate prime factor coordinates
-n_coords = unum_synthesize_godel(synth)
-assert_eq(n_coords, 24, "Generated 24 prime coordinate pairs (6 * 4)")
+    tm_vlg = target_machine_from_name("verilog")
+    assert_eq(tm_vlg.arch_id, TARGET_ID_VERILOG(), "verilog TARGET_ID_VERILOG")
 
-//Verify first statement (LOAD_CONST 10 -> p0=2, op=2, p1=3, arg=10)
-coords = get(synth, 2)
-assert_eq(get(coords, 0), 2, "First factor base is prime 2")
-assert_eq(get(coords, 1), 2, "First factor exponent is OP_LOAD_CONST (2)")
-assert_eq(get(coords, 2), 3, "Second factor base is prime 3")
-assert_eq(get(coords, 3), 10, "Second factor exponent is operand 10")
+    // 2. Multi-Target Compilation via `./bin/fondic --target=...`
+    say "[2/3] Compiling Unified Program Across x86_64, arm64, riscv64, wasm..."
+    src_prog = "fn compute a b\n    return (a + 25) * b\n\nfn main\n    return compute(10, 2)\n"
+    src_path = "/tmp/s4_univ_prog.fd"
+    out_x86  = "/tmp/s4_univ_x86"
+    out_arm  = "/tmp/s4_univ_arm.elf"
+    out_rv   = "/tmp/s4_univ_rv.elf"
+    out_wasm = "/tmp/s4_univ.wasm"
+    file_write(src_path, src_prog)
 
-//── Test 3: Algebraic State Transformation Execution ─────────────────────────
-say "[3/5] Testing Algebraic State Reducer Execution..."
-state = unum_state_new()
-steps = unum_state_run_all(synth, state, 100)
+    assert_eq(run_subcommand("./bin/fondic --target=x86_64 " + src_path + " -o " + out_x86 + " > /dev/null"), 0, "fondic --target=x86_64 compiled")
+    assert_eq(run_subcommand("./bin/fondic --target=arm64 " + src_path + " -o " + out_arm + " > /dev/null"), 0, "fondic --target=arm64 compiled")
+    assert_eq(run_subcommand("./bin/fondic --target=riscv64 " + src_path + " -o " + out_rv + " > /dev/null"), 0, "fondic --target=riscv64 compiled")
+    assert_eq(run_subcommand("./bin/fondic --target=wasm " + src_path + " -o " + out_wasm + " > /dev/null"), 0, "fondic --target=wasm compiled")
 
-assert_eq(steps, 6, "Program executed in exactly 6 transformation steps")
-assert_eq(get(state, 4), 1, "Program state reached HALT (1)")
+    // 3. Validate Emitted Binary Containers & Native x86_64 Execution
+    say "[3/3] Validating Binary Containers & Native Execution..."
+    rc_x86 = run_subcommand(out_x86 + " > /dev/null")
+    assert_eq(rc_x86, 70, "x86_64 binary returned (10 + 25) * 2 == 70")
 
-//Initial = 10, + 25 = 35, * 2 = 70
-acc = get(state, 0)
-assert_eq(acc, 70, "Final accumulator state is 70 (10 + 25) * 2")
+    b_arm = file_read(out_arm)
+    assert_eq(ord(char_at(b_arm, 0)) == 127 and ord(char_at(b_arm, 1)) == 69, 1, "ARM64 ELF magic verified")
+    assert_eq(ord(char_at(b_arm, 18)) + (ord(char_at(b_arm, 19)) * 256), 183, "ARM64 EM_AARCH64 (183) verified")
 
-//Register 0 should have captured value 35 before multiplication
-regs = get(state, 1)
-r0 = get(regs, 0)
-assert_eq(r0, 35, "Register 0 state captured 35")
+    b_rv = file_read(out_rv)
+    assert_eq(ord(char_at(b_rv, 0)) == 127 and ord(char_at(b_rv, 1)) == 69, 1, "RISC-V ELF magic verified")
+    assert_eq(ord(char_at(b_rv, 18)) + (ord(char_at(b_rv, 19)) * 256), 243, "RISC-V EM_RISCV (243) verified")
 
-//Output log should contain printed value 70
-out_log = get(state, 3)
-assert_eq(len(out_log), 1, "Output log captured 1 printed value")
-assert_eq(get(out_log, 0), 70, "Printed value is 70")
+    b_wasm = file_read(out_wasm)
+    assert_eq(ord(char_at(b_wasm, 0)) == 0 and ord(char_at(b_wasm, 1)) == 97 and ord(char_at(b_wasm, 2)) == 115 and ord(char_at(b_wasm, 3)) == 109, 1, "WASM \\0asm magic verified")
 
-//── Test 4: Mathematical Program Fingerprint ──────────────────────────────────
-say "[4/5] Testing Mathematical Program Fingerprint..."
-fp1 = unum_compute_fingerprint(synth)
-assert_eq(fp1 != 0, 1, "Generated non-zero 64-bit Gödel fingerprint")
+    syscall(87, src_path, 0, 0, 0, 0, 0)
+    syscall(87, out_x86, 0, 0, 0, 0, 0)
+    syscall(87, out_arm, 0, 0, 0, 0, 0)
+    syscall(87, out_rv, 0, 0, 0, 0, 0)
+    syscall(87, out_wasm, 0, 0, 0, 0, 0)
 
-//Fingerprint must be 100% deterministic and reproducible
-fp2 = unum_compute_fingerprint(synth)
-assert_eq(fp1, fp2, "Fingerprint is 100% bit-for-bit deterministic")
+    say "========================================================"
+    say "PASS: Canonical Multi-Target Compilation Verified 100%!"
+    say "========================================================"
+    return 0
 
-//── Test 5: Mathematical Formula Rendering ────────────────────────────────────
-say "[5/6] Testing Gödel Formula Representation..."
-formula = unum_format_formula(synth)
-say "  Formula: " + formula
-assert_eq(len(formula) > 10, 1, "Rendered valid Gödel prime factorization formula")
-
-//── Test 6: Windowed Gödel Blocks & Basic Block Factorization ─────────────────
-say "[6/6] Testing Windowed Gödel Blocks & Formal State Integrity..."
-ws = unum_window_synth_new(3)
-unum_window_synth_add_op(ws, UNUM_OP_LOAD_CONST, 10)
-unum_window_synth_add_op(ws, UNUM_OP_ADD, 25)
-unum_window_synth_add_op(ws, UNUM_OP_STORE_REG, 0) // Window 0 committed
-unum_window_synth_add_op(ws, UNUM_OP_MUL, 2)
-unum_window_synth_add_op(ws, UNUM_OP_PRINT_ACC, 0)
-unum_window_synth_add_op(ws, UNUM_OP_LOAD_REG, 0)  // Window 1 committed
-unum_window_synth_add_op(ws, UNUM_OP_HALT, 0)      // Window 2 uncommitted
-unum_window_synth_finalize(ws)                     // Window 2 finalized
-
-b_cnt = unum_window_synth_get_block_count(ws)
-assert_eq(b_cnt, 3, "Created 3 windowed basic blocks from 7 opcodes")
-
-g0 = unum_window_synth_get_block_godel(ws, 0)
-g1 = unum_window_synth_get_block_godel(ws, 1)
-g2 = unum_window_synth_get_block_godel(ws, 2)
-
-assert_eq(g0 != 0, 1, "Block 0 has non-zero 64-bit Gödel number")
-assert_eq(g1 != 0, 1, "Block 1 has non-zero 64-bit Gödel number")
-assert_eq(g2 != 0, 1, "Block 2 has non-zero 64-bit Gödel number")
-assert_eq(g0 != g1, 1, "Block 0 and Block 1 Gödel numbers are distinct")
-
-//Verify formal mathematical block integrity
-assert_eq(unum_window_synth_verify_block(ws, 0), 1, "Block 0 passes mathematical integrity")
-assert_eq(unum_window_synth_verify_block(ws, 1), 1, "Block 1 passes mathematical integrity")
-assert_eq(unum_window_synth_verify_block(ws, 2), 1, "Block 2 passes mathematical integrity")
-assert_eq(unum_window_synth_verify_all(ws), 1, "All 3 blocks pass formal Gödel verification")
-
-//Atomic state transition delta calculation
-delta01 = unum_window_synth_transition_delta(ws, 0, 1)
-assert_eq(delta01 != 0, 1, "Atomic state transition delta between Block 0 and 1 is non-zero")
-
-say "========================================================"
-say "PASS: Fondi Universal Number (Gödel) Synthesis Verified 100%!"
-say "========================================================"
-
+main()

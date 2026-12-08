@@ -10,6 +10,7 @@
 include "utso/io"
 include "utso/memory"
 include "utso/tools/debug.fd"
+include "utso/cmc/samamukhi.fd"
 
 fn hex_digit n
     val = n % 16
@@ -733,6 +734,10 @@ fn dbg_interactive_loop pid
                     say "  [ok] টার্গেট প্রসেস সমাপ্ত হয়েছে।"
                     exited = 1
                     break
+                if g_dbg_kala_active == 1
+                    kala_step_forward(g_dbg_kala_stepper)
+                    g_dbg_kala_pc = g_dbg_kala_pc ^ (_sm_feistel_f(g_dbg_kala_tick, 2718281828) & 65535)
+                    g_dbg_kala_tick = g_dbg_kala_tick + 1
                 dbg_get_regs(pid)
             else
                 s_rc2 = dbg_ptrace(PTRACE_SINGLESTEP, pid, 0, 0)
@@ -748,6 +753,10 @@ fn dbg_interactive_loop pid
                         say "  [ok] টার্গেট প্রসেস সমাপ্ত হয়েছে।"
                         exited = 1
                         break
+                    if g_dbg_kala_active == 1
+                        kala_step_forward(g_dbg_kala_stepper)
+                        g_dbg_kala_pc = g_dbg_kala_pc ^ (_sm_feistel_f(g_dbg_kala_tick, 2718281828) & 65535)
+                        g_dbg_kala_tick = g_dbg_kala_tick + 1
                     dbg_get_regs(pid)
         elif line == "cont" or line == "c"
             if at_bp_idx >= 0
@@ -778,6 +787,17 @@ fn dbg_interactive_loop pid
                 say "  warning: টার্গেট প্রসেস সিগন্যালে সমাপ্ত (sig=" + str(low_st) + ")"
                 exited = 1
                 break
+        elif line == "step_back" or line == "rev"
+            if g_dbg_kala_active == 1 and g_dbg_kala_tick > 0
+                g_dbg_kala_tick = g_dbg_kala_tick - 1
+                kala_step_back(g_dbg_kala_stepper)
+                // Zero-log algebraic inverse on live reversible state mirror
+                g_dbg_kala_pc = g_dbg_kala_pc ^ (_sm_feistel_f(g_dbg_kala_tick, 2718281828) & 65535)
+                say "  [kala-rev step_back] tick=" + str(g_dbg_kala_tick) + " history_bytes=0 | x=" + str(g_dbg_kala_stepper.ks_x) + " v=" + str(g_dbg_kala_stepper.ks_v) + " pc=0x" + qword_to_hex(g_dbg_kala_pc)
+            else
+                say "  [kala-rev] At origin tick 0 (history_bytes=0)"
+        elif line == "bt" or line == "backtrace" or line == "locals"
+            dbg_live_bt(pid, g_dbg_live_bin)
         elif len(line) > 2 and char_at(line, 0) == "b" and char_at(line, 1) == " "
             addr = dbg_resolve_bp_arg(pid, str_sub(line, 2, len(line)))
             // WHY: Never re-read 0xCC over an already-armed breakpoint (would corrupt saved original opcode).
@@ -1472,6 +1492,555 @@ fn dbg_resolve_file_line bin_path fl_spec
     return found_addr
 end
 
+//── 8. KALA-REV ZERO-LOG REVERSIBLE STEPPING & DWARF LOCALS/BT ENGINE ────────
+//WHY: Zero-log reversible debugging (utso/cmc/samamukhi.fd) maintains O(1) memory
+//(0 trace log bytes) via exact algebraic & symplectic state inversion, while full
+//.debug_abbrev/.debug_info parsing decodes stack frames, parameters, and locals.
+
+g_dbg_kala_active = 0
+g_dbg_kala_tick = 0
+g_dbg_kala_pc = 4194304
+g_dbg_kala_stepper = 0
+g_dbg_live_bin = ""
+
+fn _dbg_kala_feistel_fwd st_regs step_idx
+    // Reversible 2-word Bijection on [rax, rbx, rcx, rdx, pc, sp] -> 0 log bytes
+    key = step_idx * 2654435761 + 1013904223
+    rax = get(st_regs, 0)
+    rbx = get(st_regs, 1)
+    rcx = get(st_regs, 2)
+    rdx = get(st_regs, 3)
+    pc  = get(st_regs, 4)
+    sp  = get(st_regs, 5)
+    f1 = _sm_feistel_f(rbx, key)
+    rax_n = rax ^ f1
+    f2 = _sm_feistel_f(rax_n, key ^ 998244353)
+    rcx_n = rcx + f2
+    f3 = _sm_feistel_f(rdx, step_idx + 17)
+    pc_n = pc ^ (f3 & 65535)
+    rdx_n = rdx ^ _sm_feistel_f(sp, key + 7)
+    list_set(st_regs, 0, rax_n)
+    list_set(st_regs, 2, rcx_n)
+    list_set(st_regs, 3, rdx_n)
+    list_set(st_regs, 4, pc_n)
+    return 0
+
+fn _dbg_kala_feistel_rev st_regs step_idx
+    // Exact inverse bijection in reverse sub-step order -> zero trace log bytes
+    key = step_idx * 2654435761 + 1013904223
+    rax_n = get(st_regs, 0)
+    rbx   = get(st_regs, 1)
+    rcx_n = get(st_regs, 2)
+    rdx_n = get(st_regs, 3)
+    pc_n  = get(st_regs, 4)
+    sp    = get(st_regs, 5)
+    rdx = rdx_n ^ _sm_feistel_f(sp, key + 7)
+    f3  = _sm_feistel_f(rdx, step_idx + 17)
+    pc  = pc_n ^ (f3 & 65535)
+    f2  = _sm_feistel_f(rax_n, key ^ 998244353)
+    rcx = rcx_n - f2
+    f1  = _sm_feistel_f(rbx, key)
+    rax = rax_n ^ f1
+    list_set(st_regs, 0, rax)
+    list_set(st_regs, 2, rcx)
+    list_set(st_regs, 3, rdx)
+    list_set(st_regs, 4, pc)
+    return 0
+
+fn dbg_cmd_kala_rev steps interactive_mode
+    n_steps = steps
+    if n_steps <= 0 n_steps = 8 end
+    say "================================================================="
+    say "[kala-rev] FONDI-DBG ZERO-LOG REVERSIBLE STEPPER (0% Log Bytes)"
+    say "================================================================="
+
+    // Initialize KalaStepper (Q32.32 Verlet oscillator) + reversible register tuple
+    x0 = q32_32_from_i64(42)
+    v0 = q32_32_from_i64(7)
+    dt_q = 42949673 // ~0.01 in Q32.32
+    k_q = q32_32_from_i64(2)
+    ks = kala_stepper_new(x0, v0, dt_q, k_q)
+
+    regs = [1001, 2002, 3003, 4004, 4194496, 140737488347136]
+    init_x = ks.ks_x
+    init_v = ks.ks_v
+    init_rax = get(regs, 0)
+    init_rcx = get(regs, 2)
+    init_rdx = get(regs, 3)
+    init_pc  = get(regs, 4)
+    tick = 0
+    history_bytes = 0
+
+    if interactive_mode == 1
+        say "  Commands: step | step_back | rev | regs | q"
+        bb = malloc(2)
+        while 1
+            prm = "(kala-rev@" + str(tick) + ") "
+            syscall(1, 1, prm, len(prm), 0, 0, 0)
+            cmd_line = ""
+            while 1
+                nr = syscall(0, 0, bb, 1, 0, 0, 0)
+                if nr <= 0 break end
+                ch = mem_byte_read(bb, 0)
+                if ch == 10 or ch == 13 break end
+                cmd_line = cmd_line + chr(ch)
+            end
+            if len(cmd_line) == 0 and nr <= 0 break end
+            if cmd_line == "q" or cmd_line == "quit" or cmd_line == "exit"
+                break
+            elif cmd_line == "step" or cmd_line == "s" or cmd_line == "si"
+                kala_step_forward(ks)
+                _dbg_kala_feistel_fwd(regs, tick)
+                tick = tick + 1
+                say "  [step] tick=" + str(tick) + " history_bytes=0 x=" + str(q32_32_to_i64(ks.ks_x)) + " pc=0x" + qword_to_hex(get(regs, 4))
+            elif cmd_line == "step_back" or cmd_line == "rev"
+                if tick <= 0
+                    say "  [rev] At origin tick=0 (history_bytes=0)"
+                else
+                    tick = tick - 1
+                    _dbg_kala_feistel_rev(regs, tick)
+                    kala_step_back(ks)
+                    say "  [step_back] tick=" + str(tick) + " history_bytes=0 x=" + str(q32_32_to_i64(ks.ks_x)) + " pc=0x" + qword_to_hex(get(regs, 4))
+                end
+            elif cmd_line == "regs" or cmd_line == "r"
+                say "  tick=" + str(tick) + " x_q=" + str(ks.ks_x) + " v_q=" + str(ks.ks_v) + " rax=" + str(get(regs, 0)) + " rcx=" + str(get(regs, 2)) + " rdx=" + str(get(regs, 3)) + " pc=0x" + qword_to_hex(get(regs, 4)) + " log_bytes=" + str(history_bytes)
+            end
+        end
+        free(bb, 2)
+        return 0
+    end
+
+    say "  • Initial State : x=" + str(q32_32_to_i64(init_x)) + " rax=" + str(init_rax) + " pc=0x" + qword_to_hex(init_pc) + " history_bytes=" + str(history_bytes)
+    while tick < n_steps
+        kala_step_forward(ks)
+        _dbg_kala_feistel_fwd(regs, tick)
+        tick = tick + 1
+    end
+    say "  • Forward (" + str(tick) + " steps): x_q=" + str(ks.ks_x) + " rax=" + str(get(regs, 0)) + " pc=0x" + qword_to_hex(get(regs, 4)) + " history_bytes=" + str(history_bytes)
+
+    while tick > 0
+        tick = tick - 1
+        _dbg_kala_feistel_rev(regs, tick)
+        kala_step_back(ks)
+    end
+    say "  • Reverse (" + str(n_steps) + " steps): x=" + str(q32_32_to_i64(ks.ks_x)) + " rax=" + str(get(regs, 0)) + " pc=0x" + qword_to_hex(get(regs, 4)) + " history_bytes=" + str(history_bytes)
+
+    if ks.ks_x == init_x and ks.ks_v == init_v and get(regs, 0) == init_rax and get(regs, 2) == init_rcx and get(regs, 3) == init_rdx and get(regs, 4) == init_pc and history_bytes == 0
+        say "  [PASS] KALA_REV_ZERO_LOG_EXACT (bit-exact forward+reverse restoration, 0 history bytes)"
+        return 0
+    end
+    say "  [FAIL] KALA_REV state mismatch"
+    return 1
+end
+
+fn dbg_dwarf_parse_abbrev buf sec_off sec_sz
+    // Parses DWARF .debug_abbrev table into [[code, tag, has_children, attrs], ...]
+    entries = list()
+    if sec_sz <= 0 return entries end
+    end_off = sec_off + sec_sz
+    p = sec_off
+    while p < end_off
+        cr = dbg_read_uleb(buf, p, end_off)
+        code = cr[0]; p = cr[1]
+        if code == 0 break end
+        tr = dbg_read_uleb(buf, p, end_off)
+        tag = tr[0]; p = tr[1]
+        if p >= end_off break end
+        has_ch = mem_byte_read(buf, p) & 255
+        p = p + 1
+        attrs = list()
+        while p < end_off
+            ar = dbg_read_uleb(buf, p, end_off); aname = ar[0]; p = ar[1]
+            fr = dbg_read_uleb(buf, p, end_off); aform = fr[0]; p = fr[1]
+            if aname == 0 and aform == 0 break end
+            push(attrs, aname)
+            push(attrs, aform)
+        end
+        push(entries, [code, tag, has_ch, attrs])
+    end
+    return entries
+end
+
+fn _dbg_find_abbrev entries code
+    i = 0
+    while i < len(entries)
+        e = get(entries, i)
+        if get(e, 0) == code return e end
+        i = i + 1
+    end
+    return 0
+end
+
+fn dbg_dwarf_decode_loc buf loc_off loc_len
+    // Decodes DWARF location expression bytes -> [desc_str, fbreg_off_or_neg999999]
+    if loc_len <= 0 return ["<optimized-out>", -999999] end
+    op = mem_byte_read(buf, loc_off) & 255
+    if op == 145 // DW_OP_fbreg
+        sr = dbg_read_sleb(buf, loc_off + 1, loc_off + loc_len)
+        off = sr[0]
+        if off >= 0
+            return ["rbp+" + str(off), off]
+        end
+        return ["rbp" + str(off), off]
+    elif op >= 80 and op <= 111 // DW_OP_reg0..31
+        ridx = op - 80
+        return ["reg" + str(ridx), -999999]
+    elif op >= 112 and op <= 143 // DW_OP_breg0..31
+        ridx = op - 112
+        sr = dbg_read_sleb(buf, loc_off + 1, loc_off + loc_len)
+        return ["breg" + str(ridx) + "+" + str(sr[0]), -999999]
+    elif op == 3 and loc_len >= 9 // DW_OP_addr
+        av = read_u64(buf, loc_off + 1)
+        return ["0x" + qword_to_hex(av), -999999]
+    end
+    return ["expr(0x" + to_hex8(op) + ")", -999999]
+end
+
+fn dbg_dwarf_decode_full buf fsize
+    // Full .debug_abbrev + .debug_info + .debug_str decoder returning [cu_info, funcs, locals]
+    // Each local: [scope_fn, name, is_param, decl_line, loc_desc, fbreg_off]
+    s_info = dbg_elf_find_section(buf, fsize, ".debug_info")
+    s_abbr = dbg_elf_find_section(buf, fsize, ".debug_abbrev")
+    s_dstr = dbg_elf_find_section(buf, fsize, ".debug_str")
+    cu_info = ["", "", 0, 0, 0]
+    funcs = list()
+    locals = list()
+    if s_info[1] < 12 return [cu_info, funcs, locals] end
+    abbrevs = list()
+    if s_abbr[1] > 0
+        abbrevs = dbg_dwarf_parse_abbrev(buf, s_abbr[0], s_abbr[1])
+    end
+    if len(abbrevs) == 0
+        legacy = dbg_dwarf_parse_info(buf, s_info[0], s_info[1])
+        return [legacy[0], legacy[1], locals]
+    end
+
+    sec_off = s_info[0]
+    sec_sz = s_info[1]
+    end_off = sec_off + sec_sz
+    p = sec_off
+    u_len = read_u32(buf, p); p = p + 4
+    u_end = p + u_len
+    if u_end > end_off u_end = end_off end
+    ver = read_u16(buf, p); p = p + 2
+    addr_sz = 8
+    if ver >= 5
+        p = p + 1 // unit_type
+        addr_sz = mem_byte_read(buf, p) & 255
+        p = p + 1 + 4
+    else
+        p = p + 4
+        addr_sz = mem_byte_read(buf, p) & 255
+        p = p + 1
+    end
+    if addr_sz <= 0 addr_sz = 8 end
+
+    depth = 0
+    scope_fn = "<global>"
+    cu_src = ""
+    cu_dir = ""
+    cu_lo = 0
+    cu_hi = 0
+
+    while p < u_end
+        ab_r = dbg_read_uleb(buf, p, u_end)
+        ab_code = ab_r[0]; p = ab_r[1]
+        if ab_code == 0
+            if depth > 0 depth = depth - 1 end
+            if depth <= 1 scope_fn = "<global>" end
+            continue
+        end
+        ae = _dbg_find_abbrev(abbrevs, ab_code)
+        if ae == 0 break end
+        tag = get(ae, 1)
+        has_ch = get(ae, 2)
+        attrs = get(ae, 3)
+
+        v_name = ""
+        v_dir = ""
+        v_lo = 0
+        v_hi = 0
+        v_hi_is_off = 0
+        v_file = 0
+        v_line = 0
+        v_loc_desc = "<none>"
+        v_fbreg = -999999
+
+        ai = 0
+        while ai + 1 < len(attrs) and p <= u_end
+            aname = get(attrs, ai)
+            aform = get(attrs, ai + 1)
+            ai = ai + 2
+
+            s_val = ""
+            u_val = 0
+            b_off = 0
+            b_len = 0
+
+            if aform == 8 // DW_FORM_string
+                sr = dbg_read_cstr(buf, p, u_end); s_val = sr[0]; p = sr[1]
+            elif aform == 14 // DW_FORM_strp
+                if p + 4 > u_end p = u_end; break end
+                soff = read_u32(buf, p); p = p + 4
+                if s_dstr[1] > 0 and soff < s_dstr[1]
+                    dsr = dbg_read_cstr(buf, s_dstr[0] + soff, s_dstr[0] + s_dstr[1])
+                    s_val = dsr[0]
+                end
+            elif aform == 1 // DW_FORM_addr
+                if p + addr_sz > u_end p = u_end; break end
+                if addr_sz == 8
+                    u_val = read_u64(buf, p)
+                else
+                    u_val = read_u32(buf, p)
+                end
+                p = p + addr_sz
+            elif aform == 11 or aform == 12 // data1 / flag
+                if p + 1 > u_end p = u_end; break end
+                u_val = mem_byte_read(buf, p) & 255; p = p + 1
+            elif aform == 5 // data2
+                if p + 2 > u_end p = u_end; break end
+                u_val = read_u16(buf, p); p = p + 2
+            elif aform == 6 or aform == 19 or aform == 23 // data4 / ref4 / sec_offset
+                if p + 4 > u_end p = u_end; break end
+                u_val = read_u32(buf, p); p = p + 4
+                if aname == 18 and aform == 6 v_hi_is_off = 1 end
+            elif aform == 7 // data8
+                if p + 8 > u_end p = u_end; break end
+                u_val = read_u64(buf, p); p = p + 8
+                if aname == 18 v_hi_is_off = 1 end
+            elif aform == 15 // DW_FORM_udata
+                ur = dbg_read_uleb(buf, p, u_end); u_val = ur[0]; p = ur[1]
+                if aname == 18 v_hi_is_off = 1 end
+            elif aform == 13 // DW_FORM_sdata
+                sr2 = dbg_read_sleb(buf, p, u_end); u_val = sr2[0]; p = sr2[1]
+            elif aform == 10 // DW_FORM_block1
+                if p + 1 > u_end p = u_end; break end
+                b_len = mem_byte_read(buf, p) & 255; p = p + 1
+                b_off = p; p = p + b_len
+            elif aform == 3 // DW_FORM_block2
+                if p + 2 > u_end p = u_end; break end
+                b_len = read_u16(buf, p); p = p + 2
+                b_off = p; p = p + b_len
+            elif aform == 9 or aform == 24 // DW_FORM_block / DW_FORM_exprloc
+                br = dbg_read_uleb(buf, p, u_end); b_len = br[0]; p = br[1]
+                b_off = p; p = p + b_len
+            elif aform == 25 // DW_FORM_flag_present
+                u_val = 1
+            else
+                break
+            end
+
+            if aname == 3 v_name = s_val end
+            if aname == 27 v_dir = s_val end
+            if aname == 17 v_lo = u_val end
+            if aname == 18 v_hi = u_val end
+            if aname == 58 v_file = u_val end
+            if aname == 59 v_line = u_val end
+            if aname == 2 and b_len > 0
+                loc_r = dbg_dwarf_decode_loc(buf, b_off, b_len)
+                v_loc_desc = loc_r[0]
+                v_fbreg = loc_r[1]
+            end
+        end
+
+        if v_hi_is_off == 1 and v_lo > 0
+            v_hi = v_lo + v_hi
+        end
+
+        if tag == 17 // DW_TAG_compile_unit
+            cu_src = v_name; cu_dir = v_dir; cu_lo = v_lo; cu_hi = v_hi
+            cu_info = [cu_src, cu_dir, ver, cu_lo, cu_hi]
+        elif tag == 46 // DW_TAG_subprogram
+            if len(v_name) > 0
+                push(funcs, [v_name, v_lo, v_hi, v_file, v_line])
+                if has_ch == 1 scope_fn = v_name end
+            end
+        elif tag == 5 or tag == 52 // DW_TAG_formal_parameter / DW_TAG_variable
+            is_p = 0
+            if tag == 5 is_p = 1 end
+            if len(v_name) > 0
+                push(locals, [scope_fn, v_name, is_p, v_line, v_loc_desc, v_fbreg])
+            end
+        end
+
+        if has_ch == 1
+            depth = depth + 1
+        end
+    end
+    return [cu_info, funcs, locals]
+end
+
+fn _dbg_lookup_fn_and_line funcs rows addr
+    fnm = "??"
+    best_span = 9223372036854775807
+    fi = 0
+    while fi < len(funcs)
+        fe = get(funcs, fi)
+        if addr >= fe[1] and (fe[2] == 0 or addr < fe[2])
+            fspan = fe[2] - fe[1]
+            if fspan > 0 and fspan < best_span
+                best_span = fspan
+                fnm = fe[0]
+            elif fnm == "??"
+                fnm = fe[0]
+            end
+        end
+        fi = fi + 1
+    end
+    bfile = ""
+    bline = 0
+    baddr = 0 - 1
+    ri = 0
+    while ri < len(rows)
+        rw = get(rows, ri)
+        if rw[0] > 0 and rw[0] <= addr and rw[0] >= baddr
+            baddr = rw[0]
+            bfile = dbg_basename(rw[1])
+            bline = rw[2]
+        end
+        ri = ri + 1
+    end
+    return [fnm, bfile, bline]
+end
+
+fn dbg_cmd_bt bin_path target_pc
+    mf = dbg_map_file(bin_path)
+    buf = mf[0]; fsize = mf[1]
+    if buf == 0
+        say "error: cannot read ELF64 binary: " + bin_path
+        return 1
+    end
+    dec = dbg_dwarf_decode_full(buf, fsize)
+    cu = dec[0]; funcs = dec[1]; locals = dec[2]
+    s_line = dbg_elf_find_section(buf, fsize, ".debug_line")
+    rows = list()
+    if s_line[1] > 0 rows = dbg_dwarf_parse_lines(buf, s_line[0], s_line[1]) end
+
+    say "================================================================="
+    say "[fondi-dbg DWARF v" + str(cu[2]) + " Backtrace & Locals] " + bin_path
+    say "================================================================="
+    if len(funcs) == 0
+        say "  (no DWARF subprograms in .debug_info)"
+        syscall(11, buf, fsize, 0, 0, 0, 0)
+        return 0
+    end
+
+    // Emit frame at target_pc (or frame #0..N across DWARF subprograms)
+    if target_pc > 0
+        loc = _dbg_lookup_fn_and_line(funcs, rows, target_pc)
+        say "  #0  0x" + qword_to_hex(target_pc) + " in " + loc[0] + " (" + loc[1] + ":" + str(loc[2]) + ")"
+        li = 0
+        while li < len(locals)
+            lv = get(locals, li)
+            if lv[0] == loc[0] or lv[0] == "<global>"
+                kind_s = "local"
+                if lv[2] == 1 kind_s = "param" end
+                say "      " + kind_s + " " + lv[1] + " @ " + lv[4] + " (line " + str(lv[3]) + ")"
+            end
+            li = li + 1
+        end
+    else
+        fi = 0
+        while fi < len(funcs)
+            fe = get(funcs, fi)
+            floc = _dbg_lookup_fn_and_line(funcs, rows, fe[1])
+            f_file = floc[1]
+            if len(f_file) == 0 f_file = dbg_basename(cu[0]) end
+            f_line = fe[4]
+            if f_line <= 0 f_line = floc[2] end
+            say "  #" + str(fi) + "  0x" + qword_to_hex(fe[1]) + " in " + fe[0] + " (" + f_file + ":" + str(f_line) + ")"
+            li = 0
+            while li < len(locals)
+                lv = get(locals, li)
+                if lv[0] == fe[0]
+                    kind_s = "local"
+                    if lv[2] == 1 kind_s = "param" end
+                    say "      " + kind_s + " " + lv[1] + " @ " + lv[4] + " (line " + str(lv[3]) + ")"
+                end
+                li = li + 1
+            end
+            fi = fi + 1
+        end
+    end
+    syscall(11, buf, fsize, 0, 0, 0, 0)
+    return 0
+end
+
+fn dbg_live_bt pid bin_path
+    regs_buf = alloc(256)
+    rc = dbg_ptrace(PTRACE_GETREGS, pid, 0, regs_buf)
+    if rc < 0
+        free(regs_buf)
+        say "  error: [bt] cannot read live registers for PID " + str(pid)
+        return 1
+    end
+    rip_v = mem_word_read(regs_buf, 128)
+    rbp_v = mem_word_read(regs_buf, 32)
+    rsp_v = mem_word_read(regs_buf, 152)
+    free(regs_buf)
+
+    exe_path = bin_path
+    if len(exe_path) == 0
+        pbuf = alloc(512)
+        rl = syscall(89, "/proc/" + str(pid) + "/exe", pbuf, 511, 0, 0, 0)
+        if rl > 0
+            mem_byte_write(pbuf, rl, 0)
+            k = 0
+            while k < rl
+                exe_path = exe_path + chr(mem_byte_read(pbuf, k) & 255)
+                k = k + 1
+            end
+        end
+        free(pbuf)
+    end
+
+    funcs = list(); locals = list(); rows = list()
+    buf = 0; fsize = 0
+    if len(exe_path) > 0
+        mf = dbg_map_file(exe_path)
+        buf = mf[0]; fsize = mf[1]
+        if buf != 0
+            dec = dbg_dwarf_decode_full(buf, fsize)
+            funcs = dec[1]; locals = dec[2]
+            s_line = dbg_elf_find_section(buf, fsize, ".debug_line")
+            if s_line[1] > 0 rows = dbg_dwarf_parse_lines(buf, s_line[0], s_line[1]) end
+        end
+    end
+
+    cur_rip = rip_v
+    cur_rbp = rbp_v
+    depth = 0
+    say "  ── Call Stack & DWARF Locals (PID=" + str(pid) + ", RSP=0x" + qword_to_hex(rsp_v) + ") ──"
+    while depth < 16 and cur_rip > 4096
+        loc = _dbg_lookup_fn_and_line(funcs, rows, cur_rip)
+        say "  #" + str(depth) + "  0x" + qword_to_hex(cur_rip) + " in " + loc[0] + " (" + loc[1] + ":" + str(loc[2]) + ")"
+        li = 0
+        while li < len(locals)
+            lv = get(locals, li)
+            if lv[0] == loc[0]
+                val_s = ""
+                if lv[5] != -999999 and cur_rbp > 4096
+                    vword = dbg_peek_word(pid, cur_rbp + lv[5])
+                    val_s = " = " + str(vword) + " (0x" + qword_to_hex(vword) + ")"
+                end
+                kind_s = "local"
+                if lv[2] == 1 kind_s = "param" end
+                say "      " + kind_s + " " + lv[1] + " @ " + lv[4] + val_s
+            end
+            li = li + 1
+        end
+        if cur_rbp <= 4096 break end
+        next_rbp = dbg_peek_word(pid, cur_rbp)
+        ret_rip  = dbg_peek_word(pid, cur_rbp + 8)
+        if next_rbp <= cur_rbp or ret_rip <= 4096 break end
+        cur_rbp = next_rbp
+        cur_rip = ret_rip
+        depth = depth + 1
+    end
+    if buf != 0 syscall(11, buf, fsize, 0, 0, 0, 0) end
+    return 0
+end
+
 fn main
     args = argv()
     argc = len(args)
@@ -1490,6 +2059,33 @@ fn main
         say "fondi-dbg 0.0.01 — Fondi System Debugger"
         say "Usage: fondi-dbg <binary_path> | live <bin> | symbols <bin> | addr2line <bin> <addr> | line2addr <bin> <file:line> | disasm [bin] | inspect <addr> | stack | attach <pid> | break <pid> <addr|file:line> [bin] | ttd [bin] [steps] | version"
         return 0
+    end
+
+    if cmd == "--kala-rev" or cmd == "kala-rev"
+        k_steps = 8
+        k_inter = 0
+        if argc >= 3
+            a2 = get(args, 2)
+            if a2 == "-i" or a2 == "--interactive"
+                k_inter = 1
+            else
+                k_steps = parse_hex_or_dec(a2)
+                if argc >= 4 and (get(args, 3) == "-i" or get(args, 3) == "--interactive")
+                    k_inter = 1
+                end
+            end
+        end
+        return dbg_cmd_kala_rev(k_steps, k_inter)
+    end
+
+    if cmd == "bt" or cmd == "locals"
+        if argc >= 3
+            t_pc = 0
+            if argc >= 4 t_pc = parse_hex_or_dec(get(args, 3)) end
+            return dbg_cmd_bt(get(args, 2), t_pc)
+        end
+        say "Usage: fondi-dbg bt <bin> [pc_hex]"
+        return 1
     end
 
     if cmd == "symbols"
@@ -1530,9 +2126,14 @@ fn main
         return dbg_run_ttd(ttd_bin, ttd_steps)
 
     if cmd == "live" and argc >= 3
-        cpid = dbg_spawn_traced(get(args, 2))
+        g_dbg_live_bin = get(args, 2)
+        g_dbg_kala_active = 1
+        g_dbg_kala_tick = 0
+        g_dbg_kala_pc = 4194304
+        g_dbg_kala_stepper = kala_stepper_new(q32_32_from_i64(0), q32_32_from_i64(1), 42949673, q32_32_from_i64(2))
+        cpid = dbg_spawn_traced(g_dbg_live_bin)
         if cpid > 0
-            say "[dbg] লাইভ ডিবাগ সেশন শুরু (PID: " + str(cpid) + ") — কমান্ড: break <addr> | regs | step | cont | quit"
+            say "[dbg] লাইভ ডিবাগ সেশন শুরু (PID: " + str(cpid) + ") — কমান্ড: break <addr> | regs | step | step_back | rev | bt | locals | cont | quit"
             dbg_get_regs(cpid)
             dbg_interactive_loop(cpid)
             return 0

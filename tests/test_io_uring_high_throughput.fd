@@ -6,7 +6,7 @@
 //100% Pure Fondi — Zero Libc | Zero C | Zero External Dependencies
 //==============================================================================
 
-import "utso/io/reactor"
+import "utso/io/uring.fd"
 import "utso/string"
 
 @fn assert_true(cond: i64, msg: string)

@@ -735,7 +735,9 @@ fn ssa_lower_instruction_x86 low inst
                             if op == OP_DIV
                                 ssa_lowerer_emit_bytes(low, [72, 137, 208]) // mov rax, rdx
                             else
-                                if cd <= 2147483647
+                                if cd >= 1 and cd <= 127
+                                    ssa_lowerer_emit_bytes(low, [72, 107, 210, cd & 255]) // imul rdx, rdx, imm8
+                                elif cd <= 2147483647
                                     ssa_lowerer_emit_bytes(low, [72, 105, 210]) // imul rdx, rdx, imm32
                                     ssa_lowerer_emit_u32(low, cd)
                                 else

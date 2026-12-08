@@ -12,6 +12,7 @@
 include "utso/io"
 include "utso/memory"
 include "utso/string"
+include "utso/crypto/crypto"
 
 fn inspect_str_eq a b
     return a == b
@@ -107,6 +108,9 @@ fn silicon_write_fd fd buf cnt
 
 fn silicon_close_fd fd
     return syscall(3, fd, 0, 0, 0, 0, 0)
+
+fn silicon_lseek_fd fd off whence
+    return syscall(8, fd, off, whence, 0, 0, 0)
 
 fn silicon_unlink path
     return syscall(87, path, 0, 0, 0, 0, 0)
@@ -463,21 +467,157 @@ struct ElfReport
     er_phnum
     er_rwe_count
     er_silicon_bytes
+    er_proof_status
 
-//WHY: Reads raw ELF64 bytes via SYS_open/SYS_read (preserving embedded 0x00 bytes) to audit PIE ET_DYN, W^X PHDRs, and entry machine opcodes.
+fn inspect_verify_proof_buf bin_path buf total rwe_hits
+    // WHY: Checks sidecar `<bin>.fondi.proof` or embedded `FDPC\x01` certificate using
+    // pure-Fondi SHA-256 and Ed25519 signature verification (zero libc).
+    if total < 64
+        return "NONE (non-ELF)"
+    end
+    cert_buf = 0
+    cert_len = 0
+    embedded_off = 0 - 1
+    sidecar = bin_path + ".fondi.proof"
+    if silicon_access_ok(sidecar) == 1
+        sfd = silicon_open_ro(sidecar)
+        if sfd >= 0
+            ssz = silicon_lseek_fd(sfd, 0, 2)
+            silicon_lseek_fd(sfd, 0, 0)
+            if ssz == 160
+                cert_buf = silicon_alloc_raw(160)
+                sgot = 0
+                while sgot < 160
+                    nr = silicon_read_fd(sfd, cert_buf + sgot, 160 - sgot)
+                    if nr <= 0
+                        break
+                    end
+                    sgot = sgot + nr
+                end
+                cert_len = sgot
+            end
+            silicon_close_fd(sfd)
+        end
+    end
+
+    if cert_buf == 0 and total >= 160
+        si = 0
+        while si + 160 <= total
+            if silicon_mem_byte_read(buf, si) == 70 and silicon_mem_byte_read(buf, si + 1) == 68 and silicon_mem_byte_read(buf, si + 2) == 80 and silicon_mem_byte_read(buf, si + 3) == 67 and silicon_mem_byte_read(buf, si + 4) == 1
+                embedded_off = si
+                cert_buf = buf + si
+                cert_len = 160
+                break
+            end
+            si = si + 1
+        end
+    end
+
+    if cert_buf == 0 or cert_len != 160
+        return "NONE (unsigned)"
+    end
+
+    if silicon_mem_byte_read(cert_buf, 0) != 70 or silicon_mem_byte_read(cert_buf, 1) != 68 or silicon_mem_byte_read(cert_buf, 2) != 80 or silicon_mem_byte_read(cert_buf, 3) != 67 or silicon_mem_byte_read(cert_buf, 4) != 1
+        if embedded_off < 0
+            silicon_free_raw(cert_buf, 160)
+        end
+        return "INVALID (bad magic)"
+    end
+
+    if silicon_mem_byte_read(cert_buf, 5) != 1 or rwe_hits > 0
+        if embedded_off < 0
+            silicon_free_raw(cert_buf, 160)
+        end
+        return "INVALID (W^X violation)"
+    end
+
+    cap_mask = inspect_read_u64_le(cert_buf, 8)
+    budget_flags = inspect_read_u64_le(cert_buf, 16)
+    cert_bin_len = inspect_read_u64_le(cert_buf, 24)
+    if embedded_off < 0 and cert_bin_len != total
+        silicon_free_raw(cert_buf, 160)
+        return "INVALID (length mismatch)"
+    end
+
+    hash_len = total
+    if embedded_off >= 0 and cert_bin_len > 0 and cert_bin_len <= total
+        hash_len = cert_bin_len
+    end
+    hex_out = silicon_alloc_raw(68)
+    sha256_hash(buf, hash_len, hex_out)
+
+    // Convert cert_buf[32..64) into lowercase hex and constant-time compare
+    actual_hex = ""
+    expected_hex = ""
+    hi = 0
+    while hi < 64
+        actual_hex = actual_hex + chr(silicon_mem_byte_read(hex_out, hi))
+        hi = hi + 1
+    end
+    silicon_free_raw(hex_out, 68)
+    bi = 0
+    while bi < 32
+        expected_hex = expected_hex + inspect_byte_hex(silicon_mem_byte_read(cert_buf, 32 + bi))
+        bi = bi + 1
+    end
+    if actual_hex != expected_hex
+        if embedded_off < 0
+            silicon_free_raw(cert_buf, 160)
+        end
+        return "INVALID (SHA-256 tamper)"
+    end
+
+    // Verify Ed25519 signature over tbs[0..96) with pubkey[64..96) and sig[96..160)
+    tbs_list = list()
+    pk_list = list()
+    sig_list = list()
+    ti = 0
+    while ti < 96
+        push(tbs_list, silicon_mem_byte_read(cert_buf, ti))
+        ti = ti + 1
+    end
+    ki = 0
+    while ki < 32
+        push(pk_list, silicon_mem_byte_read(cert_buf, 64 + ki))
+        ki = ki + 1
+    end
+    si2 = 0
+    while si2 < 64
+        push(sig_list, silicon_mem_byte_read(cert_buf, 96 + si2))
+        si2 = si2 + 1
+    end
+    if embedded_off < 0
+        silicon_free_raw(cert_buf, 160)
+    end
+    sig_ok = ed25519_verify(pk_list, tbs_list, sig_list)
+    if sig_ok != 1
+        return "INVALID (Ed25519 signature)"
+    end
+    return "VALID (FDPC\\x01 Ed25519+SHA256 cap=" + str(cap_mask) + " budget=" + str(budget_flags) + ")"
+
+//WHY: Reads raw ELF64 bytes via SYS_open/SYS_read (preserving embedded 0x00 bytes) to audit PIE ET_DYN, W^X PHDRs, .fondi.proof, and entry machine opcodes.
 fn inspect_inspect_elf bin_path
-    rep = ElfReport(0, 0, "INVALID", "UNKNOWN", "0x0", 0, 0, "")
+    rep = ElfReport(0, 0, "INVALID", "UNKNOWN", "0x0", 0, 0, "", "NONE")
     fd = silicon_open_ro(bin_path)
     if fd < 0
         return rep
 
+    fsz = silicon_lseek_fd(fd, 0, 2)
+    silicon_lseek_fd(fd, 0, 0)
     cap = 524288
+    if fsz > cap
+        cap = fsz + 64
+    end
+    if cap > 16777216
+        cap = 16777216
+    end
     buf = silicon_alloc_raw(cap)
     total = 0
     while total < cap
         chunk = silicon_read_fd(fd, buf + total, cap - total)
         if chunk <= 0
             break
+        end
         total = total + chunk
     silicon_close_fd(fd)
 
@@ -539,6 +679,7 @@ fn inspect_inspect_elf bin_path
                 bytes_hex = bytes_hex + inspect_byte_hex(silicon_mem_byte_read(buf, entry_file_off + k))
                 k = k + 1
         rep.er_silicon_bytes = bytes_hex
+        rep.er_proof_status = inspect_verify_proof_buf(bin_path, buf, total, rwe_hits)
 
     silicon_free_raw(buf, cap)
     return rep
@@ -574,7 +715,7 @@ fn inspect_compile_and_run_file src_path use_kavach seq_tag
     clog = file_read(clog_path)
     silicon_unlink(clog_path)
 
-    empty_elf = ElfReport(0, 0, "NONE", "NONE", "0x0", 0, 0, "")
+    empty_elf = ElfReport(0, 0, "NONE", "NONE", "0x0", 0, 0, "", "NONE")
     if cexit != 0
         silicon_unlink(bin_path)
         return RunResult(0, cexit, 0 - 1, c_us, 0, "", clog, empty_elf)
@@ -597,12 +738,12 @@ fn inspect_compile_and_run_code code_str use_kavach seq_tag
     pid = silicon_getpid()
     tmp_src = "/tmp/inspect_play_" + str(pid) + "_" + str(seq_tag) + ".fd"
     if len(code_str) > 32768
-        empty_elf = ElfReport(0, 0, "NONE", "NONE", "0x0", 0, 0, "")
+        empty_elf = ElfReport(0, 0, "NONE", "NONE", "0x0", 0, 0, "", "NONE")
         return RunResult(0, 1, 0 - 1, 0, 0, "", "Error: source size exceeds 32 KiB limit", empty_elf)
 
     fd = silicon_open_trunc(tmp_src)
     if fd < 0
-        empty_elf = ElfReport(0, 0, "NONE", "NONE", "0x0", 0, 0, "")
+        empty_elf = ElfReport(0, 0, "NONE", "NONE", "0x0", 0, 0, "", "NONE")
         return RunResult(0, 1, 0 - 1, 0, 0, "", "Error: failed to create temporary source file", empty_elf)
     src_payload = code_str
     if use_kavach == 0 and (len(code_str) < 2 or str_sub(code_str, 0, 2) != "#!")
@@ -632,6 +773,7 @@ fn inspect_result_to_json res
     j = j + "\"entry_hex\":\"" + inspect_json_escape(elf.er_entry_hex) + "\","
     j = j + "\"rwe_segments\":" + str(elf.er_rwe_count) + ","
     j = j + "\"silicon_bytes\":\"" + inspect_json_escape(elf.er_silicon_bytes) + "\","
+    j = j + "\"proof_status\":\"" + inspect_json_escape(elf.er_proof_status) + "\","
     j = j + "\"stdout\":\"" + inspect_json_escape(res.rr_stdout) + "\","
     j = j + "\"compiler_log\":\"" + inspect_json_escape(res.rr_compiler_log) + "\""
     j = j + "}"
@@ -933,9 +1075,191 @@ fn inspect_run_inspect file_path use_kavach
     say "PHDR Count  : " + str(elf.er_phnum) + " | RWE Segments: " + str(elf.er_rwe_count)
     say "Entry Addr  : " + elf.er_entry_hex + " | Binary Size: " + str(elf.er_size) + " B"
     say "_start Bytes: " + elf.er_silicon_bytes
+    say "Proof Cert  : " + elf.er_proof_status
     say "Run Exit    : " + str(res.rr_run_exit) + " (" + str(res.rr_run_us) + " us)"
     say "Stdout      :\n" + res.rr_stdout
     return 0
+
+fn silicon_sb_write_u16 buf off val
+    mem_byte_write(buf, off, val & 255)
+    mem_byte_write(buf, off + 1, (val >> 8) & 255)
+    return 0
+
+fn silicon_sb_write_u32 buf off val
+    mem_byte_write(buf, off, val & 255)
+    mem_byte_write(buf, off + 1, (val >> 8) & 255)
+    mem_byte_write(buf, off + 2, (val >> 16) & 255)
+    mem_byte_write(buf, off + 3, (val >> 24) & 255)
+    return 0
+
+fn silicon_sb_emit_bpf filter_buf idx code jt jf k
+    off = idx * 8
+    silicon_sb_write_u16(filter_buf, off, code)
+    mem_byte_write(filter_buf, off + 2, jt & 255)
+    mem_byte_write(filter_buf, off + 3, jf & 255)
+    silicon_sb_write_u32(filter_buf, off + 4, k)
+    return 0
+
+fn silicon_sb_set_rlimit rlim_buf res_id cur_val max_val
+    mem_write(rlim_buf, 0, cur_val)
+    mem_write(rlim_buf, 8, max_val)
+    // Prefer SYS_prlimit64 (302), fallback to SYS_setrlimit (160)
+    rc = syscall(302, 0, res_id, rlim_buf, 0, 0, 0)
+    if rc < 0
+        rc = syscall(160, res_id, rlim_buf, 0, 0, 0, 0)
+    end
+    return rc
+
+fn silicon_inspect_run_sandbox bin_path
+    // WHY: Enforces OS-level defense in depth around untrusted binaries via
+    // SYS_prlimit64/SYS_setrlimit + prctl(PR_SET_NO_NEW_PRIVS) + BPF_SECCOMP (SYS_seccomp=317).
+    if silicon_access_ok(bin_path) != 1
+        say "error: binary not found or not accessible: " + bin_path
+        return 1
+    end
+
+    elf = inspect_inspect_elf(bin_path)
+    say "── Fondi Kernel Sandbox (fondi-inspect 0.0.01) ──"
+    say "Binary      : " + bin_path
+    if elf.er_valid == 1
+        say "ELF64 Audit : " + elf.er_type_name + " (" + elf.er_machine_name + "), RWE=" + str(elf.er_rwe_count) + ", Size=" + str(elf.er_size) + " B"
+    end
+    say "Proof Cert  : " + elf.er_proof_status
+
+    if elf.er_valid == 1 and elf.er_rwe_count > 0
+        say "[SANDBOX_REJECTED] W^X policy failed: binary contains RWE segment(s)"
+        return 1
+    end
+
+    pid_self = silicon_getpid()
+    log_path = "/tmp/fondi_sb_" + str(pid_self) + ".log"
+
+    // Pre-build seccomp-bpf allowlist program before fork so child stays async-signal-safe
+    // Allowed x86_64 syscalls: read(0), write(1), close(3), lseek(8), mmap(9), mprotect(10),
+    // munmap(11), brk(12), rt_sigaction(13), rt_sigprocmask(14), rt_sigreturn(15),
+    // sched_yield(24), nanosleep(35), getpid(39), execve(59), exit(60), arch_prctl(158),
+    // gettid(186), futex(202), set_tid_address(218), clock_gettime(228), exit_group(231), getrandom(318).
+    // Denied (SIGSYS kill): socket(41), connect(42), fork(57), clone(56), open(2), openat(257), ptrace(101), kill(62), etc.
+    allow_nrs = [0, 1, 3, 8, 9, 10, 11, 12, 13, 14, 15, 24, 35, 39, 59, 60, 158, 186, 202, 218, 228, 231, 318]
+    n_allow = len(allow_nrs)
+    total_insns = 4 + n_allow + 2
+    filter_buf = silicon_alloc_raw(total_insns * 8 + 16)
+    fprog = silicon_alloc_raw(16)
+    silicon_sb_write_u16(fprog, 0, total_insns)
+    silicon_sb_write_u16(fprog, 2, 0)
+    silicon_sb_write_u32(fprog, 4, 0)
+    mem_write(fprog, 8, filter_buf)
+
+    // [0] LD W ABS arch (offset 4)
+    silicon_sb_emit_bpf(filter_buf, 0, 32, 0, 0, 4)
+    // [1] JEQ AUDIT_ARCH_X86_64 (0xC000003E = 3221225534): true->skip kill (jt=1), false->kill (jf=0)
+    silicon_sb_emit_bpf(filter_buf, 1, 21, 1, 0, 3221225534)
+    // [2] RET SECCOMP_RET_KILL_PROCESS (0x80000000 = 2147483648)
+    silicon_sb_emit_bpf(filter_buf, 2, 6, 0, 0, 2147483648)
+    // [3] LD W ABS nr (offset 0)
+    silicon_sb_emit_bpf(filter_buf, 3, 32, 0, 0, 0)
+
+    ai = 0
+    while ai < n_allow
+        nr_k = get(allow_nrs, ai)
+        // Jump offset from next insn (4+ai+1) to ALLOW insn (4+n_allow+1) is (n_allow - ai)
+        silicon_sb_emit_bpf(filter_buf, 4 + ai, 21, n_allow - ai, 0, nr_k)
+        ai = ai + 1
+    end
+    // [4 + n_allow] Default deny: SECCOMP_RET_KILL_PROCESS (0x80000000)
+    silicon_sb_emit_bpf(filter_buf, 4 + n_allow, 6, 0, 0, 2147483648)
+    // [4 + n_allow + 1] Allow: SECCOMP_RET_ALLOW (0x7fff0000 = 2147418112)
+    silicon_sb_emit_bpf(filter_buf, 4 + n_allow + 1, 6, 0, 0, 2147418112)
+
+    argv_c = silicon_alloc_raw(16)
+    env_c = silicon_alloc_raw(8)
+    st = silicon_alloc_raw(8)
+    rlim_buf = silicon_alloc_raw(16)
+    mem_write(argv_c, 0, bin_path)
+    mem_write(argv_c, 8, 0)
+    mem_write(env_c, 0, 0)
+    mem_write(st, 0, 0)
+
+    t0 = silicon_now_us()
+    cpid = syscall(57, 0, 0, 0, 0, 0, 0)
+    if cpid == 0
+        // Redirect stdout/stderr to capture log BEFORE tightening seccomp filter
+        cfd = syscall(2, log_path, 577, 420, 0, 0, 0)
+        if cfd >= 0
+            syscall(33, cfd, 1, 0, 0, 0, 0)
+            syscall(33, cfd, 2, 0, 0, 0, 0)
+            syscall(3, cfd, 0, 0, 0, 0, 0)
+        end
+        // 1. Apply hard rlimits (CPU=5s, FSIZE=1MB, CORE=0, NOFILE=32, AS=6GB for Fondi virtual arena)
+        silicon_sb_set_rlimit(rlim_buf, 0, 5, 5)
+        silicon_sb_set_rlimit(rlim_buf, 1, 1048576, 1048576)
+        silicon_sb_set_rlimit(rlim_buf, 4, 0, 0)
+        silicon_sb_set_rlimit(rlim_buf, 7, 32, 32)
+        silicon_sb_set_rlimit(rlim_buf, 9, 6442450944, 6442450944)
+        // 2. PR_SET_NO_NEW_PRIVS = 38
+        rc_nnp = syscall(157, 38, 1, 0, 0, 0, 0)
+        if rc_nnp != 0
+            syscall(231, 124, 0, 0, 0, 0, 0)
+        end
+        // 3. SYS_seccomp(SECCOMP_SET_MODE_FILTER=1, 0, &fprog)
+        rc_sec = syscall(317, 1, 0, fprog, 0, 0, 0)
+        if rc_sec != 0
+            // Fallback: prctl(PR_SET_SECCOMP=22, SECCOMP_MODE_FILTER=2, &fprog)
+            rc_sec = syscall(157, 22, 2, fprog, 0, 0, 0)
+            if rc_sec != 0
+                syscall(231, 123, 0, 0, 0, 0, 0)
+            end
+        end
+        syscall(59, bin_path, argv_c, env_c, 0, 0, 0)
+        syscall(231, 127, 0, 0, 0, 0, 0)
+    end
+
+    exit_code = 127
+    sig_num = 0
+    if cpid > 0
+        syscall(61, cpid, st, 0, 0, 0, 0)
+        raw_st = mem_read(st, 0) & 65535
+        sig_num = raw_st & 127
+        if sig_num != 0
+            exit_code = 128 + sig_num
+        else
+            exit_code = (raw_st / 256) % 256
+        end
+    end
+    t1 = silicon_now_us()
+    dur_us = t1 - t0
+    if dur_us < 0 dur_us = 0 end
+
+    sb_out = file_read(log_path)
+    silicon_unlink(log_path)
+    silicon_free_raw(filter_buf, total_insns * 8 + 16)
+    silicon_free_raw(fprog, 16)
+    silicon_free_raw(argv_c, 16)
+    silicon_free_raw(env_c, 8)
+    silicon_free_raw(st, 8)
+    silicon_free_raw(rlim_buf, 16)
+
+    say "Limits      : RLIMIT_CPU=5s RLIMIT_CORE=0 RLIMIT_AS=6GB RLIMIT_NOFILE=32 NO_NEW_PRIVS=1 BPF_SECCOMP=STRICT"
+    say "Runtime     : " + str(dur_us) + " us"
+    if len(sb_out) > 0
+        say "Stdout      :\n" + sb_out
+    end
+    if sig_num == 31
+        say "[SANDBOX_VIOLATION] Process terminated by SIGSYS (31): forbidden syscall blocked by BPF_SECCOMP"
+        return 159
+    elif sig_num != 0
+        say "[SANDBOX_SIGNAL] Terminated by signal " + str(sig_num)
+        return exit_code
+    end
+    if exit_code == 0
+        say "[SANDBOX_OK] Clean exit=0"
+    else
+        say "[SANDBOX_EXIT] Non-zero exit=" + str(exit_code)
+    end
+    return exit_code
+
+fn inspect_run_sandbox bin_path
+    return silicon_inspect_run_sandbox(bin_path)
 
 fn main
     args = argv()
@@ -952,9 +1276,28 @@ fn main
         say "Usage:"
         say "  fondi-inspect [port]                          Launch HTTP inspector studio (default: 8085)"
         say "  fondi-inspect --selftest                      Verify compiler discovery, --kavach, & ELF parsing"
-        say "  fondi-inspect --inspect <file.fd|file.fd> [--kavach]"
+        say "  fondi-inspect --inspect <file.fd> [--kavach]"
+        say "  fondi-inspect --inspect-bin <elf>             Inspect ELF64 binary & .fondi.proof cert"
+        say "  fondi-inspect --sandbox <binary>              Execute binary under rlimit+NO_NEW_PRIVS+BPF_SECCOMP"
         say "  fondi-inspect --oneshot-http <port> [count]   Serve <count> HTTP requests and exit cleanly"
         say "  fondi-inspect --version | --help"
+        return 0
+    if cmd == "--sandbox"
+        if argc < 3
+            say "Usage: fondi-inspect --sandbox <binary>"
+            return 1
+        end
+        return inspect_run_sandbox(get(args, 2))
+    if cmd == "--inspect-bin"
+        if argc < 3
+            say "Usage: fondi-inspect --inspect-bin <elf>"
+            return 1
+        end
+        er = inspect_inspect_elf(get(args, 2))
+        say "ELF Valid   : " + str(er.er_valid) + " (" + er.er_type_name + ", " + er.er_machine_name + ")"
+        say "PHDR Count  : " + str(er.er_phnum) + " | RWE Segments: " + str(er.er_rwe_count)
+        say "Entry Addr  : " + er.er_entry_hex + " | Binary Size: " + str(er.er_size) + " B"
+        say "Proof Cert  : " + er.er_proof_status
         return 0
     if cmd == "--selftest"
         return inspect_run_selftest()

@@ -282,3 +282,294 @@ fn bengali_num_to_int s
     if neg == 1
         return acc
     return 0 - acc
+
+
+//── ৯. UAX #29 গ্রাফিম ক্লাস্টার ও বাংলা NFC নরমালাইজেশন (Phase 7) ───────────────
+//WHY: Encodes a valid Unicode scalar codepoint (0..0x10FFFF) back into 1..4 UTF-8 bytes.
+fn _utf8_encode_cp cp
+    if cp < 0 or cp > 1114111
+        return chr(239) + chr(191) + chr(189)
+    if cp <= 127
+        return chr(cp)
+    if cp <= 2047
+        return chr(192 + (cp / 64)) + chr(128 + (cp % 64))
+    if cp <= 65535
+        return chr(224 + (cp / 4096)) + chr(128 + ((cp / 64) % 64)) + chr(128 + (cp % 64))
+    return chr(240 + (cp / 262144)) + chr(128 + ((cp / 4096) % 64)) + chr(128 + ((cp / 64) % 64)) + chr(128 + (cp % 64))
+
+fn _uax29_is_bengali_consonant cp
+    if cp >= 2453 and cp <= 2489
+        return 1
+    if cp == 2510 or (cp >= 2524 and cp <= 2527)
+        return 1
+    return 0
+
+fn _uax29_is_extend cp
+    // Bengali signs, Nukta (U+09BC), Matras (U+09BE..U+09CC, U+09D7), Virama (U+09CD)
+    if (cp >= 2433 and cp <= 2435) or cp == 2492
+        return 1
+    if (cp >= 2494 and cp <= 2500) or cp == 2503 or cp == 2504
+        return 1
+    if cp == 2507 or cp == 2508 or cp == 2509 or cp == 2519 or cp == 2530 or cp == 2531
+        return 1
+    // ZWJ / ZWNJ
+    if cp == 8204 or cp == 8205
+        return 1
+    // General Combining Marks, Variation Selectors, Emoji Modifiers & Tags
+    if (cp >= 768 and cp <= 879) or (cp >= 6832 and cp <= 6911) or (cp >= 7616 and cp <= 7679)
+        return 1
+    if (cp >= 8400 and cp <= 8447) or (cp >= 65024 and cp <= 65039) or (cp >= 65056 and cp <= 65071)
+        return 1
+    if (cp >= 127995 and cp <= 127999) or (cp >= 917536 and cp <= 917631)
+        return 1
+    return 0
+
+fn _uax29_is_ext_pict cp
+    if (cp >= 126976 and cp <= 129791) or (cp >= 9728 and cp <= 10175)
+        return 1
+    return 0
+
+fn _uax29_is_ri cp
+    if cp >= 127462 and cp <= 127487
+        return 1
+    return 0
+
+//WHY: Segments UTF-8 string into UAX #29 grapheme clusters, keeping Bengali Virama
+//conjuncts (U+09CD + Consonant, e.g. ক্ষ/জ্ঞ), Matras, Nukta, ZWJ sequences, and CRLF intact.
+fn utf8_graphemes s
+    out = list()
+    slen = len(s)
+    if slen == 0
+        return out
+    pos = 0
+    cluster_start = 0
+    has_cluster = 0
+    prev_cp = -1
+    in_indic_base = 0
+    after_virama = 0
+    in_ext_pict = 0
+    ri_run = 0
+
+    while pos < slen
+        b = ord(char_at(s, pos))
+        step = utf8_byte_len(b)
+        cp = utf8_decode_codepoint(s, pos)
+        if has_cluster == 0
+            cluster_start = pos
+            has_cluster = 1
+            prev_cp = cp
+            in_indic_base = _uax29_is_bengali_consonant(cp)
+            after_virama = 0
+            in_ext_pict = _uax29_is_ext_pict(cp)
+            if _uax29_is_ri(cp) == 1
+                ri_run = 1
+            else
+                ri_run = 0
+        else
+            join = 0
+            // GB3: CR x LF
+            if prev_cp == 13 and cp == 10
+                join = 1
+            // GB4 / GB5: Control breaks around CR/LF
+            elif prev_cp == 10 or prev_cp == 13 or cp == 10 or cp == 13
+                join = 0
+            // GB9: x (Extend | ZWJ)
+            elif _uax29_is_extend(cp) == 1
+                join = 1
+            // GB9c: Bengali/Indic Virama Conjunct (Consonant [Nukta] Virama [ZWJ] x Consonant)
+            elif after_virama == 1 and _uax29_is_bengali_consonant(cp) == 1
+                join = 1
+            // GB11: Extended_Pictographic Extend* ZWJ x Extended_Pictographic
+            elif in_ext_pict == 1 and prev_cp == 8205 and _uax29_is_ext_pict(cp) == 1
+                join = 1
+            // GB12 / GB13: Regional_Indicator x Regional_Indicator (pairs)
+            elif _uax29_is_ri(cp) == 1 and (ri_run % 2) == 1
+                join = 1
+
+            if join == 0
+                piece = ""
+                bi = cluster_start
+                while bi < pos
+                    piece = piece + char_at(s, bi)
+                    bi = bi + 1
+                push(out, piece)
+                cluster_start = pos
+                in_indic_base = _uax29_is_bengali_consonant(cp)
+                after_virama = 0
+                in_ext_pict = _uax29_is_ext_pict(cp)
+                if _uax29_is_ri(cp) == 1
+                    ri_run = 1
+                else
+                    ri_run = 0
+            else
+                if _uax29_is_bengali_consonant(cp) == 1
+                    in_indic_base = 1
+                    after_virama = 0
+                elif cp == 2509 and in_indic_base == 1
+                    after_virama = 1
+                elif cp == 8205 and after_virama == 1
+                    after_virama = 1
+                elif cp == 2492 and in_indic_base == 1
+                    after_virama = 0
+                else
+                    after_virama = 0
+                    if _uax29_is_extend(cp) == 0
+                        in_indic_base = 0
+                if _uax29_is_ext_pict(cp) == 1
+                    in_ext_pict = 1
+                elif _uax29_is_extend(cp) == 0
+                    in_ext_pict = 0
+                if _uax29_is_ri(cp) == 1
+                    ri_run = ri_run + 1
+                else
+                    ri_run = 0
+            prev_cp = cp
+        pos = pos + step
+
+    if has_cluster == 1 and cluster_start < slen
+        piece = ""
+        bi = cluster_start
+        while bi < slen
+            piece = piece + char_at(s, bi)
+            bi = bi + 1
+        push(out, piece)
+    return out
+
+fn utf8_grapheme_count s
+    return len(utf8_graphemes(s))
+
+fn গ্রাফিম_গণনা s
+    return utf8_grapheme_count(s)
+
+fn _nfc_ccc cp
+    if cp == 2492
+        return 7
+    if cp == 2509
+        return 9
+    if cp == 807
+        return 202
+    if (cp >= 768 and cp <= 879) or (cp >= 6832 and cp <= 6911)
+        return 230
+    return 0
+
+fn _nfc_compose_pair a b
+    // Bengali canonical compositions (UAX #15 / Unicode Bengali block)
+    if a == 2465 and b == 2492
+        return 2524 // ড + ় -> ড়
+    if a == 2466 and b == 2492
+        return 2525 // ঢ + ় -> ঢ়
+    if a == 2479 and b == 2492
+        return 2527 // য + ় -> য়
+    if a == 2503 and b == 2494
+        return 2507 // ে + া -> ো
+    if a == 2503 and b == 2519
+        return 2508 // ে + ৗ -> ৌ
+    // Common Latin canonical NFC pairs
+    if a == 97
+        if b == 768 return 224
+        if b == 769 return 225
+        if b == 770 return 226
+        if b == 771 return 227
+        if b == 776 return 228
+        if b == 778 return 229
+    if a == 65
+        if b == 768 return 192
+        if b == 769 return 193
+        if b == 770 return 194
+        if b == 771 return 195
+        if b == 776 return 196
+        if b == 778 return 197
+    if a == 99 and b == 807
+        return 231
+    if a == 67 and b == 807
+        return 199
+    if a == 101
+        if b == 768 return 232
+        if b == 769 return 233
+        if b == 770 return 234
+        if b == 776 return 235
+    if a == 69
+        if b == 768 return 200
+        if b == 769 return 201
+        if b == 770 return 202
+        if b == 776 return 203
+    if a == 110 and b == 771
+        return 241
+    if a == 78 and b == 771
+        return 209
+    if a == 111
+        if b == 768 return 242
+        if b == 769 return 243
+        if b == 770 return 244
+        if b == 771 return 245
+        if b == 776 return 246
+    if a == 79
+        if b == 768 return 210
+        if b == 769 return 211
+        if b == 770 return 212
+        if b == 771 return 213
+        if b == 776 return 214
+    if a == 117
+        if b == 768 return 249
+        if b == 769 return 250
+        if b == 770 return 251
+        if b == 776 return 252
+    if a == 85
+        if b == 768 return 217
+        if b == 769 return 218
+        if b == 770 return 219
+        if b == 776 return 220
+    return -1
+
+//WHY: Applies canonical CCC ordering and NFC composition for Bengali (ড়/ঢ়/য়/ো/ৌ) and Latin.
+fn utf8_normalize_nfc s
+    slen = len(s)
+    if slen == 0
+        return ""
+    cps = list()
+    pos = 0
+    while pos < slen
+        b = ord(char_at(s, pos))
+        step = utf8_byte_len(b)
+        cp = utf8_decode_codepoint(s, pos)
+        push(cps, cp)
+        pos = pos + step
+
+    // Canonical Combining Class bubble sort on non-zero CCC runs
+    n = len(cps)
+    i = 1
+    while i < n
+        j = i
+        while j > 0
+            c_prev = _nfc_ccc(cps[j - 1])
+            c_cur = _nfc_ccc(cps[j])
+            if c_cur > 0 and c_prev > c_cur
+                tmp = cps[j - 1]
+                list_set(cps, j - 1, cps[j])
+                list_set(cps, j, tmp)
+                j = j - 1
+            else
+                break
+        i = i + 1
+
+    // NFC Composition pass
+    out_cps = list()
+    k = 0
+    while k < n
+        cur = cps[k]
+        if k + 1 < n
+            comp = _nfc_compose_pair(cur, cps[k + 1])
+            if comp >= 0
+                push(out_cps, comp)
+                k = k + 2
+                continue
+        push(out_cps, cur)
+        k = k + 1
+
+    res = ""
+    oi = 0
+    on = len(out_cps)
+    while oi < on
+        res = res + _utf8_encode_cp(out_cps[oi])
+        oi = oi + 1
+    return res

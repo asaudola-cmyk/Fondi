@@ -2,7 +2,7 @@
 @! ============================================================================
 @! @deprecated Simulation-only in-memory task scheduler model.
 @! WHY: Models TCB/MLFQ scheduling logic in userspace dicts rather than bare-metal CPU switching.
-@! For real native execution use `utso/core/fiber_reactor.fd`, `utso/os/thread.fd`, or `utso/silicon/*`.
+@! For real native execution use `utso/std/flow.fd`, `utso/os/thread.fd`, or `utso/silicon/*`.
 @! ============================================================================
 @! FONDI COROUTINE & TASK SCHEDULER — utso/os/scheduler.fd
 @! 100% Pure Fondi Implementation — Zero C / Libc Dependencies

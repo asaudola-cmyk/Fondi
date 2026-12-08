@@ -1,0 +1,311 @@
+//============================================================================
+// Fondi 0.0.01 — Srota macOS ARM64 / x86_64 (Mach-O) PAL
+// Module: src/srota/pal_macos.fd
+//============================================================================
+// WHY: Generates real Apple Mach-O `LC_DYLD_CHAINED_FIXUPS` import descriptors
+// and GOT bind slots targeting `/usr/lib/libSystem.B.dylib` (`_write`,
+// `_read`, `_open`, `_close`, `_mmap`, `_munmap`, `_mprotect`,
+// `_pthread_create`, `_kqueue`, `_kevent64`, `_exit`) plus kqueue/kevent64
+// event ring descriptors so zero raw `SVC #0x80` syscall dependencies exist.
+
+import "src/srota/srota_abi.fd"
+
+// ── 1. Mach-O & Darwin kqueue Constants ──────────────────────────────────────
+fn MACOS_DYLD_CHAINED_IMPORT() -> i64        return 1 end
+fn MACOS_DYLD_CHAINED_PTR_64() -> i64        return 2 end
+fn MACOS_DYLD_CHAINED_PTR_64_OFFSET() -> i64 return 6 end
+
+fn MACOS_CPUTYPE_X86_64() -> i64             return 16777223 end // 0x01000007
+fn MACOS_CPUTYPE_ARM64() -> i64              return 16777228 end // 0x0100000C
+
+fn MACOS_EVFILT_READ() -> i64                return -1 end
+fn MACOS_EVFILT_WRITE() -> i64               return -2 end
+fn MACOS_EV_ADD() -> i64                     return 1  end
+fn MACOS_EV_DELETE() -> i64                  return 2  end
+fn MACOS_EV_ENABLE() -> i64                  return 4  end
+fn MACOS_EV_ONESHOT() -> i64                 return 16 end
+fn MACOS_EV_CLEAR() -> i64                   return 32 end
+
+// ── 2. macOS PAL & Chained Fixup Structures ──────────────────────────────────
+struct MacOSPalDescriptor
+    mp_os_id: i64
+    mp_arch_id: i64
+    mp_cputype: i64
+    mp_page_size: i64
+    mp_dylib_path: str
+    mp_dylinker_path: str
+    mp_imports: list
+end
+
+struct MacOSChainedFixupsResult
+    mcf_blob: list
+    mcf_imports_count: i64
+    mcf_starts_offset: i64
+    mcf_imports_offset: i64
+    mcf_symbols_offset: i64
+    mcf_got_slots_bytes: list
+end
+
+struct MacOSKevent64
+    ke_ident: i64
+    ke_filter: i64
+    ke_flags: i64
+    ke_fflags: i64
+    ke_data: i64
+    ke_udata: i64
+end
+
+struct MacOSKqueueRing
+    kq_fd: i64
+    kq_capacity: i64
+    kq_pending: list
+    kq_ring: SrotaRing
+end
+
+// ── 3. Little-Endian Packing & String Pool Helpers ───────────────────────────
+fn _macos_push_u16(out: list, val: i64) -> list
+    push(out, val & 255)
+    push(out, (val >> 8) & 255)
+    return out
+end
+
+fn _macos_push_u32(out: list, val: i64) -> list
+    push(out, val & 255)
+    push(out, (val >> 8) & 255)
+    push(out, (val >> 16) & 255)
+    push(out, (val >> 24) & 255)
+    return out
+end
+
+fn _macos_push_u64(out: list, lo32: i64, hi32: i64) -> list
+    out = _macos_push_u32(out, lo32)
+    out = _macos_push_u32(out, hi32)
+    return out
+end
+
+fn _macos_append_cstr(out: list, s: str) -> list
+    i = 0
+    n = len(s)
+    while i < n
+        push(out, str_char_at(s, i) & 255)
+        i = i + 1
+    end
+    push(out, 0)
+    return out
+end
+
+// ── 4. Canonical libSystem.B.dylib Import Table (Zero SVC #0x80) ────────────
+fn srota_macos_libsystem_imports() -> list
+    // WHY: Canonical 11 libSystem.B.dylib symbols replacing raw Darwin syscalls
+    // so both macOS x86_64 and Apple Silicon ARM64 execute cleanly under dyld.
+    syms = list()
+    push(syms, "_write")
+    push(syms, "_read")
+    push(syms, "_open")
+    push(syms, "_close")
+    push(syms, "_mmap")
+    push(syms, "_munmap")
+    push(syms, "_mprotect")
+    push(syms, "_pthread_create")
+    push(syms, "_kqueue")
+    push(syms, "_kevent64")
+    push(syms, "_exit")
+    return syms
+end
+
+fn srota_macos_pal_descriptor(cputype: i64) -> MacOSPalDescriptor
+    d = MacOSPalDescriptor()
+    d.mp_os_id = SROTA_OS_MACOS()
+    d.mp_cputype = cputype
+    if cputype == MACOS_CPUTYPE_ARM64()
+        d.mp_arch_id = SROTA_ARCH_ARM64()
+        d.mp_page_size = 16384
+    else
+        d.mp_arch_id = SROTA_ARCH_X86_64()
+        d.mp_page_size = 4096
+    end
+    d.mp_dylib_path = "/usr/lib/libSystem.B.dylib"
+    d.mp_dylinker_path = "/usr/lib/dyld"
+    d.mp_imports = srota_macos_libsystem_imports()
+    return d
+end
+
+fn _macos_build_sym_pool(syms: list) -> list
+    sym_pool = list()
+    push(sym_pool, 0)
+    si = 0
+    imp_cnt = len(syms)
+    while si < imp_cnt
+        sym_pool = _macos_append_cstr(sym_pool, syms[si])
+        si = si + 1
+    end
+    while (len(sym_pool) % 8) != 0
+        push(sym_pool, 0)
+    end
+    return sym_pool
+end
+
+fn _macos_build_sym_offsets(syms: list) -> list
+    sym_offs = list()
+    cur = 1
+    si = 0
+    imp_cnt = len(syms)
+    while si < imp_cnt
+        push(sym_offs, cur)
+        cur = cur + len(syms[si]) + 1
+        si = si + 1
+    end
+    return sym_offs
+end
+
+fn _macos_build_seg_starts(data_seg_offset: i64, got_offset_in_data: i64, cputype: i64, chain_got: i64) -> list
+    seg_starts_bytes = list()
+    if chain_got == 0
+        return seg_starts_bytes
+    end
+    page_sz = 4096
+    ptr_fmt = MACOS_DYLD_CHAINED_PTR_64()
+    if cputype == MACOS_CPUTYPE_ARM64()
+        page_sz = 16384
+        ptr_fmt = MACOS_DYLD_CHAINED_PTR_64_OFFSET()
+    end
+    seg_starts_bytes = _macos_push_u32(seg_starts_bytes, 24)
+    seg_starts_bytes = _macos_push_u16(seg_starts_bytes, page_sz)
+    seg_starts_bytes = _macos_push_u16(seg_starts_bytes, ptr_fmt)
+    seg_starts_bytes = _macos_push_u64(seg_starts_bytes, data_seg_offset, 0)
+    seg_starts_bytes = _macos_push_u32(seg_starts_bytes, 0)
+    seg_starts_bytes = _macos_push_u16(seg_starts_bytes, 1)
+    seg_starts_bytes = _macos_push_u16(seg_starts_bytes, got_offset_in_data & (page_sz - 1))
+    return seg_starts_bytes
+end
+
+fn _macos_build_got_slots(imp_cnt: i64) -> list
+    got_bytes = list()
+    gi = 0
+    while gi < imp_cnt
+        lo32 = gi & 16777215
+        stride4 = 2
+        if gi == imp_cnt - 1
+            stride4 = 0
+        end
+        hi32 = (1 << 31) | ((stride4 & 4095) << 19)
+        got_bytes = _macos_push_u64(got_bytes, lo32, hi32)
+        gi = gi + 1
+    end
+    return got_bytes
+end
+
+fn _macos_build_fixups_blob(syms: list, data_seg_offset: i64, got_offset_in_data: i64, cputype: i64, chain_got: i64) -> list
+    imp_cnt = len(syms)
+    sym_pool = _macos_build_sym_pool(syms)
+    sym_offs = _macos_build_sym_offsets(syms)
+    seg_starts_bytes = _macos_build_seg_starts(data_seg_offset, got_offset_in_data, cputype, chain_got)
+    starts_off = 28
+    seg_info_rel = 0
+    if len(seg_starts_bytes) > 0
+        seg_info_rel = 20
+    end
+    imports_off = starts_off + 20 + len(seg_starts_bytes)
+    symbols_off = imports_off + (imp_cnt * 4)
+
+    blob = list()
+    blob = _macos_push_u32(blob, 0)
+    blob = _macos_push_u32(blob, starts_off)
+    blob = _macos_push_u32(blob, imports_off)
+    blob = _macos_push_u32(blob, symbols_off)
+    blob = _macos_push_u32(blob, imp_cnt)
+    blob = _macos_push_u32(blob, MACOS_DYLD_CHAINED_IMPORT())
+    blob = _macos_push_u32(blob, 0)
+
+    blob = _macos_push_u32(blob, 4)
+    blob = _macos_push_u32(blob, 0)
+    blob = _macos_push_u32(blob, 0)
+    blob = _macos_push_u32(blob, seg_info_rel)
+    blob = _macos_push_u32(blob, 0)
+
+    k = 0
+    while k < len(seg_starts_bytes)
+        push(blob, seg_starts_bytes[k])
+        k = k + 1
+    end
+
+    ii = 0
+    while ii < imp_cnt
+        entry = 1 | ((sym_offs[ii] & 8388607) << 9)
+        blob = _macos_push_u32(blob, entry)
+        ii = ii + 1
+    end
+
+    pi = 0
+    np = len(sym_pool)
+    while pi < np
+        push(blob, sym_pool[pi])
+        pi = pi + 1
+    end
+    return blob
+end
+
+fn srota_macos_build_chained_fixups(data_seg_offset: i64, got_offset_in_data: i64, cputype: i64, chain_got: i64) -> MacOSChainedFixupsResult
+    // WHY: Emits a complete Apple dyld_chained_fixups binary payload containing:
+    //   1. dyld_chained_fixups_header (28 bytes)
+    //   2. dyld_chained_starts_in_image (4 segments: __PAGEZERO, __TEXT, __DATA, __LINKEDIT)
+    //   3. dyld_chained_starts_in_segment for __DATA GOT slots (when chain_got != 0)
+    //   4. dyld_chained_import[] entries bound to ordinal 1 (libSystem.B.dylib)
+    //   5. Uncompressed NUL-terminated symbol string pool
+    res = MacOSChainedFixupsResult()
+    syms = srota_macos_libsystem_imports()
+    imp_cnt = len(syms)
+    seg_starts_len = 0
+    if chain_got != 0
+        seg_starts_len = 24
+    end
+    starts_off = 28
+    imports_off = starts_off + 20 + seg_starts_len
+    symbols_off = imports_off + (imp_cnt * 4)
+
+    res.mcf_blob = _macos_build_fixups_blob(syms, data_seg_offset, got_offset_in_data, cputype, chain_got)
+    res.mcf_imports_count = imp_cnt
+    res.mcf_starts_offset = starts_off
+    res.mcf_imports_offset = imports_off
+    res.mcf_symbols_offset = symbols_off
+    res.mcf_got_slots_bytes = _macos_build_got_slots(imp_cnt)
+    return res
+end
+
+// ── 5. macOS kqueue / kevent64 Event Ring Adapter ────────────────────────────
+fn srota_macos_kqueue_new(capacity: i64, cputype: i64) -> MacOSKqueueRing
+    cap = capacity
+    if cap < 8
+        cap = 64
+    end
+    arch = SROTA_ARCH_X86_64()
+    if cputype == MACOS_CPUTYPE_ARM64()
+        arch = SROTA_ARCH_ARM64()
+    end
+    kq = MacOSKqueueRing()
+    kq.kq_fd = 1
+    kq.kq_capacity = cap
+    kq.kq_pending = list()
+    kq.kq_ring = srota_ring_new(SROTA_OS_MACOS(), arch, cap)
+    return kq
+end
+
+fn _macos_make_kevent64(ident: i64, filter: i64, flags: i64, udata: i64) -> MacOSKevent64
+    ev = MacOSKevent64()
+    ev.ke_ident = ident
+    ev.ke_filter = filter
+    ev.ke_flags = flags
+    ev.ke_fflags = 0
+    ev.ke_data = 0
+    ev.ke_udata = udata
+    return ev
+end
+
+fn srota_macos_kevent64_register(kq: MacOSKqueueRing, ident: i64, filter: i64, flags: i64, udata: i64) -> i64
+    if kq == 0 or len(kq.kq_pending) >= kq.kq_capacity
+        return 0
+    end
+    push(kq.kq_pending, _macos_make_kevent64(ident, filter, flags, udata))
+    sqe = srota_sqe_make(SROTA_OP_NET_SOCKET(), flags, ident, 0, 0, filter, udata)
+    return srota_ring_push_sqe(kq.kq_ring, sqe)
+end

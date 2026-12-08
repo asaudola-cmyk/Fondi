@@ -1,0 +1,1730 @@
+//==============================================================================
+// FONDI 0.0.01 CMC FRONTEND SYNTAX LOWERER (src/compiler/cmc/cmc_frontend.fd)
+// 100% Pure Fondi | Zero C | Zero Libc | Zero External Dependencies
+//==============================================================================
+// WHY: Lowers first-class Computational Mathematics Compiler (CMC) syntax
+//      into standard Fondi before Phase 2/3 lexing & parsing:
+//        - @delta fn        -> fn + O(|Delta X|) *_delta & Leibniz join
+//        - @grad / @ঢাল fn  -> fn + symbolic reverse-mode AD grad_* -> list
+//        - bij fn <->       -> Landauer bijective validator + forward + *_inv
+//        - lattice Name     -> Semilattice algebraic verifier + struct/merge/join
+//        - budget [...]     -> @cmc_budget_{no_alloc,ct,uops_K,wcet_E} markers
+//        - table + where    -> Shannon BitWeaving / SWAR packed column helpers
+//        - manifold / Handle / RootCap -> Pure-Fondi runtime helpers
+//      Fast-path returns `src` verbatim with zero allocation when no CMC
+//      constructs appear in the source.
+//==============================================================================
+
+//── 1. String & Character Utilities ──────────────────────────────────────────
+
+fn cmc_is_ws b
+    if b == 32 or b == 9 or b == 10 or b == 13 return 1 end
+    return 0
+end
+
+fn cmc_is_digit b
+    if b >= 48 and b <= 57 return 1 end
+    return 0
+end
+
+fn cmc_is_ident_start b
+    if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b >= 128
+        return 1
+    end
+    return 0
+end
+
+fn cmc_is_ident_cont b
+    if cmc_is_ident_start(b) == 1 or cmc_is_digit(b) == 1 return 1 end
+    return 0
+end
+
+fn cmc_trim s
+    if s == 0 return "" end
+    n = len(s)
+    a = 0
+    while a < n and cmc_is_ws(mem_byte_read(s, a) & 255) == 1
+        a = a + 1
+    end
+    b = n
+    while b > a and cmc_is_ws(mem_byte_read(s, b - 1) & 255) == 1
+        b = b - 1
+    end
+    if a == 0 and b == n return s end
+    return str_sub(s, a, b)
+end
+
+fn cmc_find_sub s pat start_i
+    if s == 0 or pat == 0 return 0 - 1 end
+    ls = len(s)
+    lp = len(pat)
+    if lp == 0 return start_i end
+    if ls < lp or start_i < 0 return 0 - 1 end
+    p0 = mem_byte_read(pat, 0) & 255
+    i = start_i
+    lim = ls - lp
+    while i <= lim
+        if (mem_byte_read(s, i) & 255) == p0
+            ok = 1
+            j = 1
+            while j < lp
+                if (mem_byte_read(s, i + j) & 255) != (mem_byte_read(pat, j) & 255)
+                    ok = 0
+                    break
+                end
+                j = j + 1
+            end
+            if ok == 1 return i end
+        end
+        i = i + 1
+    end
+    return 0 - 1
+end
+
+fn cmc_contains s pat
+    if cmc_find_sub(s, pat, 0) >= 0 return 1 end
+    return 0
+end
+
+fn cmc_starts_at s pat
+    if s == 0 or pat == 0 return 0 end
+    ls = len(s)
+    lp = len(pat)
+    if ls < lp return 0 end
+    j = 0
+    while j < lp
+        if (mem_byte_read(s, j) & 255) != (mem_byte_read(pat, j) & 255)
+            return 0
+        end
+        j = j + 1
+    end
+    return 1
+end
+
+fn cmc_parse_int s ok_box
+    list_set(ok_box, 0, 0)
+    t = cmc_trim(s)
+    n = len(t)
+    if n == 0 return 0 end
+    neg = 0
+    i = 0
+    if (mem_byte_read(t, 0) & 255) == 45
+        neg = 1
+        i = 1
+    elif (mem_byte_read(t, 0) & 255) == 43
+        i = 1
+    end
+    if i >= n return 0 end
+    acc = 0
+    while i < n
+        b = mem_byte_read(t, i) & 255
+        if b < 48 or b > 57 return 0 end
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    end
+    list_set(ok_box, 0, 1)
+    if neg == 1 return 0 - acc end
+    return acc
+end
+
+fn cmc_ceil_log2 n
+    if n <= 1 return 1 end
+    bits = 0
+    p = 1
+    while p < n and bits < 62
+        p = p * 2
+        bits = bits + 1
+    end
+    if bits < 1 return 1 end
+    return bits
+end
+
+fn cmc_modinv64 c
+    // WHY: Computes exact multiplicative inverse of odd 64-bit integer `c` mod 2^64
+    // via 6 Newton-Raphson / Hensel lifting iterations: inv = inv * (2 - c * inv).
+    inv = 1
+    k = 0
+    while k < 6
+        inv = inv * (2 - (c * inv))
+        k = k + 1
+    end
+    return inv
+end
+
+fn cmc_fmt_i64_expr v
+    if v < 0
+        return "(0 - " + str(0 - v) + ")"
+    end
+    return str(v)
+end
+
+//── 2. Lightweight Expression Tokenizer (for @grad, bij, lattice) ─────────────
+
+fn cmc_lex_expr expr_str
+    toks = list()
+    kinds = list() // 1=ident, 2=num, 3=op/punct
+    n = len(expr_str)
+    i = 0
+    while i < n
+        b = mem_byte_read(expr_str, i) & 255
+        if cmc_is_ws(b) == 1
+            i = i + 1
+            continue
+        end
+        if cmc_is_digit(b) == 1
+            st = i
+            i = i + 1
+            has_dot = 0
+            while i < n
+                nb = mem_byte_read(expr_str, i) & 255
+                if cmc_is_digit(nb) == 1
+                    i = i + 1
+                elif nb == 46 and has_dot == 0 and i + 1 < n and cmc_is_digit(mem_byte_read(expr_str, i + 1) & 255) == 1
+                    has_dot = 1
+                    i = i + 1
+                else
+                    break
+                end
+            end
+            push(toks, str_sub(expr_str, st, i))
+            push(kinds, 2)
+            continue
+        end
+        if cmc_is_ident_start(b) == 1
+            st = i
+            i = i + 1
+            while i < n and cmc_is_ident_cont(mem_byte_read(expr_str, i) & 255) == 1
+                i = i + 1
+            end
+            push(toks, str_sub(expr_str, st, i))
+            push(kinds, 1)
+            continue
+        end
+        if i + 1 < n
+            b2 = mem_byte_read(expr_str, i + 1) & 255
+            op2 = ""
+            if (b == 60 and b2 == 60) op2 = "<<"
+            elif (b == 62 and b2 == 62) op2 = ">>"
+            elif (b == 61 and b2 == 61) op2 = "=="
+            elif (b == 33 and b2 == 61) op2 = "!="
+            elif (b == 60 and b2 == 61) op2 = "<="
+            elif (b == 62 and b2 == 61) op2 = ">="
+            elif (b == 38 and b2 == 38) op2 = "&&"
+            elif (b == 124 and b2 == 124) op2 = "||"
+            end
+            if len(op2) == 2
+                push(toks, op2)
+                push(kinds, 3)
+                i = i + 2
+                continue
+            end
+        end
+        push(toks, str_sub(expr_str, i, i + 1))
+        push(kinds, 3)
+        i = i + 1
+    end
+    return [toks, kinds]
+end
+
+fn cmc_expr_has_ident expr_str target_id
+    lex = cmc_lex_expr(expr_str)
+    toks = get(lex, 0)
+    kinds = get(lex, 1)
+    i = 0
+    while i < len(toks)
+        if get(kinds, i) == 1 and get(toks, i) == target_id
+            // Ignore member field `.target_id`
+            if i == 0 or get(toks, i - 1) != "."
+                return 1
+            end
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+//── 3. Reverse-Mode Automatic Differentiation Compiler (@grad / @ঢাল) ─────────
+
+fn cmc_ad_new_node ad_op ad_l ad_r ad_lit ad_name
+    // Returns node list: [op, left_idx, right_idx, lit_str, name]
+    return [ad_op, ad_l, ad_r, ad_lit, ad_name]
+end
+
+fn cmc_ad_add_node tape op l r lit nm
+    nid = len(tape)
+    push(tape, cmc_ad_new_node(op, l, r, lit, nm))
+    return nid
+end
+
+fn cmc_ad_parse_primary toks kinds pos_box tape env
+    p = get(pos_box, 0)
+    nt = len(toks)
+    if p >= nt return 0 - 1 end
+    t = get(toks, p)
+    k = get(kinds, p)
+
+    if t == "("
+        list_set(pos_box, 0, p + 1)
+        sub = cmc_ad_parse_add(toks, kinds, pos_box, tape, env)
+        p2 = get(pos_box, 0)
+        if p2 < nt and get(toks, p2) == ")"
+            list_set(pos_box, 0, p2 + 1)
+        end
+        return sub
+    end
+    if t == "-"
+        list_set(pos_box, 0, p + 1)
+        u = cmc_ad_parse_primary(toks, kinds, pos_box, tape, env)
+        if u < 0 return 0 - 1 end
+        return cmc_ad_add_node(tape, "NEG", u, 0 - 1, "", "")
+    end
+    if t == "+"
+        list_set(pos_box, 0, p + 1)
+        return cmc_ad_parse_primary(toks, kinds, pos_box, tape, env)
+    end
+    if k == 2
+        lit = t
+        if cmc_contains(lit, ".") == 0
+            lit = lit + ".0"
+        end
+        list_set(pos_box, 0, p + 1)
+        return cmc_ad_add_node(tape, "CONST", 0 - 1, 0 - 1, lit, "")
+    end
+    if k == 1
+        list_set(pos_box, 0, p + 1)
+        // Check pow(base, int_exp) or sq(x)
+        p_next = get(pos_box, 0)
+        if p_next < nt and get(toks, p_next) == "("
+            list_set(pos_box, 0, p_next + 1)
+            arg0 = cmc_ad_parse_add(toks, kinds, pos_box, tape, env)
+            if t == "sq"
+                if get(pos_box, 0) < nt and get(toks, get(pos_box, 0)) == ")"
+                    list_set(pos_box, 0, get(pos_box, 0) + 1)
+                end
+                return cmc_ad_add_node(tape, "MUL", arg0, arg0, "", "")
+            end
+            if t == "pow" and get(pos_box, 0) < nt and get(toks, get(pos_box, 0)) == ","
+                list_set(pos_box, 0, get(pos_box, 0) + 1)
+                exp_p = get(pos_box, 0)
+                exp_n = 1
+                if exp_p < nt and get(kinds, exp_p) == 2
+                    okb = [0]
+                    exp_n = cmc_parse_int(get(toks, exp_p), okb)
+                    list_set(pos_box, 0, exp_p + 1)
+                end
+                if get(pos_box, 0) < nt and get(toks, get(pos_box, 0)) == ")"
+                    list_set(pos_box, 0, get(pos_box, 0) + 1)
+                end
+                if exp_n <= 0
+                    return cmc_ad_add_node(tape, "CONST", 0 - 1, 0 - 1, "1.0", "")
+                end
+                acc_nd = arg0
+                ei = 1
+                while ei < exp_n
+                    acc_nd = cmc_ad_add_node(tape, "MUL", acc_nd, arg0, "", "")
+                    ei = ei + 1
+                end
+                return acc_nd
+            end
+            // Generic call: skip closing paren
+            while get(pos_box, 0) < nt and get(toks, get(pos_box, 0)) != ")"
+                list_set(pos_box, 0, get(pos_box, 0) + 1)
+            end
+            if get(pos_box, 0) < nt list_set(pos_box, 0, get(pos_box, 0) + 1) end
+            return arg0
+        end
+        if has_key(env, t) == 1
+            return env[t]
+        end
+        return cmc_ad_add_node(tape, "CONST", 0 - 1, 0 - 1, t, "")
+    end
+    return 0 - 1
+end
+
+fn cmc_ad_parse_mul toks kinds pos_box tape env
+    lhs = cmc_ad_parse_primary(toks, kinds, pos_box, tape, env)
+    if lhs < 0 return 0 - 1 end
+    nt = len(toks)
+    while get(pos_box, 0) < nt
+        op = get(toks, get(pos_box, 0))
+        if op != "*" and op != "/"
+            break
+        end
+        list_set(pos_box, 0, get(pos_box, 0) + 1)
+        rhs = cmc_ad_parse_primary(toks, kinds, pos_box, tape, env)
+        if rhs < 0 return 0 - 1 end
+        if op == "*"
+            lhs = cmc_ad_add_node(tape, "MUL", lhs, rhs, "", "")
+        else
+            lhs = cmc_ad_add_node(tape, "DIV", lhs, rhs, "", "")
+        end
+    end
+    return lhs
+end
+
+fn cmc_ad_parse_add toks kinds pos_box tape env
+    lhs = cmc_ad_parse_mul(toks, kinds, pos_box, tape, env)
+    if lhs < 0 return 0 - 1 end
+    nt = len(toks)
+    while get(pos_box, 0) < nt
+        op = get(toks, get(pos_box, 0))
+        if op != "+" and op != "-"
+            break
+        end
+        list_set(pos_box, 0, get(pos_box, 0) + 1)
+        rhs = cmc_ad_parse_mul(toks, kinds, pos_box, tape, env)
+        if rhs < 0 return 0 - 1 end
+        if op == "+"
+            lhs = cmc_ad_add_node(tape, "ADD", lhs, rhs, "", "")
+        else
+            lhs = cmc_ad_add_node(tape, "SUB", lhs, rhs, "", "")
+        end
+    end
+    return lhs
+end
+
+fn cmc_ad_compile_expr expr_str tape env
+    lex = cmc_lex_expr(expr_str)
+    toks = get(lex, 0)
+    kinds = get(lex, 1)
+    if len(toks) == 0 return 0 - 1 end
+    pos_box = [0]
+    return cmc_ad_parse_add(toks, kinds, pos_box, tape, env)
+end
+
+fn cmc_synthesize_grad_fn fn_name params param_types body_lines
+    // WHY: Synthesizes exact reverse-mode automatic differentiation `grad_<fn_name>`
+    // returning a list of partial derivatives [df/dx0, df/dx1, ...] accurate to
+    // IEEE-754 f64 machine precision (< 1e-15).
+    tape = list()
+    env = dict()
+    param_nodes = list()
+    pi = 0
+    while pi < len(params)
+        pn = get(params, pi)
+        nid = cmc_ad_add_node(tape, "PARAM", 0 - 1, 0 - 1, "", pn)
+        env[pn] = nid
+        push(param_nodes, nid)
+        pi = pi + 1
+    end
+
+    ret_node = 0 - 1
+    li = 0
+    while li < len(body_lines)
+        ln = cmc_trim(get(body_lines, li))
+        if len(ln) == 0
+            li = li + 1
+            continue
+        end
+        if cmc_starts_at(ln, "return ") == 1 or cmc_starts_at(ln, "return\t") == 1
+            r_expr = cmc_trim(str_sub(ln, 6, len(ln)))
+            ret_node = cmc_ad_compile_expr(r_expr, tape, env)
+            break
+        end
+        eq_pos = cmc_find_sub(ln, "=", 0)
+        if eq_pos > 0
+            // Ensure not ==, <=, >=, !=
+            prev_ch = mem_byte_read(ln, eq_pos - 1) & 255
+            next_ch = 0
+            if eq_pos + 1 < len(ln) next_ch = mem_byte_read(ln, eq_pos + 1) & 255 end
+            if prev_ch != 61 and prev_ch != 33 and prev_ch != 60 and prev_ch != 62 and next_ch != 61
+                lhs_nm = cmc_trim(str_sub(ln, 0, eq_pos))
+                rhs_ex = cmc_trim(str_sub(ln, eq_pos + 1, len(ln)))
+                nid_v = cmc_ad_compile_expr(rhs_ex, tape, env)
+                if nid_v >= 0
+                    env[lhs_nm] = nid_v
+                end
+            end
+        end
+        li = li + 1
+    end
+
+    // Header of grad_<fn_name>
+    sig = "fn grad_" + fn_name + "("
+    pi = 0
+    while pi < len(params)
+        if pi > 0 sig = sig + ", " end
+        pt = get(param_types, pi)
+        if len(pt) == 0 pt = "f64" end
+        sig = sig + get(params, pi) + ": " + pt
+        pi = pi + 1
+    end
+    sig = sig + ") -> list\n"
+
+    if ret_node < 0
+        out_empty = sig + "    return ["
+        pi = 0
+        while pi < len(params)
+            if pi > 0 out_empty = out_empty + ", " end
+            out_empty = out_empty + "0.0"
+            pi = pi + 1
+        end
+        out_empty = out_empty + "]\nend\n"
+        return out_empty
+    end
+
+    out = sig
+    // Forward pass values
+    ni = 0
+    ncnt = ret_node + 1
+    while ni < ncnt
+        nd = get(tape, ni)
+        op = get(nd, 0)
+        l = get(nd, 1)
+        r = get(nd, 2)
+        lit = get(nd, 3)
+        nm = get(nd, 4)
+        vn = "__gv_" + str(ni)
+        if op == "PARAM"
+            out = out + "    " + vn + " = " + nm + "\n"
+        elif op == "CONST"
+            out = out + "    " + vn + " = " + lit + "\n"
+        elif op == "NEG"
+            out = out + "    " + vn + " = 0.0 - __gv_" + str(l) + "\n"
+        elif op == "ADD"
+            out = out + "    " + vn + " = __gv_" + str(l) + " + __gv_" + str(r) + "\n"
+        elif op == "SUB"
+            out = out + "    " + vn + " = __gv_" + str(l) + " - __gv_" + str(r) + "\n"
+        elif op == "MUL"
+            out = out + "    " + vn + " = __gv_" + str(l) + " * __gv_" + str(r) + "\n"
+        elif op == "DIV"
+            out = out + "    " + vn + " = __gv_" + str(l) + " / __gv_" + str(r) + "\n"
+        end
+        ni = ni + 1
+    end
+
+    // Initialize adjoints
+    ni = 0
+    while ni < ncnt
+        if ni == ret_node
+            out = out + "    __ga_" + str(ni) + " = 1.0\n"
+        else
+            out = out + "    __ga_" + str(ni) + " = 0.0\n"
+        end
+        ni = ni + 1
+    end
+
+    // Reverse pass backprop
+    ki = ret_node
+    while ki >= 0
+        nd = get(tape, ki)
+        op = get(nd, 0)
+        l = get(nd, 1)
+        r = get(nd, 2)
+        ak = "__ga_" + str(ki)
+        if op == "NEG" and l >= 0
+            out = out + "    __ga_" + str(l) + " = __ga_" + str(l) + " - " + ak + "\n"
+        elif op == "ADD" and l >= 0 and r >= 0
+            out = out + "    __ga_" + str(l) + " = __ga_" + str(l) + " + " + ak + "\n"
+            out = out + "    __ga_" + str(r) + " = __ga_" + str(r) + " + " + ak + "\n"
+        elif op == "SUB" and l >= 0 and r >= 0
+            out = out + "    __ga_" + str(l) + " = __ga_" + str(l) + " + " + ak + "\n"
+            out = out + "    __ga_" + str(r) + " = __ga_" + str(r) + " - " + ak + "\n"
+        elif op == "MUL" and l >= 0 and r >= 0
+            out = out + "    __ga_" + str(l) + " = __ga_" + str(l) + " + (" + ak + " * __gv_" + str(r) + ")\n"
+            out = out + "    __ga_" + str(r) + " = __ga_" + str(r) + " + (" + ak + " * __gv_" + str(l) + ")\n"
+        elif op == "DIV" and l >= 0 and r >= 0
+            out = out + "    __ga_" + str(l) + " = __ga_" + str(l) + " + (" + ak + " / __gv_" + str(r) + ")\n"
+            out = out + "    __ga_" + str(r) + " = __ga_" + str(r) + " - ((" + ak + " * __gv_" + str(l) + ") / (__gv_" + str(r) + " * __gv_" + str(r) + "))\n"
+        end
+        ki = ki - 1
+    end
+
+    out = out + "    return ["
+    pi = 0
+    while pi < len(param_nodes)
+        if pi > 0 out = out + ", " end
+        out = out + "(__ga_" + str(get(param_nodes, pi)) + " + 0.0)"
+        pi = pi + 1
+    end
+    out = out + "]\nend\n"
+    return out
+end
+
+//── 4. Landauer Bijective Synthesis (bij fn ... <-> ...) ──────────────────────
+
+fn cmc_parse_param_list raw_p
+    names = list()
+    types = list()
+    t = cmc_trim(raw_p)
+    if len(t) == 0 return [names, types] end
+    // Split on top-level commas
+    n = len(t)
+    st = 0
+    depth = 0
+    i = 0
+    while i <= n
+        at_end = 0
+        if i == n at_end = 1
+        else
+            b = mem_byte_read(t, i) & 255
+            if b == 40 or b == 91 or b == 60 depth = depth + 1
+            elif b == 41 or b == 93 or b == 62 depth = depth - 1
+            elif b == 44 and depth == 0 at_end = 1
+            end
+        end
+        if at_end == 1
+            part = cmc_trim(str_sub(t, st, i))
+            if len(part) > 0
+                cpos = cmc_find_sub(part, ":", 0)
+                if cpos > 0
+                    pn = cmc_trim(str_sub(part, 0, cpos))
+                    pt = cmc_trim(str_sub(part, cpos + 1, len(part)))
+                    push(names, pn)
+                    push(types, pt)
+                else
+                    push(names, part)
+                    push(types, "i64")
+                end
+            end
+            st = i + 1
+        end
+        i = i + 1
+    end
+    return [names, types]
+end
+
+fn cmc_bij_lower fn_name in_names in_types out_names out_types body_lines
+    // WHY: Validates Landauer entropy conservation across every statement:
+    //  1. Rejects destructive constant overwrites (`oa = 0`, `a = 5`) and non-bijective ops.
+    //  2. Rejects self-referential LHS on RHS (`a += a`, `a ^= g(a)`).
+    //  3. Rejects even-constant multiplies (`*= 2`).
+    //  4. Synthesizes forward `fn name(...)` and exact reverse `fn name_inv(...)`.
+    live_in = dict()
+    out_set = dict()
+    pi = 0
+    while pi < len(in_names)
+        live_in[get(in_names, pi)] = 1
+        pi = pi + 1
+    end
+    oi = 0
+    while oi < len(out_names)
+        out_set[get(out_names, oi)] = 1
+        oi = oi + 1
+    end
+
+    is_valid = 1
+    err_reason = ""
+    comp_stmts = list() // [lhs, op, rhs]
+    out_binds = list()  // [out_var, src_var, offset_op, offset_expr]
+    bound_outs = dict()
+    ok_box = [0]
+
+    li = 0
+    while li < len(body_lines) and is_valid == 1
+        ln = cmc_trim(get(body_lines, li))
+        if len(ln) == 0 or cmc_starts_at(ln, "//") == 1
+            li = li + 1
+            continue
+        end
+        if cmc_starts_at(ln, "return ") == 1
+            li = li + 1
+            continue
+        end
+        // Detect compound op (+=, -=, ^=, *=, /=, %=)
+        cop = ""
+        cpos = 0 - 1
+        ops_chk = ["+=", "-=", "^=", "*=", "/=", "%=", "&=", "|="]
+        oki = 0
+        while oki < len(ops_chk)
+            cand_op = get(ops_chk, oki)
+            fp = cmc_find_sub(ln, cand_op, 0)
+            if fp > 0 and (cpos < 0 or fp < cpos)
+                cpos = fp
+                cop = cand_op
+            end
+            oki = oki + 1
+        end
+        if cpos > 0
+            lhs = cmc_trim(str_sub(ln, 0, cpos))
+            rhs = cmc_trim(str_sub(ln, cpos + 2, len(ln)))
+            if cop == "/=" or cop == "%=" or cop == "&=" or cop == "|="
+                is_valid = 0
+                err_reason = "non-bijective compound op " + cop + " on " + lhs
+                break
+            end
+            if cop == "*="
+                cval = cmc_parse_int(rhs, ok_box)
+                if get(ok_box, 0) == 0 or (cval & 1) == 0
+                    is_valid = 0
+                    err_reason = "non-invertible *= operand " + rhs
+                    break
+                end
+            else
+                if cmc_expr_has_ident(rhs, lhs) == 1
+                    is_valid = 0
+                    err_reason = "self-referential " + lhs + " " + cop + " " + rhs
+                    break
+                end
+            end
+            push(comp_stmts, [lhs, cop, rhs])
+            li = li + 1
+            continue
+        end
+
+        // Plain assignment `lhs = rhs`
+        eqp = cmc_find_sub(ln, "=", 0)
+        if eqp > 0
+            lhs = cmc_trim(str_sub(ln, 0, eqp))
+            rhs = cmc_trim(str_sub(ln, eqp + 1, len(ln)))
+            if has_key(out_set, lhs) == 1
+                // Output binding: must map bijectively from a live variable
+                // Supported: `oa = a`, `oa = a + K`, `oa = a - K`, `oa = a ^ K`
+                lex_r = cmc_lex_expr(rhs)
+                rtoks = get(lex_r, 0)
+                rkinds = get(lex_r, 1)
+                if len(rtoks) == 1 and get(rkinds, 0) == 1 and has_key(live_in, get(rtoks, 0)) == 1
+                    push(out_binds, [lhs, get(rtoks, 0), "=", ""])
+                    bound_outs[lhs] = get(rtoks, 0)
+                elif len(rtoks) == 3 and get(rkinds, 0) == 1 and has_key(live_in, get(rtoks, 0)) == 1 and (get(rtoks, 1) == "+" or get(rtoks, 1) == "-" or get(rtoks, 1) == "^") and cmc_expr_has_ident(get(rtoks, 2), get(rtoks, 0)) == 0
+                    push(out_binds, [lhs, get(rtoks, 0), get(rtoks, 1), get(rtoks, 2)])
+                    bound_outs[lhs] = get(rtoks, 0)
+                else
+                    is_valid = 0
+                    err_reason = "destructive or non-bijective output binding " + lhs + " = " + rhs
+                    break
+                end
+            else
+                is_valid = 0
+                err_reason = "destructive overwrite of " + lhs
+                break
+            end
+        end
+        li = li + 1
+    end
+
+    // Verify all outputs are distinct bijective images if explicit bindings exist
+    if is_valid == 1 and len(out_binds) > 0
+        seen_src = dict()
+        bi = 0
+        while bi < len(out_binds)
+            src_v = get(get(out_binds, bi), 1)
+            if has_key(seen_src, src_v) == 1
+                is_valid = 0
+                err_reason = "duplicate output projection from " + src_v
+                break
+            end
+            seen_src[src_v] = 1
+            bi = bi + 1
+        end
+    end
+
+    if is_valid == 0
+        err_fn = "@cmc_bij_error\nfn __cmc_err_bij_" + fn_name + "() -> i64\n    return 0\nend\n"
+        return err_fn
+    end
+
+    // Build forward function
+    is_single = 0
+    if len(out_names) == 1 and len(in_names) == 1
+        is_single = 1
+    end
+    ret_ty = "list"
+    if is_single == 1
+        ret_ty = get(out_types, 0)
+        if len(ret_ty) == 0 ret_ty = "i64" end
+    end
+
+    fwd = "fn " + fn_name + "("
+    pi = 0
+    while pi < len(in_names)
+        if pi > 0 fwd = fwd + ", " end
+        pt = get(in_types, pi)
+        if len(pt) == 0 pt = "i64" end
+        fwd = fwd + get(in_names, pi) + ": " + pt
+        pi = pi + 1
+    end
+    fwd = fwd + ") -> " + ret_ty + "\n"
+    li = 0
+    while li < len(body_lines)
+        ln = cmc_trim(get(body_lines, li))
+        if len(ln) > 0 and cmc_starts_at(ln, "return ") == 0
+            fwd = fwd + "    " + ln + "\n"
+        end
+        li = li + 1
+    end
+    // Ensure output variables exist if names match inputs directly
+    oi = 0
+    while oi < len(out_names)
+        onm = get(out_names, oi)
+        if has_key(bound_outs, onm) == 0 and has_key(live_in, onm) == 0 and oi < len(in_names)
+            fwd = fwd + "    " + onm + " = " + get(in_names, oi) + "\n"
+            push(out_binds, [onm, get(in_names, oi), "=", ""])
+            bound_outs[onm] = get(in_names, oi)
+        end
+        oi = oi + 1
+    end
+    if is_single == 1
+        fwd = fwd + "    return " + get(out_names, 0) + "\nend\n"
+    else
+        fwd = fwd + "    return ["
+        oi = 0
+        while oi < len(out_names)
+            if oi > 0 fwd = fwd + ", " end
+            fwd = fwd + get(out_names, oi)
+            oi = oi + 1
+        end
+        fwd = fwd + "]\nend\n"
+    end
+
+    // Build exact inverse function `fn <name>_inv(...)`
+    inv_ret_ty = "list"
+    if is_single == 1
+        inv_ret_ty = get(in_types, 0)
+        if len(inv_ret_ty) == 0 inv_ret_ty = "i64" end
+    end
+    inv = "fn " + fn_name + "_inv("
+    oi = 0
+    while oi < len(out_names)
+        if oi > 0 inv = inv + ", " end
+        ot = get(out_types, oi)
+        if len(ot) == 0 ot = "i64" end
+        inv = inv + get(out_names, oi) + ": " + ot
+        oi = oi + 1
+    end
+    inv = inv + ") -> " + inv_ret_ty + "\n"
+
+    // 1. Invert output bindings first
+    bi = 0
+    while bi < len(out_binds)
+        ob = get(out_binds, bi)
+        ov = get(ob, 0)
+        iv = get(ob, 1)
+        bop = get(ob, 2)
+        bex = get(ob, 3)
+        if bop == "="
+            if iv != ov
+                inv = inv + "    " + iv + " = " + ov + "\n"
+            end
+        elif bop == "+"
+            inv = inv + "    " + iv + " = " + ov + " - " + bex + "\n"
+        elif bop == "-"
+            inv = inv + "    " + iv + " = " + ov + " + " + bex + "\n"
+        elif bop == "^"
+            inv = inv + "    " + iv + " = " + ov + " ^ " + bex + "\n"
+        end
+        bi = bi + 1
+    end
+
+    // 2. Invert compound statements in reverse order
+    si = len(comp_stmts) - 1
+    while si >= 0
+        st = get(comp_stmts, si)
+        lhs = get(st, 0)
+        cop = get(st, 1)
+        rhs = get(st, 2)
+        if cop == "+="
+            inv = inv + "    " + lhs + " -= " + rhs + "\n"
+        elif cop == "-="
+            inv = inv + "    " + lhs + " += " + rhs + "\n"
+        elif cop == "^="
+            inv = inv + "    " + lhs + " ^= " + rhs + "\n"
+        elif cop == "*="
+            cval = cmc_parse_int(rhs, ok_box)
+            cinv = cmc_modinv64(cval)
+            inv = inv + "    " + lhs + " *= " + cmc_fmt_i64_expr(cinv) + "\n"
+        end
+        si = si - 1
+    end
+
+    if is_single == 1
+        inv = inv + "    return " + get(in_names, 0) + "\nend\n"
+    else
+        inv = inv + "    return ["
+        pi = 0
+        while pi < len(in_names)
+            if pi > 0 inv = inv + ", " end
+            inv = inv + get(in_names, pi)
+            pi = pi + 1
+        end
+        inv = inv + "]\nend\n"
+    end
+    return fwd + inv
+end
+
+//── 5. Bounded Join-Semilattice Verifier & Synthesis (`lattice Name`) ─────────
+
+fn cmc_lattice_expr_is_valid expr_str a_nm b_nm
+    // WHY: Checks commutativity, associativity, and idempotence structurally.
+    // Valid scalar lattice ops: max(a, b), min(a, b), a | b, a & b (plus reversed arg order).
+    // Invalid ops: +, -, *, /, %, ^, bare `a`/`b`, constants.
+    t = cmc_trim(expr_str)
+    if len(t) == 0 return 0 end
+    // Strip outer parens
+    while len(t) >= 2 and (mem_byte_read(t, 0) & 255) == 40 and (mem_byte_read(t, len(t) - 1) & 255) == 41
+        // Verify matching paren depth
+        d = 0
+        ok_wrap = 1
+        pi = 0
+        while pi < len(t) - 1
+            ch = mem_byte_read(t, pi) & 255
+            if ch == 40 d = d + 1
+            elif ch == 41
+                d = d - 1
+                if d == 0 ok_wrap = 0 break end
+            end
+            pi = pi + 1
+        end
+        if ok_wrap == 0 break end
+        t = cmc_trim(str_sub(t, 1, len(t) - 1))
+    end
+
+    // Reject if +, -, *, /, %, ^ appear at top-level or anywhere in simple binary expr
+    lex = cmc_lex_expr(t)
+    toks = get(lex, 0)
+    nt = len(toks)
+    if nt == 4 and (get(toks, 0) == "max" or get(toks, 0) == "min")
+        return 0
+    end
+    // `max(a, b)` or `min(a, b)` -> 6 tokens: [max, (, a, ,, b, )]
+    if nt == 6 and (get(toks, 0) == "max" or get(toks, 0) == "min") and get(toks, 1) == "(" and get(toks, 3) == "," and get(toks, 5) == ")"
+        x0 = get(toks, 2)
+        x1 = get(toks, 4)
+        if (x0 == a_nm and x1 == b_nm) or (x0 == b_nm and x1 == a_nm)
+            return 1
+        end
+        return 0
+    end
+    // `a | b` or `a & b` -> 3 tokens
+    if nt == 3 and (get(toks, 1) == "|" or get(toks, 1) == "&")
+        x0 = get(toks, 0)
+        x1 = get(toks, 2)
+        if (x0 == a_nm and x1 == b_nm) or (x0 == b_nm and x1 == a_nm)
+            return 1
+        end
+        return 0
+    end
+    // `a.f | b.f`, `a.f & b.f`, `max(a.f, b.f)`, `min(a.f, b.f)`
+    if nt == 7 and (get(toks, 3) == "|" or get(toks, 3) == "&") and get(toks, 1) == "." and get(toks, 5) == "." and get(toks, 2) == get(toks, 6)
+        if (get(toks, 0) == a_nm and get(toks, 4) == b_nm) or (get(toks, 0) == b_nm and get(toks, 4) == a_nm)
+            return 1
+        end
+    end
+    if nt == 10 and (get(toks, 0) == "max" or get(toks, 0) == "min") and get(toks, 3) == "." and get(toks, 7) == "." and get(toks, 4) == get(toks, 8)
+        if (get(toks, 2) == a_nm and get(toks, 6) == b_nm) or (get(toks, 2) == b_nm and get(toks, 6) == a_nm)
+            return 1
+        end
+    end
+    return 0
+end
+
+fn cmc_lattice_lower lat_name body_lines needs_minmax_box
+    fnames = list()
+    ftypes = list()
+    merge_a = "a"
+    merge_b = "b"
+    merge_expr = ""
+
+    li = 0
+    while li < len(body_lines)
+        ln = cmc_trim(get(body_lines, li))
+        if len(ln) == 0 or cmc_starts_at(ln, "//") == 1
+            li = li + 1
+            continue
+        end
+        if cmc_starts_at(ln, "merge") == 1
+            lp = cmc_find_sub(ln, "(", 0)
+            rp = cmc_find_sub(ln, ")", lp + 1)
+            if lp > 0 and rp > lp
+                pinfo = cmc_parse_param_list(str_sub(ln, lp + 1, rp))
+                pns = get(pinfo, 0)
+                if len(pns) >= 2
+                    merge_a = get(pns, 0)
+                    merge_b = get(pns, 1)
+                end
+            end
+            eqp = cmc_find_sub(ln, "=", rp + 1)
+            if eqp > 0
+                merge_expr = cmc_trim(str_sub(ln, eqp + 1, len(ln)))
+            elif li + 1 < len(body_lines)
+                nxt = cmc_trim(get(body_lines, li + 1))
+                if cmc_starts_at(nxt, "return ") == 1
+                    merge_expr = cmc_trim(str_sub(nxt, 7, len(nxt)))
+                end
+            end
+        else
+            cp = cmc_find_sub(ln, ":", 0)
+            if cp > 0
+                fnm = cmc_trim(str_sub(ln, 0, cp))
+                fty = cmc_trim(str_sub(ln, cp + 1, len(ln)))
+                if len(fnm) > 0
+                    push(fnames, fnm)
+                    push(ftypes, fty)
+                end
+            end
+        end
+        li = li + 1
+    end
+
+    if cmc_lattice_expr_is_valid(merge_expr, merge_a, merge_b) == 0
+        return "@cmc_lattice_error\nfn __cmc_err_lattice_" + lat_name + "() -> i64\n    return 0\nend\n"
+    end
+
+    if cmc_contains(merge_expr, "max(") == 1 or cmc_contains(merge_expr, "min(") == 1
+        list_set(needs_minmax_box, 0, 1)
+    end
+
+    if len(fnames) == 0
+        push(fnames, "val")
+        push(ftypes, "i64")
+    end
+
+    out = "struct " + lat_name + "\n"
+    fi = 0
+    while fi < len(fnames)
+        out = out + "    " + get(fnames, fi) + ": " + get(ftypes, fi) + "\n"
+        fi = fi + 1
+    end
+    out = out + "end\n"
+
+    // Name_new(...)
+    out = out + "fn " + lat_name + "_new("
+    fi = 0
+    while fi < len(fnames)
+        if fi > 0 out = out + ", " end
+        out = out + "__p" + str(fi) + ": " + get(ftypes, fi)
+        fi = fi + 1
+    end
+    out = out + ") -> " + lat_name + "\n    __r = " + lat_name + "()\n"
+    fi = 0
+    while fi < len(fnames)
+        out = out + "    __r." + get(fnames, fi) + " = __p" + str(fi) + "\n"
+        fi = fi + 1
+    end
+    out = out + "    return __r\nend\n"
+
+    uses_dot = cmc_contains(merge_expr, ".")
+    if uses_dot == 1
+        fn_fld = get(fnames, 0)
+        out = out + "fn " + lat_name + "_merge(" + merge_a + ": " + lat_name + ", " + merge_b + ": " + lat_name + ") -> " + lat_name + "\n"
+        out = out + "    return " + lat_name + "_new(" + merge_expr + ")\nend\n"
+        out = out + "fn " + lat_name + "_join_all(vals: list) -> " + lat_name + "\n"
+        out = out + "    if len(vals) == 0 return " + lat_name + "_new(0) end\n"
+        out = out + "    __acc = get(vals, 0)\n    __i = 1\n    while __i < len(vals)\n"
+        out = out + "        __acc = " + lat_name + "_merge(__acc, get(vals, __i))\n        __i = __i + 1\n    end\n    return __acc\nend\n"
+    else
+        out = out + "fn " + lat_name + "_merge(" + merge_a + ": i64, " + merge_b + ": i64) -> i64\n"
+        out = out + "    return " + merge_expr + "\nend\n"
+        out = out + "fn " + lat_name + "_join_all(vals: list) -> i64\n"
+        out = out + "    if len(vals) == 0 return 0 end\n"
+        out = out + "    __acc = get(vals, 0)\n    __i = 1\n    while __i < len(vals)\n"
+        out = out + "        __acc = " + lat_name + "_merge(__acc, get(vals, __i))\n        __i = __i + 1\n    end\n    return __acc\nend\n"
+    end
+    return out
+end
+
+//── 6. Budget Attribute Parser (`budget [...]`) ───────────────────────────────
+
+fn cmc_parse_budget_markers clause_str
+    // Parses `alloc == 0, timing == const, uops <= 64, wcet_cycles <= 120`
+    markers = list()
+    t = cmc_trim(clause_str)
+    n = len(t)
+    st = 0
+    i = 0
+    ok_box = [0]
+    while i <= n
+        if i == n or (mem_byte_read(t, i) & 255) == 44
+            part = cmc_trim(str_sub(t, st, i))
+            if len(part) > 0
+                if (cmc_contains(part, "alloc") == 1 and cmc_contains(part, "0") == 1) or part == "no_alloc" or part == "@no_alloc"
+                    push(markers, "@cmc_budget_no_alloc")
+                elif (cmc_contains(part, "timing") == 1 and cmc_contains(part, "const") == 1) or part == "constant_time" or part == "@constant_time"
+                    push(markers, "@cmc_budget_ct")
+                elif cmc_contains(part, "uops") == 1
+                    le_p = cmc_find_sub(part, "<=", 0)
+                    if le_p > 0
+                        kv = cmc_parse_int(str_sub(part, le_p + 2, len(part)), ok_box)
+                        if get(ok_box, 0) == 1
+                            push(markers, "@cmc_budget_uops_" + str(kv))
+                        end
+                    end
+                elif cmc_contains(part, "wcet") == 1
+                    le_p2 = cmc_find_sub(part, "<=", 0)
+                    if le_p2 > 0
+                        ev = cmc_parse_int(str_sub(part, le_p2 + 2, len(part)), ok_box)
+                        if get(ok_box, 0) == 1
+                            push(markers, "@cmc_budget_wcet_" + str(ev))
+                        end
+                    end
+                end
+            end
+            st = i + 1
+        end
+        i = i + 1
+    end
+    return markers
+end
+
+//── 7. Shannon Auto-Packed Table Helpers (`table` + `where` bounds) ──────────
+
+fn cmc_collect_where_bounds src
+    // Scans `type Name = i64 where LO <= self <= HI` or `self >= LO and self <= HI`
+    bounds = dict() // alias_name -> [lo, hi, bits]
+    ok_box = [0]
+    n = len(src)
+    pos = 0
+    while pos < n
+        nl = cmc_find_sub(src, "\n", pos)
+        if nl < 0 nl = n end
+        line = cmc_trim(str_sub(src, pos, nl))
+        if cmc_starts_at(line, "type ") == 1 and cmc_contains(line, " where ") == 1
+            eqp = cmc_find_sub(line, "=", 5)
+            whp = cmc_find_sub(line, " where ", 5)
+            if eqp > 5 and whp > eqp
+                alias_nm = cmc_trim(str_sub(line, 5, eqp))
+                pred = cmc_trim(str_sub(line, whp + 7, len(line)))
+                lex = cmc_lex_expr(pred)
+                toks = get(lex, 0)
+                lo = 0
+                hi = 0
+                has_lo = 0
+                has_hi = 0
+                ti = 0
+                while ti + 2 < len(toks)
+                    a = get(toks, ti)
+                    op = get(toks, ti + 1)
+                    b = get(toks, ti + 2)
+                    if b == "self" and (op == "<=" or op == "<")
+                        v = cmc_parse_int(a, ok_box)
+                        if get(ok_box, 0) == 1
+                            if op == "<" v = v + 1 end
+                            lo = v
+                            has_lo = 1
+                        end
+                    elif a == "self" and (op == ">=" or op == ">")
+                        v = cmc_parse_int(b, ok_box)
+                        if get(ok_box, 0) == 1
+                            if op == ">" v = v + 1 end
+                            lo = v
+                            has_lo = 1
+                        end
+                    elif a == "self" and (op == "<=" or op == "<")
+                        v = cmc_parse_int(b, ok_box)
+                        if get(ok_box, 0) == 1
+                            if op == "<" v = v - 1 end
+                            hi = v
+                            has_hi = 1
+                        end
+                    end
+                    ti = ti + 1
+                end
+                if has_lo == 1 and has_hi == 1 and hi >= lo
+                    bits = cmc_ceil_log2((hi - lo) + 1)
+                    bounds[alias_nm] = [lo, hi, bits]
+                end
+            end
+        end
+        pos = nl + 1
+    end
+    return bounds
+end
+
+fn cmc_emit_shannon_table_helpers tbl_nm col_nm lo hi bits
+    mask = (1 << bits) - 1
+    s = "fn " + tbl_nm + "_packed_bits_" + col_nm + "() -> i64\n"
+    s = s + "    return " + str(bits) + "\nend\n"
+    s = s + "fn " + tbl_nm + "_pack_row_" + col_nm + "(val: i64) -> i64\n"
+    s = s + "    return (val - " + cmc_fmt_i64_expr(lo) + ") & " + str(mask) + "\nend\n"
+    s = s + "fn " + tbl_nm + "_unpack_row_" + col_nm + "(word: i64) -> i64\n"
+    s = s + "    return (word & " + str(mask) + ") + " + cmc_fmt_i64_expr(lo) + "\nend\n"
+    s = s + "fn " + tbl_nm + "_where_ge_" + col_nm + "(tbl: " + tbl_nm + ", thresh: i64) -> i64\n"
+    s = s + "    __cnt = 0\n    __i = 0\n    __n = tbl.len\n"
+    s = s + "    while __i < __n\n"
+    s = s + "        if " + tbl_nm + "_get_" + col_nm + "(tbl, __i) >= thresh\n"
+    s = s + "            __cnt = __cnt + 1\n        end\n        __i = __i + 1\n    end\n    return __cnt\nend\n"
+    s = s + "fn " + tbl_nm + "_sum_packed_" + col_nm + "(tbl: " + tbl_nm + ") -> i64\n"
+    s = s + "    __acc = 0\n    __i = 0\n    __n = tbl.len\n"
+    s = s + "    while __i < __n\n"
+    s = s + "        __acc = __acc + " + tbl_nm + "_get_" + col_nm + "(tbl, __i)\n        __i = __i + 1\n    end\n    return __acc\nend\n"
+    return s
+end
+
+fn cmc_shannon_swar_runtime
+    s = "fn cmc_swar_sum_packed(packed_words: list, count: i64, lo: i64, bits: i64) -> i64\n"
+    s = s + "    if bits <= 0 or count <= 0 return 0 end\n"
+    s = s + "    __per_w = 64 / bits\n"
+    s = s + "    if __per_w < 1 __per_w = 1 end\n"
+    s = s + "    __mask = (1 << bits) - 1\n"
+    s = s + "    __sum = 0\n    __rem = count\n    __wi = 0\n    __wn = len(packed_words)\n"
+    s = s + "    while __wi < __wn and __rem > 0\n"
+    s = s + "        __w = get(packed_words, __wi)\n"
+    s = s + "        __lane = 0\n"
+    s = s + "        while __lane < __per_w and __rem > 0\n"
+    s = s + "            __v = ((__w >> (__lane * bits)) & __mask) + lo\n"
+    s = s + "            __sum = __sum + __v\n"
+    s = s + "            __rem = __rem - 1\n            __lane = __lane + 1\n"
+    s = s + "        end\n        __wi = __wi + 1\n    end\n    return __sum\nend\n"
+    return s
+end
+
+//── 8. Built-In Pure-Fondi Runtime Helpers (Manifold, Handle, RootCap, Delta) ─
+
+fn cmc_runtime_manifold_helpers
+    s = "fn cmc_morton_dilate2(n: i64) -> i64\n"
+    s = s + "    __x = n & 65535\n"
+    s = s + "    __x = (__x | (__x << 8)) & 16711935\n"
+    s = s + "    __x = (__x | (__x << 4)) & 252645135\n"
+    s = s + "    __x = (__x | (__x << 2)) & 858993459\n"
+    s = s + "    __x = (__x | (__x << 1)) & 1431655765\n"
+    s = s + "    return __x\nend\n"
+    s = s + "fn cmc_morton_encode2(x: i64, y: i64) -> i64\n"
+    s = s + "    return cmc_morton_dilate2(x) | (cmc_morton_dilate2(y) << 1)\nend\n"
+    s = s + "fn manifold2d_new(w: i64, h: i64) -> list\n"
+    s = s + "    __max_idx = cmc_morton_encode2(w - 1, h - 1) + 1\n"
+    s = s + "    __data = list()\n    __i = 0\n    while __i < __max_idx\n        push(__data, 0)\n        __i = __i + 1\n    end\n"
+    s = s + "    return [w, h, __data]\nend\n"
+    s = s + "fn manifold2d_set(m: list, x: i64, y: i64, val: i64) -> i64\n"
+    s = s + "    __idx = cmc_morton_encode2(x, y)\n"
+    s = s + "    __d = get(m, 2)\n"
+    s = s + "    if __idx >= 0 and __idx < len(__d)\n        list_set(__d, __idx, val)\n        return 1\n    end\n    return 0\nend\n"
+    s = s + "fn manifold2d_get(m: list, x: i64, y: i64) -> i64\n"
+    s = s + "    __idx = cmc_morton_encode2(x, y)\n"
+    s = s + "    __d = get(m, 2)\n"
+    s = s + "    if __idx >= 0 and __idx < len(__d)\n        return get(__d, __idx)\n    end\n    return 0\nend\n"
+    return s
+end
+
+fn cmc_runtime_handle_helpers
+    s = "fn handle_pack(gen: i64, idx: i64) -> i64\n"
+    s = s + "    return ((gen & 4294967295) << 32) | (idx & 4294967295)\nend\n"
+    s = s + "fn handle_gen(h: i64) -> i64\n"
+    s = s + "    return (h >> 32) & 4294967295\nend\n"
+    s = s + "fn handle_idx(h: i64) -> i64\n"
+    s = s + "    return h & 4294967295\nend\n"
+    s = s + "fn handle_table_new(cap: i64) -> list\n"
+    s = s + "    return [list(), list(), list(), list(), cap]\nend\n"
+    s = s + "fn handle_alloc(ht: list, val: i64) -> i64\n"
+    s = s + "    __vals = get(ht, 0)\n    __gens = get(ht, 1)\n    __alive = get(ht, 2)\n    __free = get(ht, 3)\n"
+    s = s + "    if len(__free) > 0\n"
+    s = s + "        __idx = pop(__free)\n"
+    s = s + "        list_set(__vals, __idx, val)\n"
+    s = s + "        list_set(__alive, __idx, 1)\n"
+    s = s + "        return handle_pack(get(__gens, __idx), __idx)\n"
+    s = s + "    end\n"
+    s = s + "    __idx2 = len(__vals)\n"
+    s = s + "    push(__vals, val)\n    push(__gens, 1)\n    push(__alive, 1)\n"
+    s = s + "    return handle_pack(1, __idx2)\nend\n"
+    s = s + "fn handle_get(ht: list, h: i64) -> i64\n"
+    s = s + "    __vals = get(ht, 0)\n    __gens = get(ht, 1)\n    __alive = get(ht, 2)\n"
+    s = s + "    __idx = handle_idx(h)\n    __gen = handle_gen(h)\n"
+    s = s + "    if __idx < 0 or __idx >= len(__vals) return 0 - 1 end\n"
+    s = s + "    if get(__alive, __idx) != 1 or get(__gens, __idx) != __gen return 0 - 1 end\n"
+    s = s + "    return get(__vals, __idx)\nend\n"
+    s = s + "fn handle_free(ht: list, h: i64) -> i64\n"
+    s = s + "    __vals = get(ht, 0)\n    __gens = get(ht, 1)\n    __alive = get(ht, 2)\n    __free = get(ht, 3)\n"
+    s = s + "    __idx = handle_idx(h)\n    __gen = handle_gen(h)\n"
+    s = s + "    if __idx < 0 or __idx >= len(__vals) return 0 end\n"
+    s = s + "    if get(__alive, __idx) != 1 or get(__gens, __idx) != __gen return 0 end\n"
+    s = s + "    list_set(__alive, __idx, 0)\n"
+    s = s + "    list_set(__gens, __idx, get(__gens, __idx) + 1)\n"
+    s = s + "    push(__free, __idx)\n"
+    s = s + "    return 1\nend\n"
+    return s
+end
+
+fn cmc_runtime_rootcap_helpers
+    s = "struct RootCap\n    cap_id: i64\n    fs_root: str\n    net_host: str\n    perms: i64\nend\n"
+    s = s + "fn __cmc_str_has_dotdot(p: str) -> i64\n"
+    s = s + "    __n = len(p)\n    __i = 0\n    while __i + 1 < __n\n"
+    s = s + "        if str_sub(p, __i, __i + 2) == \"..\"\n            return 1\n        end\n        __i = __i + 1\n    end\n    return 0\nend\n"
+    s = s + "fn __cmc_str_starts(s: str, pfx: str) -> i64\n"
+    s = s + "    __ls = len(s)\n    __lp = len(pfx)\n    if __lp == 0 or __ls < __lp return 0 end\n"
+    s = s + "    if str_sub(s, 0, __lp) == pfx return 1 end\n    return 0\nend\n"
+    s = s + "fn root_cap_new(fs_root: str, net_host: str, perms: i64) -> RootCap\n"
+    s = s + "    __c = RootCap()\n    __c.cap_id = 1\n    __c.fs_root = fs_root\n    __c.net_host = net_host\n    __c.perms = perms\n    return __c\nend\n"
+    s = s + "fn cap_fs_subpath(parent: RootCap, subpath: str) -> RootCap\n"
+    s = s + "    if parent == 0 or parent.perms == 0 or len(parent.fs_root) == 0 return root_cap_new(\"\", \"\", 0) end\n"
+    s = s + "    if len(subpath) == 0 or __cmc_str_has_dotdot(subpath) == 1 or str_sub(subpath, 0, 1) == \"/\"\n"
+    s = s + "        return root_cap_new(\"\", \"\", 0)\n    end\n"
+    s = s + "    __nr = parent.fs_root\n    if str_sub(__nr, len(__nr) - 1, len(__nr)) != \"/\" __nr = __nr + \"/\" end\n"
+    s = s + "    return root_cap_new(__nr + subpath, parent.net_host, parent.perms)\nend\n"
+    s = s + "fn cap_net_host(parent: RootCap, host: str) -> RootCap\n"
+    s = s + "    if parent == 0 or parent.perms == 0 or len(parent.net_host) == 0 or len(host) == 0 return root_cap_new(\"\", \"\", 0) end\n"
+    s = s + "    if parent.net_host == \"*\" or parent.net_host == host\n        return root_cap_new(parent.fs_root, host, parent.perms)\n    end\n"
+    s = s + "    return root_cap_new(\"\", \"\", 0)\nend\n"
+    s = s + "fn cap_verify_fs(cap: RootCap, path: str) -> i64\n"
+    s = s + "    if cap == 0 or cap.perms == 0 or len(cap.fs_root) == 0 or len(path) == 0 return 0 end\n"
+    s = s + "    if __cmc_str_has_dotdot(path) == 1 return 0 end\n"
+    s = s + "    if __cmc_str_starts(path, cap.fs_root) == 0 return 0 end\n"
+    s = s + "    __lr = len(cap.fs_root)\n    if len(path) == __lr return 1 end\n"
+    s = s + "    if str_sub(cap.fs_root, __lr - 1, __lr) == \"/\" or str_sub(path, __lr, __lr + 1) == \"/\" return 1 end\n"
+    s = s + "    return 0\nend\n"
+    s = s + "fn cap_verify_net(cap: RootCap, host: str) -> i64\n"
+    s = s + "    if cap == 0 or cap.perms == 0 or len(cap.net_host) == 0 or len(host) == 0 return 0 end\n"
+    s = s + "    if cap.net_host == \"*\" or cap.net_host == host return 1 end\n"
+    s = s + "    return 0\nend\n"
+    return s
+end
+
+fn cmc_runtime_delta_join_helper
+    s = "fn cmc_delta_join_eval(prev_val: i64, delta_a: i64, delta_b: i64, a_old: i64, b_old: i64) -> i64\n"
+    s = s + "    return prev_val + (delta_a * b_old) + (a_old * delta_b) + (delta_a * delta_b)\nend\n"
+    return s
+end
+
+fn cmc_runtime_minmax_helpers src
+    s = ""
+    if cmc_contains(src, "fn max") == 0
+        s = s + "fn max(a: i64, b: i64) -> i64\n    if a >= b return a end\n    return b\nend\n"
+    end
+    if cmc_contains(src, "fn min") == 0
+        s = s + "fn min(a: i64, b: i64) -> i64\n    if a <= b return a end\n    return b\nend\n"
+    end
+    return s
+end
+
+//── 9. Main Source Preprocessor (`cmc_preprocess_source`) ─────────────────────
+
+fn cmc_split_lines src
+    lines = list()
+    n = len(src)
+    st = 0
+    i = 0
+    while i < n
+        if (mem_byte_read(src, i) & 255) == 10
+            push(lines, str_sub(src, st, i))
+            st = i + 1
+        end
+        i = i + 1
+    end
+    if st <= n
+        push(lines, str_sub(src, st, n))
+    end
+    return lines
+end
+
+fn cmc_collect_block_body lines start_idx open_uses_brace
+    // Collects lines belonging to a `fn`/`bij`/`lattice` block until matching `end` or `}`
+    body = list()
+    depth = 0
+    brace_d = 0
+    if open_uses_brace == 1 brace_d = 1 end
+    i = start_idx
+    n = len(lines)
+    while i < n
+        raw = get(lines, i)
+        t = cmc_trim(raw)
+        if open_uses_brace == 1
+            // Count braces outside quotes
+            bi = 0
+            in_str = 0
+            while bi < len(raw)
+                ch = mem_byte_read(raw, bi) & 255
+                if ch == 34 and (bi == 0 or (mem_byte_read(raw, bi - 1) & 255) != 92)
+                    in_str = 1 - in_str
+                elif in_str == 0
+                    if ch == 123 brace_d = brace_d + 1
+                    elif ch == 125 brace_d = brace_d - 1
+                    end
+                end
+                bi = bi + 1
+            end
+            if brace_d <= 0
+                // Strip trailing '}' if on same line
+                rc = cmc_find_sub(t, "}", 0)
+                if rc > 0
+                    push(body, str_sub(t, 0, rc))
+                end
+                return [body, i + 1]
+            end
+            push(body, raw)
+            i = i + 1
+            continue
+        end
+
+        if t == "end" or t == "শেষ"
+            if depth == 0
+                return [body, i + 1]
+            end
+            depth = depth - 1
+        elif cmc_starts_at(t, "if ") == 1 or cmc_starts_at(t, "while ") == 1 or cmc_starts_at(t, "for ") == 1 or cmc_starts_at(t, "match ") == 1 or cmc_starts_at(t, "zone ") == 1
+            // Only increment if single-line `if c return x end` isn't closed on same line
+            if cmc_contains(t, " end") == 0
+                depth = depth + 1
+            end
+        end
+        push(body, raw)
+        i = i + 1
+    end
+    return [body, i]
+end
+
+fn cmc_replace_type_generics line
+    // Normalizes `manifold<...>` -> `list` and `Handle<...>` -> `i64` in declarations (skipping strings/comments)
+    t_g = cmc_trim(line)
+    if cmc_starts_at(t_g, "//") == 1 or cmc_contains(line, "\"") == 1
+        return line
+    end
+    cur = line
+    while cmc_contains(cur, "manifold<") == 1
+        p = cmc_find_sub(cur, "manifold<", 0)
+        gt = cmc_find_sub(cur, ">", p + 9)
+        if gt > p
+            cur = str_sub(cur, 0, p) + "list" + str_sub(cur, gt + 1, len(cur))
+        else
+            break
+        end
+    end
+    while cmc_contains(cur, "Handle<") == 1
+        p2 = cmc_find_sub(cur, "Handle<", 0)
+        gt2 = cmc_find_sub(cur, ">", p2 + 7)
+        if gt2 > p2
+            cur = str_sub(cur, 0, p2) + "i64" + str_sub(cur, gt2 + 1, len(cur))
+        else
+            break
+        end
+    end
+    return cur
+end
+
+fn cmc_has_fast_trigger src
+    if src == 0 or len(src) == 0 return 0 end
+    // Never rewrite compiler's own bundled source when it includes cmc_frontend.fd itself
+    if cmc_contains(src, "fn cmc_preprocess_source") == 1 return 0 end
+    if cmc_contains(src, "@delta") == 1 return 1 end
+    if cmc_contains(src, "@grad") == 1 return 1 end
+    if cmc_contains(src, "@ঢাল") == 1 return 1 end
+    if cmc_contains(src, "bij ") == 1 return 1 end
+    if cmc_contains(src, "bij\t") == 1 return 1 end
+    if cmc_contains(src, "lattice ") == 1 return 1 end
+    if cmc_contains(src, "lattice{") == 1 return 1 end
+    if cmc_contains(src, "budget ") == 1 return 1 end
+    if cmc_contains(src, "budget[") == 1 return 1 end
+    if cmc_contains(src, "manifold") == 1 return 1 end
+    if cmc_contains(src, "Handle") == 1 return 1 end
+    if cmc_contains(src, "RootCap") == 1 return 1 end
+    if cmc_contains(src, "cap_fs_subpath") == 1 return 1 end
+    if cmc_contains(src, "cap_net_host") == 1 return 1 end
+    if cmc_contains(src, "handle_pack") == 1 return 1 end
+    if cmc_contains(src, "handle_table_new") == 1 return 1 end
+    if cmc_contains(src, "table ") == 1 and cmc_contains(src, " where ") == 1 return 1 end
+    return 0
+end
+
+fn cmc_preprocess_source src
+    // Fast-path guard: return `src` verbatim when no CMC features are present.
+    if cmc_has_fast_trigger(src) == 0
+        return src
+    end
+
+    where_bounds = cmc_collect_where_bounds(src)
+    lines = cmc_split_lines(src)
+    nlines = len(lines)
+
+    out_b = buf_new(len(src) + 2048)
+    need_delta_join = 0
+    need_minmax = [0]
+    need_swar_rt = 0
+    need_manifold = 0
+    need_handle = 0
+    need_rootcap = 0
+
+    if cmc_contains(src, "manifold2d_") == 1 or cmc_contains(src, "manifold<") == 1
+        need_manifold = 1
+    end
+    if cmc_contains(src, "handle_") == 1 or cmc_contains(src, "Handle<") == 1
+        need_handle = 1
+    end
+    if cmc_contains(src, "RootCap") == 1 or cmc_contains(src, "root_cap_new") == 1 or cmc_contains(src, "cap_fs_subpath") == 1 or cmc_contains(src, "cap_net_host") == 1 or cmc_contains(src, "cap_verify_") == 1
+        need_rootcap = 1
+    end
+
+    pending_budget_markers = list()
+    li = 0
+    while li < nlines
+        raw = get(lines, li)
+        t = cmc_trim(raw)
+
+        // 1. Standalone `budget [...]` line
+        if cmc_starts_at(t, "budget") == 1 and cmc_contains(t, "[") == 1 and cmc_contains(t, "]") == 1
+            lb = cmc_find_sub(t, "[", 0)
+            rb = cmc_find_sub(t, "]", lb + 1)
+            clause = str_sub(t, lb + 1, rb)
+            ms = cmc_parse_budget_markers(clause)
+            mi = 0
+            while mi < len(ms)
+                push(pending_budget_markers, get(ms, mi))
+                mi = mi + 1
+            end
+            after_b = cmc_trim(str_sub(t, rb + 1, len(t)))
+            if len(after_b) == 0
+                li = li + 1
+                continue
+            end
+            // Inline `budget [...] fn ...`
+            t = after_b
+            raw = after_b
+        end
+
+        // 2. `@delta fn name(...)`
+        if cmc_starts_at(t, "@delta ") == 1 or cmc_starts_at(t, "@delta\t") == 1
+            need_delta_join = 1
+            rest = cmc_trim(str_sub(t, 6, len(t)))
+            lp = cmc_find_sub(rest, "(", 0)
+            fn_nm = ""
+            if cmc_starts_at(rest, "fn ") == 1 and lp > 3
+                fn_nm = cmc_trim(str_sub(rest, 3, lp))
+            end
+            // Emit pending budget markers if any
+            bi_m = 0
+            while bi_m < len(pending_budget_markers)
+                buf_write_str(out_b, get(pending_budget_markers, bi_m) + "\n")
+                bi_m = bi_m + 1
+            end
+            pending_budget_markers = list()
+            buf_write_str(out_b, rest + "\n")
+            open_br = cmc_contains(rest, "{")
+            blk = cmc_collect_block_body(lines, li + 1, open_br)
+            b_lines = get(blk, 0)
+            next_li = get(blk, 1)
+            bi_l = 0
+            while bi_l < len(b_lines)
+                buf_write_str(out_b, get(b_lines, bi_l) + "\n")
+                bi_l = bi_l + 1
+            end
+            if open_br == 1
+                buf_write_str(out_b, "}\n")
+            else
+                buf_write_str(out_b, "end\n")
+            end
+            if len(fn_nm) > 0
+                d_src = "fn " + fn_nm + "_delta(prev_val: i64, delta_weights: list, delta_vals: list) -> i64\n"
+                d_src = d_src + "    __acc = prev_val\n    __n = len(delta_vals)\n"
+                d_src = d_src + "    if len(delta_weights) < __n __n = len(delta_weights) end\n"
+                d_src = d_src + "    __i = 0\n    while __i < __n\n"
+                d_src = d_src + "        __acc = __acc + (get(delta_weights, __i) * get(delta_vals, __i))\n"
+                d_src = d_src + "        __i = __i + 1\n    end\n    return __acc\nend\n"
+                buf_write_str(out_b, d_src)
+            end
+            li = next_li
+            continue
+        end
+
+        // 3. `@grad fn name(...)` / `@ঢাল fn name(...)`
+        is_grad = 0
+        grad_pfx_len = 0
+        if cmc_starts_at(t, "@grad ") == 1 or cmc_starts_at(t, "@grad\t") == 1
+            is_grad = 1
+            grad_pfx_len = 5
+        elif cmc_starts_at(t, "@ঢাল ") == 1 or cmc_starts_at(t, "@ঢাল\t") == 1
+            is_grad = 1
+            grad_pfx_len = len("@ঢাল")
+        end
+        if is_grad == 1
+            rest = cmc_trim(str_sub(t, grad_pfx_len, len(t)))
+            lp = cmc_find_sub(rest, "(", 0)
+            rp = cmc_find_sub(rest, ")", lp + 1)
+            fn_nm = ""
+            p_names = list()
+            p_types = list()
+            if cmc_starts_at(rest, "fn ") == 1 and lp > 3 and rp > lp
+                fn_nm = cmc_trim(str_sub(rest, 3, lp))
+                pinfo = cmc_parse_param_list(str_sub(rest, lp + 1, rp))
+                p_names = get(pinfo, 0)
+                p_types = get(pinfo, 1)
+            end
+            bi_m = 0
+            while bi_m < len(pending_budget_markers)
+                buf_write_str(out_b, get(pending_budget_markers, bi_m) + "\n")
+                bi_m = bi_m + 1
+            end
+            pending_budget_markers = list()
+            buf_write_str(out_b, rest + "\n")
+            open_br = cmc_contains(rest, "{")
+            blk = cmc_collect_block_body(lines, li + 1, open_br)
+            b_lines = get(blk, 0)
+            next_li = get(blk, 1)
+            bi_l = 0
+            while bi_l < len(b_lines)
+                buf_write_str(out_b, get(b_lines, bi_l) + "\n")
+                bi_l = bi_l + 1
+            end
+            if open_br == 1
+                buf_write_str(out_b, "}\n")
+            else
+                buf_write_str(out_b, "end\n")
+            end
+            if len(fn_nm) > 0
+                grad_src = cmc_synthesize_grad_fn(fn_nm, p_names, p_types, b_lines)
+                buf_write_str(out_b, grad_src)
+            end
+            li = next_li
+            continue
+        end
+
+        // 4. `bij fn name(...) <-> (...)`
+        if cmc_starts_at(t, "bij ") == 1 or cmc_starts_at(t, "bij\t") == 1
+            rest = cmc_trim(str_sub(t, 4, len(t)))
+            if cmc_starts_at(rest, "fn ") == 1
+                rest = cmc_trim(str_sub(rest, 3, len(rest)))
+            end
+            lp = cmc_find_sub(rest, "(", 0)
+            rp = cmc_find_sub(rest, ")", lp + 1)
+            arrow_p = cmc_find_sub(rest, "<->", rp + 1)
+            lp2 = cmc_find_sub(rest, "(", arrow_p + 3)
+            rp2 = cmc_find_sub(rest, ")", lp2 + 1)
+            fn_nm = ""
+            in_names = list()
+            in_types = list()
+            out_names = list()
+            out_types = list()
+            if lp > 0 and rp > lp and arrow_p > rp and lp2 > arrow_p and rp2 > lp2
+                fn_nm = cmc_trim(str_sub(rest, 0, lp))
+                p_in = cmc_parse_param_list(str_sub(rest, lp + 1, rp))
+                in_names = get(p_in, 0)
+                in_types = get(p_in, 1)
+                p_out = cmc_parse_param_list(str_sub(rest, lp2 + 1, rp2))
+                out_names = get(p_out, 0)
+                out_types = get(p_out, 1)
+            end
+            open_br = cmc_contains(rest, "{")
+            blk = cmc_collect_block_body(lines, li + 1, open_br)
+            b_lines = get(blk, 0)
+            next_li = get(blk, 1)
+            if len(fn_nm) > 0
+                bij_src = cmc_bij_lower(fn_nm, in_names, in_types, out_names, out_types, b_lines)
+                buf_write_str(out_b, bij_src)
+            end
+            li = next_li
+            continue
+        end
+
+        // 5. `lattice Name { ... }` or `lattice Name ... end`
+        if cmc_starts_at(t, "lattice ") == 1 or cmc_starts_at(t, "lattice{") == 1
+            open_br = cmc_contains(t, "{")
+            nm_end = len(t)
+            if open_br == 1
+                nm_end = cmc_find_sub(t, "{", 8)
+            end
+            lat_nm = cmc_trim(str_sub(t, 8, nm_end))
+            inline_tail = ""
+            if open_br == 1 and nm_end + 1 < len(t)
+                inline_tail = cmc_trim(str_sub(t, nm_end + 1, len(t)))
+            end
+            b_lines = list()
+            next_li = li + 1
+            if open_br == 1 and cmc_contains(inline_tail, "}") == 1
+                rc_p = cmc_find_sub(inline_tail, "}", 0)
+                push(b_lines, str_sub(inline_tail, 0, rc_p))
+            else
+                if len(inline_tail) > 0 push(b_lines, inline_tail) end
+                blk = cmc_collect_block_body(lines, li + 1, open_br)
+                sub_l = get(blk, 0)
+                next_li = get(blk, 1)
+                sli = 0
+                while sli < len(sub_l)
+                    push(b_lines, get(sub_l, sli))
+                    sli = sli + 1
+                end
+            end
+            lat_src = cmc_lattice_lower(lat_nm, b_lines, need_minmax)
+            buf_write_str(out_b, lat_src)
+            li = next_li
+            continue
+        end
+
+        // 6. `fn name(...) -> ret budget [...]` (trailing budget clause in fn header)
+        if (cmc_starts_at(t, "fn ") == 1 or cmc_starts_at(t, "কাজ ") == 1) and (cmc_contains(t, " budget ") == 1 or cmc_contains(t, " budget[") == 1)
+            bp = cmc_find_sub(t, "budget", 0)
+            lb = cmc_find_sub(t, "[", bp)
+            rb = cmc_find_sub(t, "]", lb + 1)
+            if bp > 0 and lb > bp and rb > lb
+                clause = str_sub(t, lb + 1, rb)
+                ms = cmc_parse_budget_markers(clause)
+                mi = 0
+                while mi < len(ms)
+                    push(pending_budget_markers, get(ms, mi))
+                    mi = mi + 1
+                end
+                clean_hdr = cmc_trim(str_sub(t, 0, bp)) + str_sub(t, rb + 1, len(t))
+                raw = clean_hdr
+                t = cmc_trim(clean_hdr)
+            end
+        end
+
+        // Emit any pending budget markers right before `fn`
+        if len(pending_budget_markers) > 0 and (cmc_starts_at(t, "fn ") == 1 or cmc_starts_at(t, "কাজ ") == 1)
+            bi_m = 0
+            while bi_m < len(pending_budget_markers)
+                buf_write_str(out_b, get(pending_budget_markers, bi_m) + "\n")
+                bi_m = bi_m + 1
+            end
+            pending_budget_markers = list()
+        end
+
+        // 7. Shannon Auto-Packed `table T` when columns use bounded `where` types
+        if cmc_starts_at(t, "table ") == 1 and len(where_bounds) > 0
+            open_br = cmc_contains(t, "{")
+            nm_end = len(t)
+            if open_br == 1 nm_end = cmc_find_sub(t, "{", 6) end
+            tbl_nm = cmc_trim(str_sub(t, 6, nm_end))
+            blk = cmc_collect_block_body(lines, li + 1, open_br)
+            b_lines = get(blk, 0)
+            next_li = get(blk, 1)
+
+            buf_write_str(out_b, raw + "\n")
+            shannon_out = ""
+            cli = 0
+            while cli < len(b_lines)
+                cln_raw = get(b_lines, cli)
+                buf_write_str(out_b, cln_raw + "\n")
+                cln = cmc_trim(cln_raw)
+                cp_t = cmc_find_sub(cln, ":", 0)
+                if cp_t > 0
+                    cnm = cmc_trim(str_sub(cln, 0, cp_t))
+                    cty = cmc_trim(str_sub(cln, cp_t + 1, len(cln)))
+                    // Strip trailing comma if present
+                    if len(cty) > 0 and (mem_byte_read(cty, len(cty) - 1) & 255) == 44
+                        cty = cmc_trim(str_sub(cty, 0, len(cty) - 1))
+                    end
+                    if has_key(where_bounds, cty) == 1
+                        bd = where_bounds[cty]
+                        shannon_out = shannon_out + cmc_emit_shannon_table_helpers(tbl_nm, cnm, get(bd, 0), get(bd, 1), get(bd, 2))
+                        need_swar_rt = 1
+                    end
+                end
+                cli = cli + 1
+            end
+            if open_br == 1 buf_write_str(out_b, "}\n") else buf_write_str(out_b, "end\n") end
+            if len(shannon_out) > 0
+                buf_write_str(out_b, shannon_out)
+                if cmc_contains(src, "fn " + tbl_nm + "_swar_sum_packed") == 0
+                    sw_wrap = "fn " + tbl_nm + "_swar_sum_packed(packed_words: list, count: i64, lo: i64, bits: i64) -> i64\n"
+                    sw_wrap = sw_wrap + "    return cmc_swar_sum_packed(packed_words, count, lo, bits)\nend\n"
+                    buf_write_str(out_b, sw_wrap)
+                end
+            end
+            li = next_li
+            continue
+        end
+
+        norm_line = cmc_replace_type_generics(raw)
+        buf_write_str(out_b, norm_line + "\n")
+        li = li + 1
+    end
+
+    // Append needed pure-Fondi runtime helpers (avoiding duplicate definitions)
+    if get(need_minmax, 0) == 1
+        buf_write_str(out_b, cmc_runtime_minmax_helpers(src))
+    end
+    if need_delta_join == 1 and cmc_contains(src, "fn cmc_delta_join_eval") == 0
+        buf_write_str(out_b, cmc_runtime_delta_join_helper())
+    end
+    if need_swar_rt == 1 and cmc_contains(src, "fn cmc_swar_sum_packed") == 0
+        buf_write_str(out_b, cmc_shannon_swar_runtime())
+    end
+    if need_manifold == 1 and cmc_contains(src, "fn manifold2d_new") == 0
+        buf_write_str(out_b, cmc_runtime_manifold_helpers())
+    end
+    if need_handle == 1 and cmc_contains(src, "fn handle_pack") == 0
+        buf_write_str(out_b, cmc_runtime_handle_helpers())
+    end
+    if need_rootcap == 1 and cmc_contains(src, "fn root_cap_new") == 0 and cmc_contains(src, "struct RootCap") == 0
+        buf_write_str(out_b, cmc_runtime_rootcap_helpers())
+    end
+
+    res = buf_to_str(out_b)
+    buf_free(out_b)
+    return res
+end

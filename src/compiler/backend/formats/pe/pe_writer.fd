@@ -11,6 +11,7 @@ import "utso/string"
 
 import "src/compiler/backend/formats/pe/dos_header.fd"
 import "src/compiler/backend/formats/pe/coff_header.fd"
+import "src/srota/pal_windows.fd"
 
 //WHY: On Windows systems, executables require the PE32+ (64-bit) container format.
 //The Windows kernel loader (ntdll.dll / LdrpInitializeProcess) maps sections into
@@ -1085,7 +1086,7 @@ import "src/compiler/backend/formats/pe/coff_header.fd"
   rw_data_bytes = pe_concat(rw_data_bytes, data_bytes)
   has_data = 1
 
-  num_sections = 4 // .text + .data + .idata + .reloc
+  num_sections = 6 // .text + .data + .idata + .reloc + .pdata + .xdata
   @if has_rdata == 1 num_sections = num_sections + 1 @end
 
   raw_headers_size = 392 + (num_sections * 40)
@@ -1139,7 +1140,7 @@ import "src/compiler/backend/formats/pe/coff_header.fd"
   start_stub = pe_build_start_stub_with_data_ex(0, idata_info.pi_exit_process_iat_rva, idata_info.pi_ws2_iat_rva, text_rva, image_base + data_rva)
   patched_user_code = pe_patch_win64_code(user_code, image_base, rdata_rva, rdata_vsize, data_rva)
   fixup_rvas = pe_collect_text_reloc_rvas(start_stub, patched_user_code, text_rva, image_base, rdata_rva, rdata_vsize, data_rva, data_vsize)
-  reloc_bytes = pe_build_reloc_section(fixup_rvas, text_rva)
+  reloc_bytes = srota_win64_emit_reloc_blocks(fixup_rvas, text_rva)
 
   // Section 5: .reloc (Base Relocation Directory Table for High-Entropy ASLR)
   reloc_rva = next_rva
@@ -1148,6 +1149,36 @@ import "src/compiler/backend/formats/pe/coff_header.fd"
   reloc_raw_size = pe_align_to(reloc_vsize, file_align)
   next_rva = reloc_rva + pe_align_to(reloc_vsize, sect_align)
   next_ptr = reloc_raw_ptr + reloc_raw_size
+
+  // Section 6: .pdata (Win64 SEH RUNTIME_FUNCTION table) & Section 7: .xdata (UNWIND_INFO)
+  pdata_rva = next_rva
+  pdata_raw_ptr = next_ptr
+  fn_begins = [text_rva, text_rva + stub_len]
+  fn_ends = [text_rva + stub_len, text_rva + text_vsize]
+  fn_prologs = [4, 4]
+  fn_frames = [32, 32]
+  // Reserve 1 page aligned RVA for .pdata before .xdata starts
+  xdata_rva = pdata_rva + sect_align
+  seh_sec = srota_win64_build_pdata_xdata(fn_begins, fn_ends, fn_prologs, fn_frames, xdata_rva)
+  pdata_bytes = seh_sec.wss_pdata_bytes
+  xdata_bytes = seh_sec.wss_xdata_bytes
+  pdata_vsize = pdata_bytes.len()
+  pdata_raw_size = pe_align_to(pdata_vsize, file_align)
+  next_rva = pdata_rva + pe_align_to(pdata_vsize, sect_align)
+  next_ptr = pdata_raw_ptr + pdata_raw_size
+
+  xdata_rva = next_rva
+  // Rebuild .pdata if xdata_rva shifted (stays exact)
+  @if xdata_rva != pdata_rva + sect_align
+    seh_sec = srota_win64_build_pdata_xdata(fn_begins, fn_ends, fn_prologs, fn_frames, xdata_rva)
+    pdata_bytes = seh_sec.wss_pdata_bytes
+    xdata_bytes = seh_sec.wss_xdata_bytes
+  @end
+  xdata_raw_ptr = next_ptr
+  xdata_vsize = xdata_bytes.len()
+  xdata_raw_size = pe_align_to(xdata_vsize, file_align)
+  next_rva = xdata_rva + pe_align_to(xdata_vsize, sect_align)
+  next_ptr = xdata_raw_ptr + xdata_raw_size
 
   size_of_image = next_rva
 
@@ -1166,7 +1197,7 @@ import "src/compiler/backend/formats/pe/coff_header.fd"
   opt_hdr.major_linker_version = 1
   opt_hdr.minor_linker_version = 0
   opt_hdr.size_of_code = text_raw_size
-  opt_hdr.size_of_initialized_data = rdata_raw_size + data_raw_size + idata_raw_size + reloc_raw_size
+  opt_hdr.size_of_initialized_data = rdata_raw_size + data_raw_size + idata_raw_size + reloc_raw_size + pdata_raw_size + xdata_raw_size
   opt_hdr.size_of_uninitialized_data = bss_size
   opt_hdr.address_of_entry_point = entry_point_rva
   opt_hdr.base_of_code = text_rva
@@ -1195,6 +1226,8 @@ import "src/compiler/backend/formats/pe/coff_header.fd"
   opt_hdr.opt_iat_size = idata_info.pi_iat_size
   opt_hdr.opt_reloc_table_rva = reloc_rva
   opt_hdr.opt_reloc_table_size = reloc_vsize
+  opt_hdr.opt_exception_table_rva = pdata_rva
+  opt_hdr.opt_exception_table_size = pdata_vsize
   opt_bytes = pe_optional_header64_serialize(opt_hdr)
 
   // 5. Section Headers
@@ -1219,6 +1252,12 @@ import "src/compiler/backend/formats/pe/coff_header.fd"
   sec_reloc = pe_section_reloc_create(reloc_vsize, reloc_rva, reloc_raw_size, reloc_raw_ptr)
   sec_reloc_bytes = pe_section_header_serialize(sec_reloc)
 
+  sec_pdata = pe_section_pdata_create(pdata_vsize, pdata_rva, pdata_raw_size, pdata_raw_ptr)
+  sec_pdata_bytes = pe_section_header_serialize(sec_pdata)
+
+  sec_xdata = pe_section_xdata_create(xdata_vsize, xdata_rva, xdata_raw_size, xdata_raw_ptr)
+  sec_xdata_bytes = pe_section_header_serialize(sec_xdata)
+
   // 6. Assemble Headers Block
   headers_blob = []
   headers_blob = pe_concat(headers_blob, dos_block)
@@ -1234,6 +1273,8 @@ import "src/compiler/backend/formats/pe/coff_header.fd"
   @end
   headers_blob = pe_concat(headers_blob, sec_idata_bytes)
   headers_blob = pe_concat(headers_blob, sec_reloc_bytes)
+  headers_blob = pe_concat(headers_blob, sec_pdata_bytes)
+  headers_blob = pe_concat(headers_blob, sec_xdata_bytes)
   headers_blob = pe_pad_zeros(headers_blob, size_of_headers)
 
   // 7. Assemble Binary Payload
@@ -1268,6 +1309,16 @@ import "src/compiler/backend/formats/pe/coff_header.fd"
   reloc_blob = pe_concat(reloc_blob, reloc_bytes)
   reloc_blob = pe_pad_zeros(reloc_blob, reloc_raw_size)
   binary = pe_concat(binary, reloc_blob)
+
+  pdata_blob = []
+  pdata_blob = pe_concat(pdata_blob, pdata_bytes)
+  pdata_blob = pe_pad_zeros(pdata_blob, pdata_raw_size)
+  binary = pe_concat(binary, pdata_blob)
+
+  xdata_blob = []
+  xdata_blob = pe_concat(xdata_blob, xdata_bytes)
+  xdata_blob = pe_pad_zeros(xdata_blob, xdata_raw_size)
+  binary = pe_concat(binary, xdata_blob)
 
   // 8. Write to filesystem
   written = pe_write_to_disk(output_path, binary)

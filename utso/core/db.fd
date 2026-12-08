@@ -799,3 +799,760 @@ import "utso/core/hashmap"
   db.wal = []
   return num_wal
 @end
+
+
+//==============================================================================
+// PART 2: ON-DISK 4KB SLOTTED-PAGE B+TREE + CRC32 WRITE-AHEAD LOG (Phase 7)
+//==============================================================================
+// WHY: Provides persistent 4KB slotted-page B+Tree indexing on disk with binary
+// search over sorted slot directories, automatic leaf/internal page splits,
+// IEEE CRC-32 page checksums, and crash-safe WAL replay/checkpointing.
+
+struct BTreeDisk
+  bt_fd: i64
+  bt_wal_fd: i64
+  bt_path: string
+  bt_wal_path: string
+  bt_root_page: i64
+  bt_num_pages: i64
+  bt_height: i64
+  bt_item_count: i64
+  bt_wal_frames: i64
+  bt_recovered_truncated: i64
+  bt_page_buf: i64
+end
+
+@fn _bt_read_u16_le(ptr, off)
+  b0 = mem_byte_read(ptr, off) & 255
+  b1 = mem_byte_read(ptr, off + 1) & 255
+  return b0 | (b1 << 8)
+@end
+
+@fn _bt_write_u16_le(ptr, off, v)
+  mem_byte_write(ptr, off, v & 255)
+  mem_byte_write(ptr, off + 1, (v >> 8) & 255)
+  return 0
+@end
+
+@fn _bt_write_u32_le(ptr, off, v)
+  mem_byte_write(ptr, off, v & 255)
+  mem_byte_write(ptr, off + 1, (v >> 8) & 255)
+  mem_byte_write(ptr, off + 2, (v >> 16) & 255)
+  mem_byte_write(ptr, off + 3, (v >> 24) & 255)
+  return 0
+@end
+
+@fn _bt_read_i32_le(ptr, off)
+  u = _db_read_u32_le(ptr, off)
+  @if u >= 2147483648
+    return u - 4294967296
+  @end
+  return u
+@end
+
+@fn _bt_page_crc32(pg)
+  // WHY: Checksums bytes [0..19] and [24..4095], skipping the [20..23] CRC slot itself.
+  c = 4294967295
+  c = _db_crc32_mem(c, pg, 20)
+  c = _db_crc32_mem(c, pg + 24, 4072)
+  return (c ^ 4294967295) & 4294967295
+@end
+
+@fn _bt_read_page(bt: BTreeDisk, page_id, dst_ptr)
+  @if bt.bt_fd < 0 || page_id < 0 || page_id >= bt.bt_num_pages
+    return 0 - 1
+  @end
+  syscall(8, bt.bt_fd, page_id * 4096, 0, 0, 0, 0)
+  got = 0
+  @while got < 4096
+    nr = syscall(0, bt.bt_fd, dst_ptr + got, 4096 - got, 0, 0, 0)
+    @if nr == (0 - 4)
+      continue
+    @end
+    @if nr <= 0
+      return 0 - 1
+    @end
+    got = got + nr
+  @end
+  @if page_id > 0
+    stored = _db_read_u32_le(dst_ptr, 20)
+    calc = _bt_page_crc32(dst_ptr)
+    @if stored != calc
+      return 0 - 2
+    @end
+  @end
+  return 1
+@end
+
+@fn _bt_write_page(bt: BTreeDisk, page_id, src_ptr)
+  @if bt.bt_fd < 0 || page_id < 0
+    return 0 - 1
+  @end
+  @if page_id > 0
+    crc = _bt_page_crc32(src_ptr)
+    _bt_write_u32_le(src_ptr, 20, crc)
+  @end
+  syscall(8, bt.bt_fd, page_id * 4096, 0, 0, 0, 0)
+  n = _db_fd_write_all(bt.bt_fd, src_ptr, 4096)
+  @if n != 4096
+    return 0 - 1
+  @end
+  return 1
+@end
+
+@fn _bt_init_page(pg, page_type, page_id, right_ptr)
+  mem_fill(pg, 0, 4096)
+  _bt_write_u32_le(pg, 0, page_type)
+  _bt_write_u32_le(pg, 4, 0)
+  _bt_write_u32_le(pg, 8, 4096)
+  _bt_write_u32_le(pg, 12, right_ptr)
+  _bt_write_u32_le(pg, 16, page_id)
+  return 0
+@end
+
+@fn _bt_write_superblock(bt: BTreeDisk)
+  pg = bt.bt_page_buf
+  mem_fill(pg, 0, 4096)
+  _bt_write_u32_le(pg, 0, 1413628998) // "FDBT" LE
+  _bt_write_u32_le(pg, 4, 1)
+  _bt_write_u32_le(pg, 8, 4096)
+  _bt_write_u32_le(pg, 12, bt.bt_root_page)
+  _bt_write_u32_le(pg, 16, bt.bt_num_pages)
+  _bt_write_u32_le(pg, 20, bt.bt_height)
+  _bt_write_u32_le(pg, 24, bt.bt_item_count & 4294967295)
+  _bt_write_u32_le(pg, 28, (bt.bt_item_count >> 32) & 4294967295)
+  c = (4294967295 ^ _db_crc32_mem(4294967295, pg, 32)) & 4294967295
+  _bt_write_u32_le(pg, 32, c)
+  return _bt_write_page(bt, 0, pg)
+@end
+
+@fn _bt_slot_off(pg, slot_idx)
+  return _bt_read_u16_le(pg, 24 + (slot_idx * 4))
+@end
+
+@fn _bt_slot_len(pg, slot_idx)
+  return _bt_read_u16_le(pg, 24 + (slot_idx * 4) + 2)
+@end
+
+@fn _bt_set_slot(pg, slot_idx, cell_off, cell_len)
+  _bt_write_u16_le(pg, 24 + (slot_idx * 4), cell_off)
+  _bt_write_u16_le(pg, 24 + (slot_idx * 4) + 2, cell_len)
+  return 0
+@end
+
+@fn _bt_cmp_key_mem(key_s, klen, cell_kptr, cell_klen)
+  m = klen
+  @if cell_klen < m
+    m = cell_klen
+  @end
+  i = 0
+  @while i < m
+    ca = mem_byte_read(key_s, i) & 255
+    cb = mem_byte_read(cell_kptr, i) & 255
+    @if ca < cb
+      return 0 - 1
+    @end
+    @if ca > cb
+      return 1
+    @end
+    i = i + 1
+  @end
+  @if klen < cell_klen
+    return 0 - 1
+  @end
+  @if klen > cell_klen
+    return 1
+  @end
+  return 0
+@end
+
+@fn _bt_leaf_slot_key(pg, slot_idx)
+  off = _bt_slot_off(pg, slot_idx)
+  kl = _bt_read_u16_le(pg, off)
+  @if kl <= 0
+    return ""
+  @end
+  return bytes_to_str(pg + off + 4, kl)
+@end
+
+@fn _bt_leaf_slot_val(pg, slot_idx)
+  off = _bt_slot_off(pg, slot_idx)
+  kl = _bt_read_u16_le(pg, off)
+  vl = _bt_read_u16_le(pg, off + 2)
+  @if vl <= 0
+    return ""
+  @end
+  return bytes_to_str(pg + off + 4 + kl, vl)
+@end
+
+@fn _bt_int_slot_key(pg, slot_idx)
+  off = _bt_slot_off(pg, slot_idx)
+  kl = _bt_read_u16_le(pg, off + 4)
+  @if kl <= 0
+    return ""
+  @end
+  return bytes_to_str(pg + off + 6, kl)
+@end
+
+@fn _bt_int_slot_child(pg, slot_idx)
+  off = _bt_slot_off(pg, slot_idx)
+  return _bt_read_i32_le(pg, off)
+@end
+
+@fn _bt_leaf_bsearch(pg, key_s, klen)
+  // WHY: Binary search returns encoded `(found << 32) | idx` where `idx` is
+  // either the exact match slot or the sorted insertion slot.
+  nslots = _db_read_u32_le(pg, 4)
+  lo = 0
+  hi = nslots - 1
+  @while lo <= hi
+    mid = (lo + hi) / 2
+    off = _bt_slot_off(pg, mid)
+    ckl = _bt_read_u16_le(pg, off)
+    cmp = _bt_cmp_key_mem(key_s, klen, pg + off + 4, ckl)
+    @if cmp == 0
+      return (1 << 32) | mid
+    @end
+    @if cmp < 0
+      hi = mid - 1
+    @else
+      lo = mid + 1
+    @end
+  @end
+  return lo
+@end
+
+@fn _bt_int_bsearch(pg, key_s, klen)
+  nslots = _db_read_u32_le(pg, 4)
+  lo = 0
+  hi = nslots - 1
+  @while lo <= hi
+    mid = (lo + hi) / 2
+    off = _bt_slot_off(pg, mid)
+    ckl = _bt_read_u16_le(pg, off + 4)
+    cmp = _bt_cmp_key_mem(key_s, klen, pg + off + 6, ckl)
+    @if cmp < 0
+      hi = mid - 1
+    @else
+      lo = mid + 1
+    @end
+  @end
+  return lo
+@end
+
+@fn _bt_compact_page(pg)
+  // WHY: Reclaims fragmented dead cell space inside a 4KB slotted page before splitting.
+  nslots = _db_read_u32_le(pg, 4)
+  tmp = alloc(4096)
+  mem_copy(tmp, pg, 24 + (nslots * 4))
+  cur_end = 4096
+  i = 0
+  @while i < nslots
+    off = _bt_slot_off(pg, i)
+    clen = _bt_slot_len(pg, i)
+    cur_end = cur_end - clen
+    mem_copy(tmp + cur_end, pg + off, clen)
+    _bt_set_slot(tmp, i, cur_end, clen)
+    i = i + 1
+  @end
+  _bt_write_u32_le(tmp, 8, cur_end)
+  mem_copy(pg, tmp, 4096)
+  free(tmp)
+  return cur_end
+@end
+
+@fn _bt_leaf_free_bytes(pg)
+  nslots = _db_read_u32_le(pg, 4)
+  fend = _db_read_u32_le(pg, 8)
+  dir_end = 24 + (nslots * 4)
+  return fend - dir_end
+@end
+
+@fn _bt_leaf_insert_cell(pg, slot_idx, key_s, klen, val_s, vlen, replace_flag)
+  cell_len = 4 + klen + vlen
+  nslots = _db_read_u32_le(pg, 4)
+  fend = _db_read_u32_le(pg, 8)
+  extra_dir = 4
+  @if replace_flag == 1
+    extra_dir = 0
+  @end
+  @if (fend - (24 + (nslots * 4))) < (cell_len + extra_dir)
+    fend = _bt_compact_page(pg)
+    @if (fend - (24 + (nslots * 4))) < (cell_len + extra_dir)
+      return 0
+    @end
+  @end
+  new_off = fend - cell_len
+  _bt_write_u16_le(pg, new_off, klen)
+  _bt_write_u16_le(pg, new_off + 2, vlen)
+  @if klen > 0
+    mem_copy(pg + new_off + 4, key_s, klen)
+  @end
+  @if vlen > 0
+    mem_copy(pg + new_off + 4 + klen, val_s, vlen)
+  @end
+  _bt_write_u32_le(pg, 8, new_off)
+  @if replace_flag == 0
+    j = nslots
+    @while j > slot_idx
+      _bt_set_slot(pg, j, _bt_slot_off(pg, j - 1), _bt_slot_len(pg, j - 1))
+      j = j - 1
+    @end
+    _bt_write_u32_le(pg, 4, nslots + 1)
+  @end
+  _bt_set_slot(pg, slot_idx, new_off, cell_len)
+  return 1
+@end
+
+@fn _bt_int_insert_cell(pg, slot_idx, left_child, key_s, klen)
+  cell_len = 6 + klen
+  nslots = _db_read_u32_le(pg, 4)
+  fend = _db_read_u32_le(pg, 8)
+  @if (fend - (24 + (nslots * 4))) < (cell_len + 4)
+    fend = _bt_compact_page(pg)
+    @if (fend - (24 + (nslots * 4))) < (cell_len + 4)
+      return 0
+    @end
+  @end
+  new_off = fend - cell_len
+  _bt_write_u32_le(pg, new_off, left_child)
+  _bt_write_u16_le(pg, new_off + 4, klen)
+  @if klen > 0
+    mem_copy(pg + new_off + 6, key_s, klen)
+  @end
+  _bt_write_u32_le(pg, 8, new_off)
+  j = nslots
+  @while j > slot_idx
+    _bt_set_slot(pg, j, _bt_slot_off(pg, j - 1), _bt_slot_len(pg, j - 1))
+    j = j - 1
+  @end
+  _bt_set_slot(pg, slot_idx, new_off, cell_len)
+  _bt_write_u32_le(pg, 4, nslots + 1)
+  return 1
+@end
+
+@fn _bt_apply_put_no_wal(bt: BTreeDisk, key, val)
+  ks = str(key)
+  vs = str(val)
+  kl = str_len(ks)
+  vl = str_len(vs)
+  @if kl > 1024 || vl > 2048
+    return 0 - 1
+  @end
+
+  path_pages = list()
+  path_slots = list()
+  cur_pid = bt.bt_root_page
+  pg = bt.bt_page_buf
+  @while 1 == 1
+    @if _bt_read_page(bt, cur_pid, pg) < 0
+      return 0 - 1
+    @end
+    ptype = _db_read_u32_le(pg, 0)
+    @if ptype == 1
+      break
+    @end
+    nslots = _db_read_u32_le(pg, 4)
+    idx = _bt_int_bsearch(pg, ks, kl)
+    push(path_pages, cur_pid)
+    push(path_slots, idx)
+    @if idx < nslots
+      cur_pid = _bt_int_slot_child(pg, idx)
+    @else
+      cur_pid = _bt_read_i32_le(pg, 12)
+    @end
+  @end
+
+  bres = _bt_leaf_bsearch(pg, ks, kl)
+  found = (bres >> 32) & 1
+  ins_idx = bres & 4294967295
+  @if _bt_leaf_insert_cell(pg, ins_idx, ks, kl, vs, vl, found) == 1
+    _bt_write_page(bt, cur_pid, pg)
+    @if found == 0
+      bt.bt_item_count = bt.bt_item_count + 1
+    @end
+    return 1
+  @end
+
+  // Page full: collect sorted entries, apply update/insert, and split 4KB leaf
+  nslots = _db_read_u32_le(pg, 4)
+  all_k = list()
+  all_v = list()
+  si = 0
+  inserted = 0
+  @while si < nslots
+    @if si == ins_idx
+      push(all_k, ks)
+      push(all_v, vs)
+      inserted = 1
+      @if found == 1
+        si = si + 1
+        continue
+      @end
+    @end
+    push(all_k, _bt_leaf_slot_key(pg, si))
+    push(all_v, _bt_leaf_slot_val(pg, si))
+    si = si + 1
+  @end
+  @if inserted == 0
+    push(all_k, ks)
+    push(all_v, vs)
+  @end
+  @if found == 0
+    bt.bt_item_count = bt.bt_item_count + 1
+  @end
+
+  total_e = len(all_k)
+  mid = total_e / 2
+  old_next = _bt_read_i32_le(pg, 12)
+  right_pid = bt.bt_num_pages
+  bt.bt_num_pages = bt.bt_num_pages + 1
+
+  // Rewrite left leaf [0..mid)
+  _bt_init_page(pg, 1, cur_pid, right_pid)
+  li = 0
+  @while li < mid
+    lk = all_k[li]
+    lv = all_v[li]
+    _bt_leaf_insert_cell(pg, li, lk, str_len(lk), lv, str_len(lv), 0)
+    li = li + 1
+  @end
+  _bt_write_page(bt, cur_pid, pg)
+
+  // Write right leaf [mid..total_e)
+  r_pg = alloc(4096)
+  _bt_init_page(r_pg, 1, right_pid, old_next)
+  ri = mid
+  rslot = 0
+  @while ri < total_e
+    rk = all_k[ri]
+    rv = all_v[ri]
+    _bt_leaf_insert_cell(r_pg, rslot, rk, str_len(rk), rv, str_len(rv), 0)
+    ri = ri + 1
+    rslot = rslot + 1
+  @end
+  _bt_write_page(bt, right_pid, r_pg)
+  free(r_pg)
+
+  sep_key = all_k[mid]
+  left_child_pid = cur_pid
+  right_child_pid = right_pid
+
+  // Propagate separator upward through internal ancestors
+  depth = len(path_pages) - 1
+  @while depth >= 0
+    par_pid = path_pages[depth]
+    par_slot = path_slots[depth]
+    _bt_read_page(bt, par_pid, pg)
+    p_nslots = _db_read_u32_le(pg, 4)
+    @if _bt_int_insert_cell(pg, par_slot, left_child_pid, sep_key, str_len(sep_key)) == 1
+      // Update the child pointer immediately to the right of the inserted separator
+      @if par_slot + 1 < (p_nslots + 1)
+        nx_off = _bt_slot_off(pg, par_slot + 1)
+        _bt_write_u32_le(pg, nx_off, right_child_pid)
+      @else
+        _bt_write_u32_le(pg, 12, right_child_pid)
+      @end
+      _bt_write_page(bt, par_pid, pg)
+      return 1
+    @end
+
+    // Split internal node
+    int_k = list()
+    int_c = list()
+    ii = 0
+    ins_done = 0
+    @while ii < p_nslots
+      @if ii == par_slot
+        push(int_c, left_child_pid)
+        push(int_k, sep_key)
+        push(int_c, right_child_pid)
+        ins_done = 1
+        ii_old_k = _bt_int_slot_key(pg, ii)
+        push(int_k, ii_old_k)
+        ii = ii + 1
+        continue
+      @end
+      push(int_c, _bt_int_slot_child(pg, ii))
+      push(int_k, _bt_int_slot_key(pg, ii))
+      ii = ii + 1
+    @end
+    @if ins_done == 0
+      push(int_c, left_child_pid)
+      push(int_k, sep_key)
+      push(int_c, right_child_pid)
+    @else
+      push(int_c, _bt_read_i32_le(pg, 12))
+    @end
+
+    nk = len(int_k)
+    imid = nk / 2
+    promo_key = int_k[imid]
+    new_right_int = bt.bt_num_pages
+    bt.bt_num_pages = bt.bt_num_pages + 1
+
+    _bt_init_page(pg, 2, par_pid, int_c[imid])
+    li = 0
+    @while li < imid
+      ik = int_k[li]
+      _bt_int_insert_cell(pg, li, int_c[li], ik, str_len(ik))
+      li = li + 1
+    @end
+    _bt_write_page(bt, par_pid, pg)
+
+    ri_pg = alloc(4096)
+    _bt_init_page(ri_pg, 2, new_right_int, int_c[nk])
+    ri = imid + 1
+    rs = 0
+    @while ri < nk
+      ik = int_k[ri]
+      _bt_int_insert_cell(ri_pg, rs, int_c[ri], ik, str_len(ik))
+      ri = ri + 1
+      rs = rs + 1
+    @end
+    _bt_write_page(bt, new_right_int, ri_pg)
+    free(ri_pg)
+
+    sep_key = promo_key
+    left_child_pid = par_pid
+    right_child_pid = new_right_int
+    depth = depth - 1
+  @end
+
+  // Allocate new root internal page
+  new_root_pid = bt.bt_num_pages
+  bt.bt_num_pages = bt.bt_num_pages + 1
+  bt.bt_height = bt.bt_height + 1
+  _bt_init_page(pg, 2, new_root_pid, right_child_pid)
+  _bt_int_insert_cell(pg, 0, left_child_pid, sep_key, str_len(sep_key))
+  _bt_write_page(bt, new_root_pid, pg)
+  bt.bt_root_page = new_root_pid
+  return 1
+@end
+
+@fn btree_disk_open(path) -> BTreeDisk
+  // WHY: Opens/creates 4KB slotted-page B+Tree data file and `<path>.wal`,
+  // validates CRC32 page/WAL integrity, heals torn WAL tails, and replays logs.
+  p_str = str(path)
+  w_str = p_str + ".wal"
+  pg = alloc(4096)
+  bt = BTreeDisk(0 - 1, 0 - 1, p_str, w_str, 1, 2, 1, 0, 0, 0, pg)
+
+  fd = syscall(2, p_str, 66, 420, 0, 0, 0)
+  @if fd < 0
+    return bt
+  @end
+  syscall(73, fd, 2, 0, 0, 0, 0) // LOCK_EX
+  bt.bt_fd = fd
+
+  fsize = syscall(8, fd, 0, 2, 0, 0, 0)
+  @if fsize < 8192
+    _bt_write_superblock(bt)
+    _bt_init_page(pg, 1, 1, 0 - 1)
+    _bt_write_page(bt, 1, pg)
+    syscall(74, fd, 0, 0, 0, 0, 0)
+  @else
+    _bt_read_page(bt, 0, pg)
+    magic = _db_read_u32_le(pg, 0)
+    @if magic == 1413628998
+      bt.bt_root_page = _db_read_u32_le(pg, 12)
+      bt.bt_num_pages = _db_read_u32_le(pg, 16)
+      bt.bt_height = _db_read_u32_le(pg, 20)
+      lo_c = _db_read_u32_le(pg, 24)
+      hi_c = _db_read_u32_le(pg, 28)
+      bt.bt_item_count = lo_c | (hi_c << 32)
+    @else
+      _bt_write_superblock(bt)
+      _bt_init_page(pg, 1, 1, 0 - 1)
+      _bt_write_page(bt, 1, pg)
+    @end
+  @end
+
+  wfd = syscall(2, w_str, 66, 420, 0, 0, 0)
+  @if wfd >= 0
+    bt.bt_wal_fd = wfd
+    wsize = syscall(8, wfd, 0, 2, 0, 0, 0)
+    @if wsize > 0
+      syscall(8, wfd, 0, 0, 0, 0, 0)
+      raw = alloc(wsize)
+      @if raw > 0
+        got = 0
+        @while got < wsize
+          nr = syscall(0, wfd, raw + got, wsize - got, 0, 0, 0)
+          @if nr == (0 - 4)
+            continue
+          @end
+          @if nr <= 0
+            break
+          @end
+          got = got + nr
+        @end
+        pos = 0
+        @while pos + 17 <= got
+          wmagic = _db_read_u32_le(raw, pos)
+          @if wmagic != 1279541809
+            break
+          @end
+          op_code = mem_byte_read(raw, pos + 4) & 255
+          @if op_code != 1 && op_code != 2
+            break
+          @end
+          stored_crc = _db_read_u32_le(raw, pos + 5)
+          klen = _db_read_u32_le(raw, pos + 9)
+          vlen = _db_read_u32_le(raw, pos + 13)
+          frame_end = pos + 17 + klen + vlen
+          @if frame_end > got || klen > 67108864 || vlen > 268435456
+            break
+          @end
+          k_ptr = raw + pos + 17
+          v_ptr = k_ptr + klen
+          calc_crc = _db_frame_crc32(op_code, k_ptr, klen, v_ptr, vlen)
+          @if calc_crc != stored_crc
+            break
+          @end
+          k_str = ""
+          @if klen > 0
+            k_str = bytes_to_str(k_ptr, klen)
+          @end
+          v_str = ""
+          @if vlen > 0
+            v_str = bytes_to_str(v_ptr, vlen)
+          @end
+          @if op_code == 1
+            _bt_apply_put_no_wal(bt, k_str, v_str)
+          @end
+          bt.bt_wal_frames = bt.bt_wal_frames + 1
+          pos = frame_end
+        @end
+        free(raw)
+        @if pos < wsize
+          bt.bt_recovered_truncated = wsize - pos
+          syscall(77, wfd, pos, 0, 0, 0, 0)
+          syscall(74, wfd, 0, 0, 0, 0, 0)
+        @end
+        syscall(8, wfd, pos, 0, 0, 0, 0)
+      @end
+    @end
+  @end
+  return bt
+@end
+
+@fn btree_disk_put(bt: BTreeDisk, key, val)
+  // WHY: Logs PUT frame with CRC32 to WAL and commits into 4KB slotted-page B+Tree.
+  @if bt.bt_fd < 0
+    return 0
+  @end
+  ks = str(key)
+  vs = str(val)
+  @if bt.bt_wal_fd >= 0
+    b = buf_new(64 + str_len(ks) + str_len(vs))
+    _db_append_frame_to_buf(b, 1, ks, vs)
+    n = _db_fd_write_all(bt.bt_wal_fd, buf_ptr(b), buf_len(b))
+    buf_free(b)
+    @if n < 0
+      return 0
+    @end
+    bt.bt_wal_frames = bt.bt_wal_frames + 1
+    syscall(74, bt.bt_wal_fd, 0, 0, 0, 0, 0)
+  @end
+  rc = _bt_apply_put_no_wal(bt, ks, vs)
+  @if rc == 1
+    _bt_write_superblock(bt)
+  @end
+  return rc
+@end
+
+@fn btree_disk_get(bt: BTreeDisk, key)
+  @if bt.bt_fd < 0
+    return ""
+  @end
+  ks = str(key)
+  kl = str_len(ks)
+  cur_pid = bt.bt_root_page
+  pg = bt.bt_page_buf
+  @while 1 == 1
+    @if _bt_read_page(bt, cur_pid, pg) < 0
+      return ""
+    @end
+    ptype = _db_read_u32_le(pg, 0)
+    @if ptype == 1
+      bres = _bt_leaf_bsearch(pg, ks, kl)
+      found = (bres >> 32) & 1
+      idx = bres & 4294967295
+      @if found == 1
+        return _bt_leaf_slot_val(pg, idx)
+      @end
+      return ""
+    @end
+    nslots = _db_read_u32_le(pg, 4)
+    idx = _bt_int_bsearch(pg, ks, kl)
+    @if idx < nslots
+      cur_pid = _bt_int_slot_child(pg, idx)
+    @else
+      cur_pid = _bt_read_i32_le(pg, 12)
+    @end
+  @end
+  return ""
+@end
+
+@fn btree_disk_has(bt: BTreeDisk, key)
+  @if bt.bt_fd < 0
+    return 0
+  @end
+  ks = str(key)
+  kl = str_len(ks)
+  cur_pid = bt.bt_root_page
+  pg = bt.bt_page_buf
+  @while 1 == 1
+    @if _bt_read_page(bt, cur_pid, pg) < 0
+      return 0
+    @end
+    ptype = _db_read_u32_le(pg, 0)
+    @if ptype == 1
+      bres = _bt_leaf_bsearch(pg, ks, kl)
+      return (bres >> 32) & 1
+    @end
+    nslots = _db_read_u32_le(pg, 4)
+    idx = _bt_int_bsearch(pg, ks, kl)
+    @if idx < nslots
+      cur_pid = _bt_int_slot_child(pg, idx)
+    @else
+      cur_pid = _bt_read_i32_le(pg, 12)
+    @end
+  @end
+  return 0
+@end
+
+@fn btree_disk_sync(bt: BTreeDisk)
+  // WHY: Flushes superblock + fsyncs 4KB B+Tree pages, then checkpoints/truncates WAL.
+  @if bt.bt_fd < 0
+    return 0
+  @end
+  _bt_write_superblock(bt)
+  syscall(74, bt.bt_fd, 0, 0, 0, 0, 0)
+  @if bt.bt_wal_fd >= 0
+    syscall(77, bt.bt_wal_fd, 0, 0, 0, 0, 0)
+    syscall(8, bt.bt_wal_fd, 0, 0, 0, 0, 0)
+    syscall(74, bt.bt_wal_fd, 0, 0, 0, 0, 0)
+    bt.bt_wal_frames = 0
+  @end
+  return 1
+@end
+
+@fn btree_disk_close(bt: BTreeDisk)
+  @if bt.bt_fd >= 0
+    btree_disk_sync(bt)
+    syscall(73, bt.bt_fd, 8, 0, 0, 0, 0)
+    syscall(3, bt.bt_fd, 0, 0, 0, 0, 0)
+    bt.bt_fd = 0 - 1
+  @end
+  @if bt.bt_wal_fd >= 0
+    syscall(3, bt.bt_wal_fd, 0, 0, 0, 0, 0)
+    bt.bt_wal_fd = 0 - 1
+  @end
+  @if bt.bt_page_buf != 0
+    free(bt.bt_page_buf)
+    bt.bt_page_buf = 0
+  @end
+  return 0
+@end

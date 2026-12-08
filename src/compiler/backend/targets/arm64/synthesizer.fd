@@ -139,6 +139,79 @@ fn arm64_synth_emit_file_write_helper s
     arm64_emit_ret(s)
     return off
 
+fn arm64_synth_emit_neon_vector_helpers s
+    // WHY: Wires ARM64 NEON 128-bit vector emitters (arm64_simd.fd) directly into callable
+    // AAPCS64 runtime helpers when referenced by user or vectorized code.
+    need_add = 0
+    need_sub = 0
+    need_mul = 0
+    need_splat = 0
+    ri = 0
+    while ri < s.synth_call_relocs.len()
+        tn = s.synth_call_relocs[ri].a64_cr_target_name
+        if tn == "neon_vec_add_4s" need_add = 1
+        elif tn == "neon_vec_sub_4s" need_sub = 1
+        elif tn == "neon_vec_mul_4s" need_mul = 1
+        elif tn == "neon_vec_splat_4s" need_splat = 1
+        end
+        ri = ri + 1
+    end
+    if need_add == 1
+        off = s.synth_code.len()
+        arm64_emit_neon_ld1_4s(s, 0, 1)
+        arm64_emit_neon_ld1_4s(s, 1, 2)
+        arm64_emit_neon_add_4s(s, 0, 0, 1)
+        arm64_emit_neon_st1_4s(s, 0, 0)
+        arm64_emit_ret(s)
+        fn_rec = Arm64Function()
+        fn_rec.fn_name = "neon_vec_add_4s"
+        fn_rec.fn_entry_offset = off
+        fn_rec.a64_fn_end_offset = s.synth_code.len()
+        fn_rec.a64_fn_decl_line = 0
+        push(s.synth_functions, fn_rec)
+    end
+    if need_sub == 1
+        off = s.synth_code.len()
+        arm64_emit_neon_ld1_4s(s, 0, 1)
+        arm64_emit_neon_ld1_4s(s, 1, 2)
+        arm64_emit_neon_sub_4s(s, 0, 0, 1)
+        arm64_emit_neon_st1_4s(s, 0, 0)
+        arm64_emit_ret(s)
+        fn_rec = Arm64Function()
+        fn_rec.fn_name = "neon_vec_sub_4s"
+        fn_rec.fn_entry_offset = off
+        fn_rec.a64_fn_end_offset = s.synth_code.len()
+        fn_rec.a64_fn_decl_line = 0
+        push(s.synth_functions, fn_rec)
+    end
+    if need_mul == 1
+        off = s.synth_code.len()
+        arm64_emit_neon_ld1_4s(s, 0, 1)
+        arm64_emit_neon_ld1_4s(s, 1, 2)
+        arm64_emit_neon_mul_4s(s, 0, 0, 1)
+        arm64_emit_neon_st1_4s(s, 0, 0)
+        arm64_emit_ret(s)
+        fn_rec = Arm64Function()
+        fn_rec.fn_name = "neon_vec_mul_4s"
+        fn_rec.fn_entry_offset = off
+        fn_rec.a64_fn_end_offset = s.synth_code.len()
+        fn_rec.a64_fn_decl_line = 0
+        push(s.synth_functions, fn_rec)
+    end
+    if need_splat == 1
+        off = s.synth_code.len()
+        arm64_emit_neon_dup_4s(s, 0, 1)
+        arm64_emit_neon_st1_4s(s, 0, 0)
+        arm64_emit_ret(s)
+        fn_rec = Arm64Function()
+        fn_rec.fn_name = "neon_vec_splat_4s"
+        fn_rec.fn_entry_offset = off
+        fn_rec.a64_fn_end_offset = s.synth_code.len()
+        fn_rec.a64_fn_decl_line = 0
+        push(s.synth_functions, fn_rec)
+    end
+    return 0
+
 //── 9. Master Program Synthesizer Entry Point ──────────────────────────────────
 
 fn arm64_synth_compile_program_ssa tokens ssa_lower_res
@@ -284,6 +357,7 @@ fn arm64_synth_compile_program_ssa tokens ssa_lower_res
     if s.a64_needs_arena_reset == 1
         arm64_synth_emit_arena_reset_helper(s)
     end
+    arm64_synth_emit_neon_vector_helpers(s)
 
     // 6. Resolve Inter-Procedural Call Relocations (BL disp26)
     ci = 0

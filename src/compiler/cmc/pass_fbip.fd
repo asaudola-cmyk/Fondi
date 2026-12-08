@@ -1,0 +1,206 @@
+//==============================================================================
+// FONDI 0.0.01 PERCEUS FBIP (FUNCTIONAL-BUT-IN-PLACE) MEMORY REUSE PASS
+// File: src/compiler/cmc/pass_fbip.fd
+// 100% Pure Fondi | Zero C | Zero Libc | Zero External Dependencies
+//==============================================================================
+// WHY: Perceus FBIP eliminates redundant heap deallocation + reallocation pairs
+//      when a uniquely owned heap block is freed immediately before allocating
+//      a struct of equal or smaller size in the same basic block.
+//      Transforms:
+//        free(ptr)
+//        %q = struct_new size, [f0, f1, ...]
+//      Into:
+//        nop
+//        nop  (with all uses of %q replaced by ptr)
+//        field_store ptr, f0, 0
+//        field_store ptr, f1, 8
+//        ...
+//      Preserves 100% SSA def-use invariants and matches ssa_lowerer.fd offsets.
+//==============================================================================
+
+include "src/compiler/middleend/ir/ir_function.fd"
+
+fn fbip_is_free_callee name
+    if name == "free" or name == "_fondi_user_free" or name == "sys_free" or name == "mem_free" or name == "মুক্ত" or name == "মেমরি_মুক্তি"
+        return 1
+    end
+    return 0
+end
+
+fn fbip_is_alloc_callee name
+    if name == "alloc" or name == "malloc" or name == "_fondi_user_alloc" or name == "sys_alloc" or name == "mem_alloc" or name == "মেমরি_বরাদ্দ"
+        return 1
+    end
+    return 0
+end
+
+fn fbip_trace_alloc_size ptr_val bb
+    // WHY: Determines exact byte capacity of `ptr_val` from its defining
+    // OP_STRUCT_NEW (>= 32B per ssa_lowerer.fd) or constant-sized OP_CALL alloc.
+    if ptr_val == 0 return 0 end
+    cur = ptr_val
+    hops = 0
+    while hops < 4 and cur != 0 and cur.def_inst != 0
+        di = cur.def_inst
+        if di.is_dead == 1 return 0 end
+        if di.op == OP_COPY and len(di.operands) >= 1
+            cur = get(di.operands, 0)
+            hops = hops + 1
+            continue
+        end
+        if di.op == OP_STRUCT_NEW
+            sz = di.extra_int
+            if sz < 32 sz = 32 end
+            return sz
+        end
+        if di.op == OP_CALL and di.extra_str == "_fondi_user_alloc" and len(di.operands) >= 1
+            sz_v = get(di.operands, 0)
+            if sz_v != 0 and (sz_v.val_kind == VAL_KIND_CONST or sz_v.kind == VAL_KIND_CONST) and sz_v.const_val > 0
+                return sz_v.const_val
+            end
+            return 0
+        end
+        break
+    end
+    return 0
+end
+
+fn fbip_inst_uses_val inst target_val
+    if inst == 0 or target_val == 0 return 0 end
+    oi = 0
+    while oi < len(inst.operands)
+        if get(inst.operands, oi) == target_val
+            return 1
+        end
+        oi = oi + 1
+    end
+    return 0
+end
+
+fn fbip_need_struct_bytes sinst
+    sz = sinst.extra_int
+    min_fields = len(sinst.operands) * 8
+    if sz < min_fields sz = min_fields end
+    if sz < 32 sz = 32 end
+    return sz
+end
+
+fn pass_fbip_run fn_obj
+    if fn_obj == 0 return 0 end
+    reuses = 0
+    bi = 0
+    bcnt = len(fn_obj.blocks)
+    while bi < bcnt
+        bb = get(fn_obj.blocks, bi)
+        if bb == 0
+            bi = bi + 1
+            continue
+        end
+
+        changed_bb = 1
+        while changed_bb == 1
+            changed_bb = 0
+            insts = bb.instructions
+            icnt = len(insts)
+            i = 0
+            while i < icnt
+                inst = get(insts, i)
+                if inst != 0 and inst.is_dead == 0 and inst.op == OP_CALL and fbip_is_free_callee(inst.extra_str) == 1 and len(inst.operands) >= 1
+                    freed_ptr = get(inst.operands, 0)
+                    // Uniqueness & safety check: freed_ptr must have no other remaining uses
+                    if freed_ptr != 0 and (freed_ptr.val_kind == VAL_KIND_INST or freed_ptr.kind == VAL_KIND_INST) and len(freed_ptr.uses) == 1 and get(freed_ptr.uses, 0) == inst and (inst.result == 0 or len(inst.result.uses) == 0)
+                        freed_sz = fbip_trace_alloc_size(freed_ptr, bb)
+                        if freed_sz >= 32
+                            // Scan forward in the same basic block for a matching OP_STRUCT_NEW
+                            j = i + 1
+                            match_j = 0 - 1
+                            while j < icnt
+                                cand = get(insts, j)
+                                if cand == 0 or cand.is_dead == 1 or cand.op == OP_NOP
+                                    j = j + 1
+                                    continue
+                                end
+                                if cand.op == OP_STRUCT_NEW
+                                    need_sz = fbip_need_struct_bytes(cand)
+                                    if need_sz <= freed_sz and fbip_inst_uses_val(cand, freed_ptr) == 0
+                                        match_j = j
+                                    end
+                                    break
+                                end
+                                if fbip_inst_uses_val(cand, freed_ptr) == 1 or ssa_has_side_effects(cand.op) == 1
+                                    break
+                                end
+                                j = j + 1
+                            end
+
+                            if match_j > i
+                                sinst = get(insts, match_j)
+                                old_res = sinst.result
+                                orig_ops = sinst.operands
+                                fcnt = len(orig_ops)
+
+                                // 1. Neutralize free(freed_ptr) -> OP_NOP and detach its result
+                                ssa_instr_remove_from_operands_use_lists(inst)
+                                if inst.result != 0
+                                    inst.result.def_inst = 0
+                                    inst.result = 0
+                                end
+                                inst.op = OP_NOP
+                                inst.operands = list()
+                                inst.extra_str = ""
+                                inst.extra_int = 0
+
+                                // 2. Redirect all uses of sinst.result -> freed_ptr
+                                if old_res != 0
+                                    ssa_value_replace_all_uses_with(old_res, freed_ptr)
+                                    old_res.def_inst = 0
+                                end
+
+                                // 3. Neutralize OP_STRUCT_NEW -> OP_NOP before adding replacement uses
+                                ssa_instr_remove_from_operands_use_lists(sinst)
+                                sinst.op = OP_NOP
+                                sinst.operands = list()
+                                sinst.result = 0
+                                sinst.extra_str = ""
+                                sinst.extra_int = 0
+
+                                // 4. Emit OP_FIELD_STORE instructions with consistent def-use tracking
+                                store_list = list()
+                                fi = 0
+                                while fi < fcnt
+                                    fv = get(orig_ops, fi)
+                                    st_inst = ir_build_field_store(0, freed_ptr, fv, fi * 8)
+                                    st_inst.parent_bb = bb
+                                    push(store_list, st_inst)
+                                    fi = fi + 1
+                                end
+
+                                // 4. Splice direct OP_FIELD_STORE instructions right after OP_NOP
+                                rebuilt = list()
+                                ki = 0
+                                while ki < icnt
+                                    push(rebuilt, get(insts, ki))
+                                    if ki == match_j
+                                        si_f = 0
+                                        while si_f < len(store_list)
+                                            push(rebuilt, get(store_list, si_f))
+                                            si_f = si_f + 1
+                                        end
+                                    end
+                                    ki = ki + 1
+                                end
+                                bb.instructions = rebuilt
+                                reuses = reuses + 1
+                                changed_bb = 1
+                                break
+                            end
+                        end
+                    end
+                end
+                i = i + 1
+            end
+        end
+        bi = bi + 1
+    end
+    return reuses
+end

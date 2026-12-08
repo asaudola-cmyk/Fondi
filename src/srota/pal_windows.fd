@@ -1,0 +1,424 @@
+//============================================================================
+// Fondi 0.0.01 — Srota Windows x86-64 (PE32+) PAL & SEH/Reloc Emitter
+// Module: src/srota/pal_windows.fd
+//============================================================================
+// WHY: Provides the Win64 PE32+ Platform Abstraction Layer descriptors
+// (KERNEL32 / WS2_32 / IOCP completion ring), valid `.pdata` (RUNTIME_FUNCTION)
+// + `.xdata` (UNWIND_INFO) Structured Exception Handling byte generators for
+// `pe_writer.fd`, and multi-page (>4KB) `.reloc` base-relocation block emitters.
+
+import "src/srota/srota_abi.fd"
+
+// ── 1. Win64 VirtualAlloc / PAGE_* W^X Constants ─────────────────────────────
+fn WIN64_PAGE_NOACCESS() -> i64          return 1     end
+fn WIN64_PAGE_READONLY() -> i64          return 2     end
+fn WIN64_PAGE_READWRITE() -> i64         return 4     end
+fn WIN64_PAGE_EXECUTE() -> i64           return 16    end
+fn WIN64_PAGE_EXECUTE_READ() -> i64      return 32    end
+fn WIN64_MEM_COMMIT() -> i64             return 4096  end
+fn WIN64_MEM_RESERVE() -> i64            return 8192  end
+fn WIN64_MEM_RELEASE() -> i64            return 32768 end
+
+// Win64 UNWIND_CODE opcodes
+fn WIN64_UWOP_PUSH_NONVOL() -> i64       return 0 end
+fn WIN64_UWOP_ALLOC_LARGE() -> i64       return 1 end
+fn WIN64_UWOP_ALLOC_SMALL() -> i64       return 2 end
+fn WIN64_UWOP_SET_FPREG() -> i64         return 3 end
+
+// PE32+ IMAGE_REL_BASED_* constants
+fn WIN64_REL_BASED_ABSOLUTE() -> i64     return 0  end
+fn WIN64_REL_BASED_DIR64() -> i64        return 10 end
+
+// ── 2. Win64 PAL, IOCP Ring & SEH Data Structures ────────────────────────────
+struct Win64PalDescriptor
+    wp_os_id: i64
+    wp_arch_id: i64
+    wp_kernel32_dll: str
+    wp_ws2_32_dll: str
+    wp_kernel32_apis: list
+    wp_ws2_apis: list
+    wp_iocp_supported: i64
+end
+
+struct Win64IocpEntry
+    wie_key: i64
+    wie_bytes: i64
+    wie_overlapped: i64
+    wie_status: i64
+end
+
+struct Win64IocpRing
+    wir_handle: i64
+    wir_capacity: i64
+    wir_entries: list
+    wir_ring: SrotaRing
+end
+
+struct Win64SehSection
+    wss_pdata_bytes: list
+    wss_xdata_bytes: list
+    wss_fn_count: i64
+end
+
+// ── 3. Little-Endian Byte Packing Helpers ────────────────────────────────────
+fn _win64_push_u16(out: list, val: i64) -> list
+    push(out, val & 255)
+    push(out, (val >> 8) & 255)
+    return out
+end
+
+fn _win64_push_u32(out: list, val: i64) -> list
+    push(out, val & 255)
+    push(out, (val >> 8) & 255)
+    push(out, (val >> 16) & 255)
+    push(out, (val >> 24) & 255)
+    return out
+end
+
+fn _win64_append_bytes(dst: list, src: list) -> list
+    i = 0
+    n = len(src)
+    while i < n
+        push(dst, src[i])
+        i = i + 1
+    end
+    return dst
+end
+
+// ── 4. Win64 W^X Memory Protection Mapping ───────────────────────────────────
+fn srota_win64_wx_protect(srota_prot: i64) -> i64
+    // WHY: Maps canonical Srota W^X flags to Win32 PAGE_* constants,
+    // strictly refusing simultaneous WRITE|EXEC (RWX).
+    if srota_wx_is_valid(srota_prot) == 0
+        return -1
+    end
+    if srota_prot == 0
+        return WIN64_PAGE_NOACCESS()
+    end
+    if srota_prot == SROTA_PROT_READ()
+        return WIN64_PAGE_READONLY()
+    end
+    if (srota_prot & SROTA_PROT_WRITE()) != 0
+        return WIN64_PAGE_READWRITE()
+    end
+    if srota_prot == SROTA_PROT_EXEC()
+        return WIN64_PAGE_EXECUTE()
+    end
+    if srota_prot == (SROTA_PROT_READ() | SROTA_PROT_EXEC())
+        return WIN64_PAGE_EXECUTE_READ()
+    end
+    return -1
+end
+
+// ── 5. KERNEL32 / WS2_32 / IOCP PAL Descriptors ──────────────────────────────
+fn srota_win64_kernel32_apis() -> list
+    k32 = list()
+    push(k32, "ExitProcess")
+    push(k32, "GetStdHandle")
+    push(k32, "WriteFile")
+    push(k32, "ReadFile")
+    push(k32, "CreateFileA")
+    push(k32, "CloseHandle")
+    push(k32, "VirtualAlloc")
+    push(k32, "VirtualProtect")
+    push(k32, "VirtualFree")
+    push(k32, "GetTickCount64")
+    push(k32, "CreateIoCompletionPort")
+    push(k32, "GetQueuedCompletionStatus")
+    push(k32, "PostQueuedCompletionStatus")
+    push(k32, "CreateThread")
+    push(k32, "WaitForSingleObject")
+    push(k32, "SwitchToThread")
+    push(k32, "GetCurrentProcessId")
+    push(k32, "GetCurrentThreadId")
+    return k32
+end
+
+fn srota_win64_ws2_apis() -> list
+    ws2 = list()
+    push(ws2, "WSAStartup")
+    push(ws2, "WSASocketA")
+    push(ws2, "WSARecv")
+    push(ws2, "WSASend")
+    push(ws2, "closesocket")
+    push(ws2, "bind")
+    push(ws2, "listen")
+    push(ws2, "accept")
+    push(ws2, "connect")
+    return ws2
+end
+
+fn srota_win64_pal_descriptor() -> Win64PalDescriptor
+    d = Win64PalDescriptor()
+    d.wp_os_id = SROTA_OS_WINDOWS()
+    d.wp_arch_id = SROTA_ARCH_X86_64()
+    d.wp_kernel32_dll = "KERNEL32.dll"
+    d.wp_ws2_32_dll = "WS2_32.dll"
+    d.wp_kernel32_apis = srota_win64_kernel32_apis()
+    d.wp_ws2_apis = srota_win64_ws2_apis()
+    d.wp_iocp_supported = 1
+    return d
+end
+
+fn srota_win64_iocp_ring_new(capacity: i64) -> Win64IocpRing
+    cap = capacity
+    if cap < 8
+        cap = 64
+    end
+    r = Win64IocpRing()
+    r.wir_handle = 1
+    r.wir_capacity = cap
+    r.wir_entries = list()
+    r.wir_ring = srota_ring_new(SROTA_OS_WINDOWS(), SROTA_ARCH_X86_64(), cap)
+    return r
+end
+
+fn _win64_make_iocp_entry(key: i64, bytes: i64, overlapped: i64, status: i64) -> Win64IocpEntry
+    e = Win64IocpEntry()
+    e.wie_key = key
+    e.wie_bytes = bytes
+    e.wie_overlapped = overlapped
+    e.wie_status = status
+    return e
+end
+
+fn srota_win64_iocp_post(iocp: Win64IocpRing, key: i64, bytes: i64, overlapped: i64, status: i64) -> i64
+    if iocp == 0 or len(iocp.wir_entries) >= iocp.wir_capacity
+        return 0
+    end
+    push(iocp.wir_entries, _win64_make_iocp_entry(key, bytes, overlapped, status))
+    push(iocp.wir_ring.sr_cqes, srota_cqe_make(key, bytes, status))
+    iocp.wir_ring.sr_cq_tail = iocp.wir_ring.sr_cq_tail + 1
+    return 1
+end
+
+fn _win64_shift_iocp_entries(entries: list) -> list
+    rest = list()
+    i = 1
+    n = len(entries)
+    while i < n
+        push(rest, entries[i])
+        i = i + 1
+    end
+    return rest
+end
+
+fn srota_win64_iocp_poll(iocp: Win64IocpRing) -> Win64IocpEntry
+    if iocp == 0 or len(iocp.wir_entries) == 0
+        return _win64_make_iocp_entry(0, 0, 0, -1)
+    end
+    e = iocp.wir_entries[0]
+    iocp.wir_entries = _win64_shift_iocp_entries(iocp.wir_entries)
+    srota_ring_pop_cqe(iocp.wir_ring)
+    return e
+end
+
+// ── 6. Win64 .pdata (RUNTIME_FUNCTION) + .xdata (UNWIND_INFO) SEH Builders ───
+fn srota_win64_pdata_entry(begin_rva: i64, end_rva: i64, unwind_info_rva: i64) -> list
+    // WHY: Microsoft x64 ABI RUNTIME_FUNCTION is 12 bytes:
+    //   +0: BeginAddress (u32 RVA)
+    //   +4: EndAddress (u32 RVA)
+    //   +8: UnwindInfoAddress (u32 RVA into .xdata)
+    out = list()
+    out = _win64_push_u32(out, begin_rva)
+    out = _win64_push_u32(out, end_rva)
+    out = _win64_push_u32(out, unwind_info_rva)
+    return out
+end
+
+fn _win64_build_unwind_codes(prolog_bytes: i64, frame_alloc_bytes: i64, push_rbp: i64) -> list
+    codes = list()
+    alloc_sz = frame_alloc_bytes
+    if alloc_sz < 0
+        alloc_sz = 0
+    end
+    rem = alloc_sz % 8
+    if rem != 0
+        alloc_sz = alloc_sz + (8 - rem)
+    end
+    if alloc_sz >= 8 and alloc_sz <= 128
+        slots = (alloc_sz / 8) - 1
+        push(codes, (prolog_bytes & 255) | ((((slots & 15) << 4) | WIN64_UWOP_ALLOC_SMALL()) << 8))
+    elif alloc_sz > 128 and alloc_sz <= 524280
+        push(codes, (prolog_bytes & 255) | (WIN64_UWOP_ALLOC_LARGE() << 8))
+        push(codes, (alloc_sz / 8) & 65535)
+    elif alloc_sz > 524280
+        push(codes, (prolog_bytes & 255) | (((1 << 4) | WIN64_UWOP_ALLOC_LARGE()) << 8))
+        push(codes, alloc_sz & 65535)
+        push(codes, (alloc_sz >> 16) & 65535)
+    end
+    if push_rbp != 0
+        push(codes, 1 | (((5 << 4) | WIN64_UWOP_PUSH_NONVOL()) << 8))
+    end
+    return codes
+end
+
+fn srota_win64_xdata_unwind_info(prolog_bytes: i64, frame_alloc_bytes: i64, push_rbp: i64) -> list
+    // WHY: Generates valid 4-byte aligned Microsoft x64 UNWIND_INFO structure
+    // describing prolog stack frame allocation & RBP frame register setup.
+    codes = _win64_build_unwind_codes(prolog_bytes, frame_alloc_bytes, push_rbp)
+    code_cnt = len(codes)
+    frame_reg = 0
+    if push_rbp != 0
+        frame_reg = 5
+    end
+    out = list()
+    push(out, 1)
+    push(out, prolog_bytes & 255)
+    push(out, code_cnt & 255)
+    push(out, frame_reg & 15)
+
+    ci = 0
+    while ci < code_cnt
+        out = _win64_push_u16(out, codes[ci])
+        ci = ci + 1
+    end
+    if (code_cnt % 2) != 0
+        out = _win64_push_u16(out, 0)
+    end
+    return out
+end
+
+fn srota_win64_build_pdata_bytes(fn_begins: list, fn_ends: list, fn_prologs: list, fn_frames: list, xdata_base_rva: i64) -> list
+    pdata = list()
+    xdata_off = 0
+    n = len(fn_begins)
+    if len(fn_ends) < n
+        n = len(fn_ends)
+    end
+    i = 0
+    while i < n
+        prolog = 4
+        if i < len(fn_prologs)
+            prolog = fn_prologs[i]
+        end
+        frame_sz = 32
+        if i < len(fn_frames)
+            frame_sz = fn_frames[i]
+        end
+        ui_bytes = srota_win64_xdata_unwind_info(prolog, frame_sz, 1)
+        rf_bytes = srota_win64_pdata_entry(fn_begins[i], fn_ends[i], xdata_base_rva + xdata_off)
+        pdata = _win64_append_bytes(pdata, rf_bytes)
+        xdata_off = xdata_off + len(ui_bytes)
+        i = i + 1
+    end
+    return pdata
+end
+
+fn srota_win64_build_xdata_bytes(fn_begins: list, fn_ends: list, fn_prologs: list, fn_frames: list) -> list
+    xdata = list()
+    n = len(fn_begins)
+    if len(fn_ends) < n
+        n = len(fn_ends)
+    end
+    i = 0
+    while i < n
+        prolog = 4
+        if i < len(fn_prologs)
+            prolog = fn_prologs[i]
+        end
+        frame_sz = 32
+        if i < len(fn_frames)
+            frame_sz = fn_frames[i]
+        end
+        ui_bytes = srota_win64_xdata_unwind_info(prolog, frame_sz, 1)
+        xdata = _win64_append_bytes(xdata, ui_bytes)
+        i = i + 1
+    end
+    return xdata
+end
+
+fn srota_win64_build_pdata_xdata(fn_begins: list, fn_ends: list, fn_prologs: list, fn_frames: list, xdata_base_rva: i64) -> Win64SehSection
+    // WHY: Builds paired `.pdata` and `.xdata` section byte arrays covering
+    // any number of Win64 functions with exact 4-byte alignment in `.xdata`.
+    sec = Win64SehSection()
+    n = len(fn_begins)
+    if len(fn_ends) < n
+        n = len(fn_ends)
+    end
+    sec.wss_pdata_bytes = srota_win64_build_pdata_bytes(fn_begins, fn_ends, fn_prologs, fn_frames, xdata_base_rva)
+    sec.wss_xdata_bytes = srota_win64_build_xdata_bytes(fn_begins, fn_ends, fn_prologs, fn_frames)
+    sec.wss_fn_count = n
+    return sec
+end
+
+// ── 7. Multi-Page (>4KB) PE32+ `.reloc` Base Relocation Block Emitter ────────
+fn _win64_sort_rvas(arr: list) -> list
+    out = list()
+    n = len(arr)
+    i = 0
+    while i < n
+        v = arr[i]
+        push(out, v)
+        j = len(out) - 1
+        while j > 0 and out[j - 1] > v
+            list_set(out, j, out[j - 1])
+            j = j - 1
+        end
+        list_set(out, j, v)
+        i = i + 1
+    end
+    return out
+end
+
+fn _win64_collect_page_entries(sorted: list, start_idx: i64, page_rva: i64) -> list
+    entries = list()
+    n = len(sorted)
+    i = start_idx
+    last_off = -1
+    while i < n
+        r_i = sorted[i]
+        p_i = r_i - (r_i % 4096)
+        if p_i != page_rva
+            break
+        end
+        off = r_i % 4096
+        if off != last_off
+            // Type 10 (IMAGE_REL_BASED_DIR64) << 12 = 40960 (0xA000)
+            push(entries, 40960 + off)
+            last_off = off
+        end
+        i = i + 1
+    end
+    if (len(entries) % 2) != 0
+        push(entries, WIN64_REL_BASED_ABSOLUTE())
+    end
+    return entries
+end
+
+fn srota_win64_emit_reloc_blocks(fixup_rvas: list, fallback_page_rva: i64) -> list
+    // WHY: Emits multi-page (>4KB spanning) PE32+ IMAGE_BASE_RELOCATION blocks
+    // sorted ascending by 4KB VirtualAddress page, deduplicating entries per
+    // page and aligning every block to a 32-bit boundary for High-Entropy ASLR.
+    if len(fixup_rvas) == 0
+        empty_blk = list()
+        empty_blk = _win64_push_u32(empty_blk, fallback_page_rva)
+        empty_blk = _win64_push_u32(empty_blk, 12)
+        empty_blk = _win64_push_u16(empty_blk, 0)
+        empty_blk = _win64_push_u16(empty_blk, 0)
+        return empty_blk
+    end
+
+    sorted = _win64_sort_rvas(fixup_rvas)
+    out = list()
+    n = len(sorted)
+    i = 0
+    while i < n
+        cur_rva = sorted[i]
+        page_rva = cur_rva - (cur_rva % 4096)
+        entries = _win64_collect_page_entries(sorted, i, page_rva)
+        while i < n and (sorted[i] - (sorted[i] % 4096)) == page_rva
+            i = i + 1
+        end
+        blk_sz = 8 + (len(entries) * 2)
+        out = _win64_push_u32(out, page_rva)
+        out = _win64_push_u32(out, blk_sz)
+        ei = 0
+        ne = len(entries)
+        while ei < ne
+            out = _win64_push_u16(out, entries[ei])
+            ei = ei + 1
+        end
+    end
+    return out
+end

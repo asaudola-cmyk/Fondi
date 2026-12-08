@@ -1,0 +1,955 @@
+//==============================================================================
+// FONDI 0.0.01 SEMANTIC MERKLE GRAPH & .sutra/ STORE (sutra_graph.fd)
+// 100% Pure Fondi | Zero C | Zero Libc | Zero External Dependencies
+//==============================================================================
+// WHY: Replaces brittle textual caching with alpha-normalized Semantic Merkle
+//      Hashing and a persistent content-addressed `.sutra/` binary store.
+//      1. Comments, whitespace, and local/parameter alpha-renamings produce
+//         identical SHA-256 digests while preserving top-level signatures,
+//         types, literals, operators, and global symbols.
+//      2. Merkle DAG nodes fold sorted dependency digests into each node key so
+//         transitive semantic edits invalidate downstream artifacts reliably.
+//      3. `.sutra/` store validates magic "SUT1", key digest, and payload SHA-256
+//         before atomically restoring binaries via temp-file + SYS_rename.
+//==============================================================================
+
+import "utso/syscalls"
+
+//── 1. FIPS 180-4 SHA-256 Core (Self-Contained, Zero Dependencies) ────────────
+
+fn sutra_ror32 x n
+    v = x & 4294967295
+    if n <= 0 return v end
+    return ((v >> n) | (v << (32 - n))) & 4294967295
+end
+
+fn sutra_sha256_block h w src_obj off
+    i = 0
+    while i < 16
+        b0 = mem_byte_read(src_obj, off + i * 4) & 255
+        b1 = mem_byte_read(src_obj, off + i * 4 + 1) & 255
+        b2 = mem_byte_read(src_obj, off + i * 4 + 2) & 255
+        b3 = mem_byte_read(src_obj, off + i * 4 + 3) & 255
+        list_set(w, i, ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & 4294967295)
+        i = i + 1
+    end
+    while i < 64
+        w15 = get(w, i - 15)
+        w2  = get(w, i - 2)
+        s0 = sutra_ror32(w15, 7) ^ sutra_ror32(w15, 18) ^ (w15 >> 3)
+        s1 = sutra_ror32(w2, 17) ^ sutra_ror32(w2, 19) ^ (w2 >> 10)
+        list_set(w, i, (get(w, i - 16) + s0 + get(w, i - 7) + s1) & 4294967295)
+        i = i + 1
+    end
+
+    a = get(h, 0)
+    b = get(h, 1)
+    c = get(h, 2)
+    d = get(h, 3)
+    e = get(h, 4)
+    f = get(h, 5)
+    g = get(h, 6)
+    hv = get(h, 7)
+
+    ks = [
+        1116352408, 1899447441, 3049323471, 3921009573,  961987163, 1508970993, 2453635748, 2870763221,
+        3624381080,  310598401,  607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+        3835390401, 4022224774,  264347078,  604807628,  770255983, 1249150122, 1555081692, 1996064986,
+        2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711,  113926993,  338241895,
+         666307205,  773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+        2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909,  275423344,
+         430227734,  506948616,  659060556,  883997877,  958139571, 1322822218, 1537002063, 1747873779,
+        1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298
+    ]
+
+    r = 0
+    while r < 64
+        s1 = sutra_ror32(e, 6) ^ sutra_ror32(e, 11) ^ sutra_ror32(e, 25)
+        ch = (e & f) ^ ((e ^ 4294967295) & g)
+        temp1 = (hv + s1 + ch + get(ks, r) + get(w, r)) & 4294967295
+        s0 = sutra_ror32(a, 2) ^ sutra_ror32(a, 13) ^ sutra_ror32(a, 22)
+        maj = (a & b) ^ (a & c) ^ (b & c)
+        temp2 = (s0 + maj) & 4294967295
+        hv = g
+        g = f
+        f = e
+        e = (d + temp1) & 4294967295
+        d = c
+        c = b
+        b = a
+        a = (temp1 + temp2) & 4294967295
+        r = r + 1
+    end
+
+    list_set(h, 0, (get(h, 0) + a) & 4294967295)
+    list_set(h, 1, (get(h, 1) + b) & 4294967295)
+    list_set(h, 2, (get(h, 2) + c) & 4294967295)
+    list_set(h, 3, (get(h, 3) + d) & 4294967295)
+    list_set(h, 4, (get(h, 4) + e) & 4294967295)
+    list_set(h, 5, (get(h, 5) + f) & 4294967295)
+    list_set(h, 6, (get(h, 6) + g) & 4294967295)
+    list_set(h, 7, (get(h, 7) + hv) & 4294967295)
+    return 0
+end
+
+fn sutra_sha256_words_generic src_obj start_off byte_len
+    h = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]
+    w = list()
+    wi = 0
+    while wi < 64
+        push(w, 0)
+        wi = wi + 1
+    end
+
+    full_blocks = byte_len / 64
+    bi = 0
+    while bi < full_blocks
+        sutra_sha256_block(h, w, src_obj, start_off + bi * 64)
+        bi = bi + 1
+    end
+
+    tail_buf = buf_new(128)
+    tp = buf_ptr(tail_buf)
+    rem_off = start_off + full_blocks * 64
+    rem_len = byte_len - full_blocks * 64
+    ri = 0
+    while ri < rem_len
+        mem_byte_write(tp, ri, mem_byte_read(src_obj, rem_off + ri) & 255)
+        ri = ri + 1
+    end
+    mem_byte_write(tp, rem_len, 128)
+    pad_len = 64
+    if rem_len + 1 + 8 > 64
+        pad_len = 128
+    end
+    zi = rem_len + 1
+    while zi < pad_len - 8
+        mem_byte_write(tp, zi, 0)
+        zi = zi + 1
+    end
+    bit_len = byte_len * 8
+    bi_o = 0
+    sh_b = 56
+    while sh_b >= 0
+        mem_byte_write(tp, (pad_len - 8) + bi_o, (bit_len >> sh_b) & 255)
+        sh_b = sh_b - 8
+        bi_o = bi_o + 1
+    end
+    sutra_sha256_block(h, w, tp, 0)
+    if pad_len == 128
+        sutra_sha256_block(h, w, tp, 64)
+    end
+    buf_free(tail_buf)
+    return h
+end
+
+fn sutra_sha256_hex_generic src_obj start_off byte_len
+    h = sutra_sha256_words_generic(src_obj, start_off, byte_len)
+    hex_digits = "0123456789abcdef"
+    out_hb = buf_new(64)
+    hi = 0
+    while hi < 8
+        word = get(h, hi) & 4294967295
+        sh = 28
+        while sh >= 0
+            nib = (word >> sh) & 15
+            buf_write_byte(out_hb, mem_byte_read(hex_digits, nib))
+            sh = sh - 4
+        end
+        hi = hi + 1
+    end
+    res_hex = buf_to_str(out_hb)
+    buf_free(out_hb)
+    return res_hex
+end
+
+fn sutra_sha256_hex s
+    if s == 0 return "" end
+    return sutra_sha256_hex_generic(s, 0, len(s))
+end
+
+fn sutra_sha256_bytes s
+    out = list()
+    if s == 0 return out end
+    h = sutra_sha256_words_generic(s, 0, len(s))
+    hi = 0
+    while hi < 8
+        word = get(h, hi) & 4294967295
+        push(out, (word >> 24) & 255)
+        push(out, (word >> 16) & 255)
+        push(out, (word >> 8) & 255)
+        push(out, word & 255)
+        hi = hi + 1
+    end
+    return out
+end
+
+//── 2. Alpha-Normalized Lexer & Canonical Source Hasher ──────────────────────
+
+fn sutra_is_ws b
+    if b == 32 or b == 9 or b == 10 or b == 13
+        return 1
+    end
+    return 0
+end
+
+fn sutra_is_digit b
+    if b >= 48 and b <= 57
+        return 1
+    end
+    return 0
+end
+
+fn sutra_is_ident_start b
+    if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b >= 128
+        return 1
+    end
+    return 0
+end
+
+fn sutra_is_ident_cont b
+    if sutra_is_ident_start(b) == 1 or sutra_is_digit(b) == 1
+        return 1
+    end
+    return 0
+end
+
+fn sutra_build_reserved_set
+    kw = dict()
+    words = [
+        "fn", "struct", "enum", "global", "type", "table", "lattice", "bij",
+        "budget", "uses", "where", "if", "elif", "else", "while", "for", "in",
+        "return", "end", "and", "or", "not", "true", "false", "none", "break",
+        "continue", "match", "case", "import", "include", "say", "print",
+        "println", "alloc", "free", "malloc", "len", "push", "pop", "get",
+        "list", "list_set", "dict", "has_key", "del_key", "keys", "values",
+        "str", "str_sub", "char_at", "mem_read", "mem_write", "mem_byte_read",
+        "mem_byte_write", "buf_new", "buf_ptr", "buf_free", "buf_to_str",
+        "file_exists", "file_read", "file_write", "syscall", "exit", "move",
+        "zone", "manifold", "Handle", "RootCap", "i64", "i32", "u64", "u32",
+        "f64", "f32", "bool", "str", "string", "array", "map", "ptr", "void",
+        "any", "SecretI64", "SecretBytes", "self", "mut", "const", "dyn", "pub",
+        "কাজ", "গঠন", "যদি", "নাহলে", "যতক্ষণ", "জন্য", "ফেরত", "শেষ", "এবং", "অথবা"
+    ]
+    i = 0
+    while i < len(words)
+        kw[get(words, i)] = 1
+        i = i + 1
+    end
+    return kw
+end
+
+fn sutra_tokenize_strip src_text
+    // WHY: Strips comments and whitespace cleanly while preserving string literals,
+    // numeric literals, identifiers, and multi-character operators.
+    toks = list()
+    tkinds = list() // 1=ident, 2=num, 3=str, 4=op/punct
+    if src_text == 0 return [toks, tkinds] end
+    n = len(src_text)
+    i = 0
+    while i < n
+        b = mem_byte_read(src_text, i) & 255
+        if sutra_is_ws(b) == 1
+            i = i + 1
+            continue
+        end
+        // Line comment: // or @!
+        if b == 47 and i + 1 < n and (mem_byte_read(src_text, i + 1) & 255) == 47
+            i = i + 2
+            while i < n and (mem_byte_read(src_text, i) & 255) != 10
+                i = i + 1
+            end
+            continue
+        end
+        if b == 64 and i + 1 < n and (mem_byte_read(src_text, i + 1) & 255) == 33
+            i = i + 2
+            while i < n and (mem_byte_read(src_text, i) & 255) != 10
+                i = i + 1
+            end
+            continue
+        end
+        // Block comment: /* ... */
+        if b == 47 and i + 1 < n and (mem_byte_read(src_text, i + 1) & 255) == 42
+            i = i + 2
+            while i + 1 < n
+                if (mem_byte_read(src_text, i) & 255) == 42 and (mem_byte_read(src_text, i + 1) & 255) == 47
+                    i = i + 2
+                    break
+                end
+                i = i + 1
+            end
+            if i + 1 == n
+                i = n
+            end
+            continue
+        end
+        // String literal
+        if b == 34
+            st = i
+            i = i + 1
+            while i < n
+                cb = mem_byte_read(src_text, i) & 255
+                if cb == 92 and i + 1 < n
+                    i = i + 2
+                elif cb == 34
+                    i = i + 1
+                    break
+                else
+                    i = i + 1
+                end
+            end
+            push(toks, str_sub(src_text, st, i))
+            push(tkinds, 3)
+            continue
+        end
+        // Number literal
+        if sutra_is_digit(b) == 1
+            st = i
+            i = i + 1
+            while i < n
+                nb = mem_byte_read(src_text, i) & 255
+                if sutra_is_digit(nb) == 1 or (nb >= 65 and nb <= 70) or (nb >= 97 and nb <= 102) or nb == 120 or nb == 88 or nb == 95
+                    i = i + 1
+                elif nb == 46 and i + 1 < n and sutra_is_digit(mem_byte_read(src_text, i + 1) & 255) == 1
+                    i = i + 1
+                else
+                    break
+                end
+            end
+            push(toks, str_sub(src_text, st, i))
+            push(tkinds, 2)
+            continue
+        end
+        // Identifier or @decorator
+        if sutra_is_ident_start(b) == 1 or (b == 64 and i + 1 < n and sutra_is_ident_start(mem_byte_read(src_text, i + 1) & 255) == 1)
+            st = i
+            i = i + 1
+            while i < n and sutra_is_ident_cont(mem_byte_read(src_text, i) & 255) == 1
+                i = i + 1
+            end
+            push(toks, str_sub(src_text, st, i))
+            push(tkinds, 1)
+            continue
+        end
+        // 3-char operator <->
+        if b == 60 and i + 2 < n and (mem_byte_read(src_text, i + 1) & 255) == 45 and (mem_byte_read(src_text, i + 2) & 255) == 62
+            push(toks, "<->")
+            push(tkinds, 4)
+            i = i + 3
+            continue
+        end
+        // 2-char operators
+        if i + 1 < n
+            b2 = mem_byte_read(src_text, i + 1) & 255
+            op2 = ""
+            if (b == 61 and b2 == 61) op2 = "=="
+            elif (b == 33 and b2 == 61) op2 = "!="
+            elif (b == 60 and b2 == 61) op2 = "<="
+            elif (b == 62 and b2 == 61) op2 = ">="
+            elif (b == 45 and b2 == 62) op2 = "->"
+            elif (b == 61 and b2 == 62) op2 = "=>"
+            elif (b == 43 and b2 == 61) op2 = "+="
+            elif (b == 45 and b2 == 61) op2 = "-="
+            elif (b == 42 and b2 == 61) op2 = "*="
+            elif (b == 47 and b2 == 61) op2 = "/="
+            elif (b == 37 and b2 == 61) op2 = "%="
+            elif (b == 94 and b2 == 61) op2 = "^="
+            elif (b == 60 and b2 == 60) op2 = "<<"
+            elif (b == 62 and b2 == 62) op2 = ">>"
+            elif (b == 124 and b2 == 62) op2 = "|>"
+            elif (b == 38 and b2 == 38) op2 = "&&"
+            elif (b == 124 and b2 == 124) op2 = "||"
+            elif (b == 58 and b2 == 58) op2 = "::"
+            end
+            if len(op2) == 2
+                push(toks, op2)
+                push(tkinds, 4)
+                i = i + 2
+                continue
+            end
+        end
+        push(toks, str_sub(src_text, i, i + 1))
+        push(tkinds, 4)
+        i = i + 1
+    end
+    return [toks, tkinds]
+end
+
+fn sutra_is_assign_op tok
+    if tok == "=" or tok == "+=" or tok == "-=" or tok == "*=" or tok == "/=" or tok == "%=" or tok == "^="
+        return 1
+    end
+    return 0
+end
+
+fn sutra_alpha_normalize src_text
+    // WHY: Normalizes comments, whitespace, and local/parameter identifiers canonically
+    // (`_v0`, `_v1`, ...) inside function bodies while preserving top-level fn/struct/
+    // global names, struct fields, types, call targets, literals, and operators.
+    lex = sutra_tokenize_strip(src_text)
+    toks = get(lex, 0)
+    tkinds = get(lex, 1)
+    nt = len(toks)
+    if nt == 0 return "" end
+
+    reserved = sutra_build_reserved_set()
+    top_syms = dict()
+    // Pre-scan top-level symbol declarations so cross-call targets are never renamed
+    si = 0
+    while si + 1 < nt
+        st0 = get(toks, si)
+        if st0 == "fn" or st0 == "কাজ" or st0 == "struct" or st0 == "গঠন" or st0 == "enum" or st0 == "table" or st0 == "lattice" or st0 == "type" or st0 == "global"
+            st1 = get(toks, si + 1)
+            if get(tkinds, si + 1) == 1
+                top_syms[st1] = 1
+            end
+        end
+        si = si + 1
+    end
+
+    out_b = buf_new(len(src_text) + 64)
+    in_fn = 0
+    in_fn_params = 0
+    paren_params = 0
+    in_type_ann = 0
+    fn_depth = 0
+    brace_depth = 0
+    fn_uses_braces = 0
+    local_map = dict()
+    local_cnt = 0
+
+    ti = 0
+    while ti < nt
+        tok = get(toks, ti)
+        kind = get(tkinds, ti)
+        prev_tok = ""
+        if ti > 0 prev_tok = get(toks, ti - 1) end
+        next_tok = ""
+        if ti + 1 < nt next_tok = get(toks, ti + 1) end
+
+        emit_tok = tok
+
+        // Enter function header
+        if (tok == "fn" or tok == "কাজ") and ti + 1 < nt and get(tkinds, ti + 1) == 1
+            in_fn = 1
+            in_fn_params = 1
+            paren_params = 0
+            in_type_ann = 0
+            fn_depth = 0
+            brace_depth = 0
+            fn_uses_braces = 0
+            local_map = dict()
+            local_cnt = 0
+            buf_write_str(out_b, tok)
+            buf_write_byte(out_b, 32)
+            buf_write_str(out_b, next_tok)
+            ti = ti + 2
+            continue
+        end
+
+        if in_fn == 1
+            if in_fn_params == 1
+                if tok == "("
+                    paren_params = 1
+                    in_type_ann = 0
+                elif tok == ":"
+                    in_type_ann = 1
+                elif tok == ","
+                    in_type_ann = 0
+                elif tok == ")"
+                    in_fn_params = 2
+                    paren_params = 0
+                    in_type_ann = 0
+                elif tok == "{"
+                    in_fn_params = 0
+                    paren_params = 0
+                    in_type_ann = 0
+                    fn_uses_braces = 1
+                    brace_depth = 1
+                elif paren_params == 0 and (next_tok == "(" or next_tok == "." or next_tok == "[")
+                    // Bare body call/member/index on line after `fn name` ends param header
+                    in_fn_params = 0
+                    in_type_ann = 0
+                elif kind == 1 and in_type_ann == 0 and has_key(reserved, tok) == 0 and has_key(top_syms, tok) == 0
+                    if tok == "return" or tok == "if" or tok == "while" or tok == "for" or tok == "say" or sutra_is_assign_op(next_tok) == 1
+                        in_fn_params = 0
+                        in_type_ann = 0
+                    elif next_tok == ":" or next_tok == "," or next_tok == ")" or next_tok == "->" or prev_tok != "->"
+                        if has_key(local_map, tok) == 0
+                            local_map[tok] = "_v" + str(local_cnt)
+                            local_cnt = local_cnt + 1
+                        end
+                        emit_tok = local_map[tok]
+                    end
+                elif tok == "->" or tok == "uses" or tok == "budget"
+                    in_fn_params = 2
+                    in_type_ann = 1
+                end
+            elif in_fn_params == 2
+                // Consume optional `-> RetType` / `uses [...]` / `{` before body starts
+                if tok == "->" or tok == "uses" or tok == "budget"
+                    in_type_ann = 1
+                elif tok == "{"
+                    in_fn_params = 0
+                    in_type_ann = 0
+                    fn_uses_braces = 1
+                    brace_depth = 1
+                elif in_type_ann == 1
+                    if tok == "["
+                        // keep in_type_ann = 1 until ']'
+                    elif tok == "]"
+                        in_type_ann = 0
+                    elif prev_tok == "->"
+                        // Consumed return type token; body starts on next token
+                        in_type_ann = 0
+                        in_fn_params = 0
+                    end
+                else
+                    in_fn_params = 0
+                end
+            end
+
+            if in_fn_params == 0
+                // Track block nesting to know when function body ends
+                if tok == "{"
+                    if brace_depth == 0 and fn_depth == 0
+                        fn_uses_braces = 1
+                    end
+                    brace_depth = brace_depth + 1
+                elif tok == "}"
+                    brace_depth = brace_depth - 1
+                    if fn_uses_braces == 1 and brace_depth <= 0
+                        in_fn = 0
+                    end
+                elif tok == "if" or tok == "while" or tok == "for" or tok == "match" or tok == "zone" or tok == "try"
+                    fn_depth = fn_depth + 1
+                elif tok == "end" or tok == "শেষ"
+                    if fn_depth > 0
+                        fn_depth = fn_depth - 1
+                    else
+                        in_fn = 0
+                    end
+                end
+
+                // Preserve type annotations after `:` or `->`
+                if tok == ":" or tok == "->"
+                    in_type_ann = 1
+                elif in_type_ann == 1
+                    if tok == "=" or tok == "{" or tok == "return" or tok == "if" or tok == "while" or tok == "for" or tok == "say" or tok == "end" or tok == ";"
+                        in_type_ann = 0
+                    end
+                end
+
+                if in_type_ann == 0 and kind == 1
+                    is_member = 0
+                    if prev_tok == "." or prev_tok == "::"
+                        is_member = 1
+                    end
+                    is_call_target = 0
+                    if next_tok == "(" and has_key(local_map, tok) == 0
+                        is_call_target = 1
+                    end
+                    if is_member == 0 and is_call_target == 0 and has_key(reserved, tok) == 0 and has_key(top_syms, tok) == 0
+                        if has_key(local_map, tok) == 1
+                            emit_tok = local_map[tok]
+                        elif sutra_is_assign_op(next_tok) == 1 or prev_tok == "for" or prev_tok == "জন্য"
+                            local_map[tok] = "_v" + str(local_cnt)
+                            local_cnt = local_cnt + 1
+                            emit_tok = local_map[tok]
+                        end
+                    end
+                end
+            end
+        end
+
+        if ti > 0
+            buf_write_byte(out_b, 32)
+        end
+        buf_write_str(out_b, emit_tok)
+        ti = ti + 1
+    end
+
+    res = buf_to_str(out_b)
+    buf_free(out_b)
+    return res
+end
+
+fn sutra_alpha_normalize_and_hash src_text
+    norm = sutra_alpha_normalize(src_text)
+    return sutra_sha256_hex(norm)
+end
+
+//── 3. Semantic Merkle DAG Graph ──────────────────────────────────────────────
+
+struct SutraNode
+    sn_name
+    sn_body_hash
+    sn_deps
+    sn_merkle_hash
+
+struct SutraGraph
+    sg_nodes      // dict: name -> SutraNode
+    sg_order      // list of node names
+
+fn sutra_graph_new
+    g = SutraGraph()
+    g.sg_nodes = dict()
+    g.sg_order = list()
+    return g
+end
+
+fn sutra_sort_strs lst
+    n = len(lst)
+    i = 1
+    while i < n
+        key = get(lst, i)
+        j = i - 1
+        while j >= 0 and get(lst, j) > key
+            list_set(lst, j + 1, get(lst, j))
+            j = j - 1
+        end
+        list_set(lst, j + 1, key)
+        i = i + 1
+    end
+    return 0
+end
+
+fn sutra_graph_add_node g name src_text deps_list
+    if g == 0 return "" end
+    body_h = sutra_alpha_normalize_and_hash(src_text)
+    deps_copy = list()
+    if deps_list != 0
+        di = 0
+        while di < len(deps_list)
+            push(deps_copy, get(deps_list, di))
+            di = di + 1
+        end
+    end
+    sutra_sort_strs(deps_copy)
+
+    nd = SutraNode()
+    nd.sn_name = name
+    nd.sn_body_hash = body_h
+    nd.sn_deps = deps_copy
+    nd.sn_merkle_hash = body_h
+    if has_key(g.sg_nodes, name) == 0
+        push(g.sg_order, name)
+    end
+    g.sg_nodes[name] = nd
+    return sutra_graph_recompute_hash(g, name, dict())
+end
+
+fn sutra_graph_recompute_hash g name visiting
+    if g == 0 or has_key(g.sg_nodes, name) == 0
+        return ""
+    end
+    nd = g.sg_nodes[name]
+    if has_key(visiting, name) == 1
+        return nd.sn_body_hash
+    end
+    visiting[name] = 1
+    acc = "SUTRA|" + name + "|" + nd.sn_body_hash
+    di = 0
+    while di < len(nd.sn_deps)
+        dep = get(nd.sn_deps, di)
+        dh = sutra_graph_recompute_hash(g, dep, visiting)
+        acc = acc + "|" + dep + ":" + dh
+        di = di + 1
+    end
+    del_key(visiting, name)
+    mh = sutra_sha256_hex(acc)
+    nd.sn_merkle_hash = mh
+    return mh
+end
+
+fn sutra_graph_node_hash g name
+    if g == 0 or has_key(g.sg_nodes, name) == 0
+        return ""
+    end
+    return sutra_graph_recompute_hash(g, name, dict())
+end
+
+//── 4. Persistent .sutra/ Binary Store ────────────────────────────────────────
+
+fn sutra_is_valid_hex64 key_hex
+    if key_hex == 0 or len(key_hex) != 64
+        return 0
+    end
+    i = 0
+    while i < 64
+        b = mem_byte_read(key_hex, i) & 255
+        ok = 0
+        if b >= 48 and b <= 57 ok = 1
+        elif b >= 97 and b <= 102 ok = 1
+        elif b >= 65 and b <= 70 ok = 1
+        end
+        if ok == 0 return 0 end
+        i = i + 1
+    end
+    return 1
+end
+
+fn sutra_ensure_dir dir_path
+    if dir_path == 0 or len(dir_path) == 0 return 0 end
+    n = len(dir_path)
+    i = 1
+    while i <= n
+        if i == n or (mem_byte_read(dir_path, i) & 255) == 47
+            sub_d = str_sub(dir_path, 0, i)
+            if len(sub_d) > 0
+                sys_mkdir(sub_d, 493)
+            end
+        end
+        i = i + 1
+    end
+    return 1
+end
+
+fn sutra_write_fd_all fd raw_ptr byte_len
+    written = 0
+    while written < byte_len
+        w = sys_write(fd, raw_ptr + written, byte_len - written)
+        if w <= 0
+            return 0 - 1
+        end
+        written = written + w
+    end
+    return written
+end
+
+fn sutra_read_fd_buf fd total_bytes
+    b = buf_new(total_bytes + 1)
+    p = buf_ptr(b)
+    got = 0
+    while got < total_bytes
+        r = sys_read(fd, p + got, total_bytes - got)
+        if r <= 0
+            buf_free(b)
+            return 0
+        end
+        got = got + r
+    end
+    return b
+end
+
+fn sutra_write_ptr_atomic tmp_path final_path raw_ptr byte_len mode_bits
+    fd = sys_open(tmp_path, 577, mode_bits) // O_WRONLY|O_CREAT|O_TRUNC
+    if fd < 0 return 0 end
+    ok = 1
+    if byte_len > 0
+        rc = sutra_write_fd_all(fd, raw_ptr, byte_len)
+        if rc < 0 ok = 0 end
+    end
+    sys_close(fd)
+    if ok == 0
+        sys_unlink(tmp_path)
+        return 0
+    end
+    sys_chmod(tmp_path, mode_bits)
+    ren = sys_rename(tmp_path, final_path)
+    if ren < 0
+        sys_unlink(tmp_path)
+        return 0
+    end
+    return 1
+end
+
+fn sutra_store_init dir
+    if dir == 0 or len(dir) == 0 return 0 end
+    sutra_ensure_dir(dir)
+    sutra_ensure_dir(dir + "/blobs")
+    sutra_ensure_dir(dir + "/meta")
+    return 1
+end
+
+fn sutra_entry_path dir key_hex
+    if sutra_is_valid_hex64(key_hex) == 0
+        return ""
+    end
+    p2 = str_sub(key_hex, 0, 2)
+    return dir + "/blobs/" + p2 + "/" + key_hex + ".sutra"
+end
+
+fn sutra_store_lookup dir key_hex out_path
+    // WHY: Validates magic "SUT1", 64-byte key, exact container size, and payload
+    // SHA-256 before atomically restoring the cached artifact to `out_path`.
+    epath = sutra_entry_path(dir, key_hex)
+    if len(epath) == 0 or file_exists(epath) == 0
+        return 0
+    end
+    fd = sys_open(epath, 0, 0)
+    if fd < 0 return 0 end
+    f_sz = sys_lseek(fd, 0, 2)
+    sys_lseek(fd, 0, 0)
+    if f_sz < 148
+        sys_close(fd)
+        return 0
+    end
+    c_buf = sutra_read_fd_buf(fd, f_sz)
+    sys_close(fd)
+    if c_buf == 0 return 0 end
+    cp = buf_ptr(c_buf)
+
+    // Check magic "SUT1" (83, 85, 84, 49)
+    if mem_byte_read(cp, 0) != 83 or mem_byte_read(cp, 1) != 85 or mem_byte_read(cp, 2) != 84 or mem_byte_read(cp, 3) != 49
+        buf_free(c_buf)
+        return 0
+    end
+    ki = 0
+    while ki < 64
+        if (mem_byte_read(cp, 4 + ki) & 255) != (mem_byte_read(key_hex, ki) & 255)
+            buf_free(c_buf)
+            return 0
+        end
+        ki = ki + 1
+    end
+
+    plen = mem_read(cp, 68)
+    mlen = mem_read(cp, 76)
+    if plen < 0 or mlen < 0 or (148 + mlen + plen) != f_sz
+        buf_free(c_buf)
+        return 0
+    end
+
+    pay_off = 148 + mlen
+    actual_hex = sutra_sha256_hex_generic(cp, pay_off, plen)
+    pi = 0
+    while pi < 64
+        if (mem_byte_read(cp, 84 + pi) & 255) != (mem_byte_read(actual_hex, pi) & 255)
+            buf_free(c_buf)
+            return 0
+        end
+        pi = pi + 1
+    end
+
+    pid = sys_getpid()
+    tmp_out = out_path + ".sutra_tmp." + str(pid)
+    ok = sutra_write_ptr_atomic(tmp_out, out_path, cp + pay_off, plen, 493)
+    buf_free(c_buf)
+    if ok == 1
+        return 1
+    end
+    return 0
+end
+
+fn sutra_store_read_meta dir key_hex
+    epath = sutra_entry_path(dir, key_hex)
+    if len(epath) == 0 or file_exists(epath) == 0
+        return ""
+    end
+    fd = sys_open(epath, 0, 0)
+    if fd < 0 return "" end
+    f_sz = sys_lseek(fd, 0, 2)
+    sys_lseek(fd, 0, 0)
+    if f_sz < 148
+        sys_close(fd)
+        return ""
+    end
+    c_buf = sutra_read_fd_buf(fd, f_sz)
+    sys_close(fd)
+    if c_buf == 0 return "" end
+    cp = buf_ptr(c_buf)
+    if mem_byte_read(cp, 0) != 83 or mem_byte_read(cp, 1) != 85 or mem_byte_read(cp, 2) != 84 or mem_byte_read(cp, 3) != 49
+        buf_free(c_buf)
+        return ""
+    end
+    mlen = mem_read(cp, 76)
+    if mlen <= 0 or 148 + mlen > f_sz
+        buf_free(c_buf)
+        return ""
+    end
+    mb = buf_new(mlen + 1)
+    mi = 0
+    while mi < mlen
+        buf_write_byte(mb, mem_byte_read(cp, 148 + mi) & 255)
+        mi = mi + 1
+    end
+    mstr = buf_to_str(mb)
+    buf_free(mb)
+    buf_free(c_buf)
+    return mstr
+end
+
+fn sutra_store_commit dir key_hex bin_path meta_str
+    if sutra_is_valid_hex64(key_hex) == 0 or file_exists(bin_path) == 0
+        return 0
+    end
+    sutra_store_init(dir)
+    p2 = str_sub(key_hex, 0, 2)
+    bdir = dir + "/blobs/" + p2
+    sutra_ensure_dir(bdir)
+    epath = bdir + "/" + key_hex + ".sutra"
+
+    fd = sys_open(bin_path, 0, 0)
+    if fd < 0 return 0 end
+    plen = sys_lseek(fd, 0, 2)
+    sys_lseek(fd, 0, 0)
+    if plen < 0
+        sys_close(fd)
+        return 0
+    end
+    pay_buf = 0
+    pp = 0
+    if plen > 0
+        pay_buf = sutra_read_fd_buf(fd, plen)
+        sys_close(fd)
+        if pay_buf == 0 return 0 end
+        pp = buf_ptr(pay_buf)
+    else
+        sys_close(fd)
+        pay_buf = buf_new(1)
+        pp = buf_ptr(pay_buf)
+    end
+
+    pay_hex = sutra_sha256_hex_generic(pp, 0, plen)
+    if len(pay_hex) != 64
+        buf_free(pay_buf)
+        return 0
+    end
+
+    mlen = 0
+    if meta_str != 0 mlen = len(meta_str) end
+    total_sz = 148 + mlen + plen
+    c_buf = buf_new(total_sz)
+    cp = buf_ptr(c_buf)
+
+    // Header: SUT1 (4) + key_hex (64) + plen (8) + mlen (8) + pay_hex (64) = 148B
+    mem_byte_write(cp, 0, 83)
+    mem_byte_write(cp, 1, 85)
+    mem_byte_write(cp, 2, 84)
+    mem_byte_write(cp, 3, 49)
+    ki = 0
+    while ki < 64
+        mem_byte_write(cp, 4 + ki, mem_byte_read(key_hex, ki) & 255)
+        ki = ki + 1
+    end
+    mem_write(cp, 68, plen)
+    mem_write(cp, 76, mlen)
+    pi = 0
+    while pi < 64
+        mem_byte_write(cp, 84 + pi, mem_byte_read(pay_hex, pi) & 255)
+        pi = pi + 1
+    end
+    mi = 0
+    while mi < mlen
+        mem_byte_write(cp, 148 + mi, mem_byte_read(meta_str, mi) & 255)
+        mi = mi + 1
+    end
+    pay_off = 148 + mlen
+    oi = 0
+    while oi + 8 <= plen
+        mem_write(cp + pay_off, oi, mem_read(pp, oi))
+        oi = oi + 8
+    end
+    while oi < plen
+        mem_byte_write(cp + pay_off, oi, mem_byte_read(pp, oi))
+        oi = oi + 1
+    end
+    buf_free(pay_buf)
+
+    pid = sys_getpid()
+    tmp_c = epath + ".tmp." + str(pid)
+    ok = sutra_write_ptr_atomic(tmp_c, epath, cp, total_sz, 420)
+    buf_free(c_buf)
+    return ok
+end

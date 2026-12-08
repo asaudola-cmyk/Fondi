@@ -9,22 +9,23 @@
 include "utso/io"
 include "utso/memory"
 include "utso/string"
+include "utso/syscalls"
 
 fn bench_now_ns ts_buf
-    rc = syscall(228, 1, ts_buf, 0, 0, 0, 0)
+    rc = sys_clock_gettime(1, ts_buf)
     if rc < 0 return 0
     return mem_read(ts_buf, 0) * 1000000000 + mem_read(ts_buf, 8)
 
 fn bench_file_size path
-    fd = syscall(2, path, 0, 0, 0, 0, 0)
+    fd = sys_open(path, 0, 0)
     if fd < 0 return 0
-    sz = syscall(8, fd, 0, 2, 0, 0, 0)
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    sz = sys_lseek(fd, 0, 2)
+    sys_close(fd)
     if sz < 0 return 0
     return sz
 
 fn bench_spawn cmd a1 a2 a3 a4
-    argv = syscall(9, 0, 80, 3, 34, -1, 0)
+    argv = sys_mmap(0, 80, 3, 34, -1, 0)
     mem_word_write(argv, 0, cmd)
     idx = 1
     if len(a1) > 0
@@ -41,32 +42,34 @@ fn bench_spawn cmd a1 a2 a3 a4
         idx = idx + 1
     mem_word_write(argv, idx * 8, 0)
 
-    env = syscall(9, 0, 32, 3, 34, -1, 0)
+    env = sys_mmap(0, 32, 3, 34, -1, 0)
     path_env = "PATH=/usr/local/bin:/usr/bin:/bin"
     mem_word_write(env, 0, path_env)
     mem_word_write(env, 8, 0)
 
-    st = syscall(9, 0, 8, 3, 34, -1, 0)
+    st = sys_mmap(0, 8, 3, 34, -1, 0)
     mem_word_write(st, 0, 0)
 
-    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    pid = sys_fork()
     if pid == 0
-        nfd = syscall(2, "/dev/null", 2, 0, 0, 0, 0)
+        nfd = sys_open("/dev/null", 2, 0)
         if nfd >= 0
-            syscall(33, nfd, 1, 0, 0, 0, 0)
-            syscall(33, nfd, 2, 0, 0, 0, 0)
-            syscall(3, nfd, 0, 0, 0, 0, 0)
-        syscall(59, cmd, argv, env, 0, 0, 0)
-        syscall(60, 127, 0, 0, 0, 0, 0)
+            sys_dup2(nfd, 1)
+            sys_dup2(nfd, 2)
+            sys_close(nfd)
+        end
+        sys_execve(cmd, argv, env)
+        sys_exit(127)
+    end
 
-    syscall(61, pid, st, 0, 0, 0, 0)
+    sys_wait4(pid, st, 0, 0)
     raw = mem_word_read(st, 0)
     code = (raw / 256) % 256
     if (raw & 127) != 0 code = 128 + (raw & 127)
 
-    syscall(11, argv, 80, 0, 0, 0, 0)
-    syscall(11, env, 32, 0, 0, 0, 0)
-    syscall(11, st, 8, 0, 0, 0, 0)
+    sys_munmap(argv, 80)
+    sys_munmap(env, 32)
+    sys_munmap(st, 8)
     return code
 
 fn bench_measure_bin ts_buf bin_path runs
@@ -94,15 +97,15 @@ fn bench_fmt_ms ns
     return str(ms_int) + "." + fstr
 
 fn bench_write_file path content
-    fd = syscall(2, path, 577, 420, 0, 0, 0)
+    fd = sys_open(path, 577, 420)
     if fd < 0 return 0
     n = len(content)
     written = 0
     while written < n
-        w = syscall(1, fd, content + written, n - written, 0, 0, 0)
+        w = sys_write(fd, content + written, n - written)
         if w <= 0 break
         written = written + w
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    sys_close(fd)
     return 1
 
 fn main
@@ -111,7 +114,7 @@ fn main
     say "║   Zero Python | On-the-Fly Native Compilation | CLOCK_MONOTONIC Timing    ║"
     say "╚═════════════════════════════════════════════════════════════════════════════╝"
 
-    ts_buf = syscall(9, 0, 64, 3, 34, -1, 0)
+    ts_buf = sys_mmap(0, 64, 3, 34, -1, 0)
     runs = 3
     json = "{\n  \"engine\": \"pure-fondi-native-benchmark\",\n  \"suites\": [\n"
 
@@ -131,7 +134,7 @@ fn main
         c_loop_sz = bench_file_size("/tmp/fondi_live_loop_c") / 1024
         say "   C (GCC -O3 live compile)  : " + bench_fmt_ms(c_loop_ns) + " ms | Binary: " + str(c_loop_sz) + " KB"
         json = json + ",\n    {\"suite\":\"loop_10m\",\"lang\":\"C GCC -O3\",\"best_ms\":" + bench_fmt_ms(c_loop_ns) + ",\"bin_kb\":" + str(c_loop_sz) + "}"
-        syscall(87, "/tmp/fondi_live_loop_c", 0, 0, 0, 0, 0)
+        sys_unlink("/tmp/fondi_live_loop_c")
 
     // ── Suite 2: 1,000,000 Row Stambha ColumnStore Scan ────────────────────────
     say "\n▶ [SUITE 2] 1,000,000 Row ColumnStore Analytical Scan (total += i % 100)"
@@ -148,7 +151,7 @@ fn main
         c_cs_sz = bench_file_size("/tmp/fondi_live_cs_c") / 1024
         say "   C (GCC -O3 live compile)    : " + bench_fmt_ms(c_cs_ns) + " ms | Binary: " + str(c_cs_sz) + " KB"
         json = json + ",\n    {\"suite\":\"columnstore_1m\",\"lang\":\"C GCC -O3\",\"best_ms\":" + bench_fmt_ms(c_cs_ns) + ",\"bin_kb\":" + str(c_cs_sz) + "}"
-        syscall(87, "/tmp/fondi_live_cs_c", 0, 0, 0, 0, 0)
+        sys_unlink("/tmp/fondi_live_cs_c")
 
     // ── Suite 3: Kshetra Zero-GC Zone vs Dynamic Heap Allocation ──────────────
     say "\n▶ [SUITE 3] Kshetra Region (Zone) vs Dynamic Heap Allocation (100k ops)"
@@ -160,14 +163,14 @@ fn main
         zone_ns = bench_measure_bin(ts_buf, "/tmp/fondi_live_zone", runs)
         say "   Fondi Kshetra (#![no_gc] zone): " + bench_fmt_ms(zone_ns) + " ms"
         json = json + ",\n    {\"suite\":\"kshetra_100k\",\"lang\":\"Fondi Zone\",\"best_ms\":" + bench_fmt_ms(zone_ns) + "}"
-        syscall(87, "/tmp/fondi_live_zone", 0, 0, 0, 0, 0)
+        sys_unlink("/tmp/fondi_live_zone")
     if bench_spawn("bin/fondic", "/tmp/fondi_live_heap.fd", "-O2", "-o", "/tmp/fondi_live_heap") == 0
         heap_ns = bench_measure_bin(ts_buf, "/tmp/fondi_live_heap", runs)
         say "   Fondi Heap (alloc + free)     : " + bench_fmt_ms(heap_ns) + " ms"
         json = json + ",\n    {\"suite\":\"kshetra_100k\",\"lang\":\"Fondi Heap\",\"best_ms\":" + bench_fmt_ms(heap_ns) + "}"
-        syscall(87, "/tmp/fondi_live_heap", 0, 0, 0, 0, 0)
-    syscall(87, "/tmp/fondi_live_zone.fd", 0, 0, 0, 0, 0)
-    syscall(87, "/tmp/fondi_live_heap.fd", 0, 0, 0, 0, 0)
+        sys_unlink("/tmp/fondi_live_heap")
+    sys_unlink("/tmp/fondi_live_zone.fd")
+    sys_unlink("/tmp/fondi_live_heap.fd")
 
     // ── Suite 4: Stambha 64B SoA Auto-SIMD Table + Pravaha Chase-Lev Pool ─────
     say "\n▶ [SUITE 4] Stambha 64B SoA Table Reduction & Pravaha Work-Stealing Pool"
@@ -179,18 +182,18 @@ fn main
         st_ns = bench_measure_bin(ts_buf, "/tmp/fondi_live_stambha", runs)
         say "   Fondi Stambha (64B SoA -O2)  : " + bench_fmt_ms(st_ns) + " ms"
         json = json + ",\n    {\"suite\":\"stambha_soa\",\"lang\":\"Fondi Stambha\",\"best_ms\":" + bench_fmt_ms(st_ns) + "}"
-        syscall(87, "/tmp/fondi_live_stambha", 0, 0, 0, 0, 0)
+        sys_unlink("/tmp/fondi_live_stambha")
     if bench_spawn("bin/fondic", "/tmp/fondi_live_pravaha.fd", "-O2", "-o", "/tmp/fondi_live_pravaha") == 0
         pr_ns = bench_measure_bin(ts_buf, "/tmp/fondi_live_pravaha", runs)
         say "   Fondi Pravaha (Chase-Lev Pool): " + bench_fmt_ms(pr_ns) + " ms"
         json = json + ",\n    {\"suite\":\"pravaha_pool\",\"lang\":\"Fondi Pravaha\",\"best_ms\":" + bench_fmt_ms(pr_ns) + "}"
-        syscall(87, "/tmp/fondi_live_pravaha", 0, 0, 0, 0, 0)
-    syscall(87, "/tmp/fondi_live_stambha.fd", 0, 0, 0, 0, 0)
-    syscall(87, "/tmp/fondi_live_pravaha.fd", 0, 0, 0, 0, 0)
+        sys_unlink("/tmp/fondi_live_pravaha")
+    sys_unlink("/tmp/fondi_live_stambha.fd")
+    sys_unlink("/tmp/fondi_live_pravaha.fd")
 
-    syscall(87, "/tmp/fondi_live_loop", 0, 0, 0, 0, 0)
-    syscall(87, "/tmp/fondi_live_cs", 0, 0, 0, 0, 0)
-    syscall(11, ts_buf, 64, 0, 0, 0, 0)
+    sys_unlink("/tmp/fondi_live_loop")
+    sys_unlink("/tmp/fondi_live_cs")
+    sys_munmap(ts_buf, 64)
 
     json = json + "\n  ]\n}\n"
     bench_write_file("benchmarks/LIVE_CROSS_LANGUAGE_RESULTS.json", json)
