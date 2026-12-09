@@ -819,7 +819,9 @@ fn kavach_verify_capabilities_ex ast_decls utso_ranges is_fd_strict no_ambient a
     if d != 0 and (d.kind == "FnDef" or d.kind == "Function" or d.kind == "কাজ") and d.name != ""
       if d.op == "has_uses" or d.op == "extern"
         fn_caps_map[d.name] = d.elements
-        fn_enforced_map[d.name] = 1
+        if kavach_node_in_utso(d, utso_ranges) == 0
+          fn_enforced_map[d.name] = 1
+        end
       elif (is_fd_strict == 1 or strict_no_amb == 1) and kavach_node_in_utso(d, utso_ranges) == 0
         if d.name == "main" or d.name == "মূল"
           has_root_cap_param = 0

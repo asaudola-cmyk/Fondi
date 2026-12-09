@@ -199,7 +199,7 @@ jobs:
           @('fn main() -> i64 uses [Io]', '    say "CI: Live Windows fondic.exe Self-Compile OK"', '    return 0', 'end') | Set-Content -Path win_self.fd
           ./artifacts/fondic.exe win_self.fd --target windows -o win_self.exe
           ./win_self.exe
-          @('@bss G_BIG_WIN_BSS 16384', 'fn silicon_win_bss() -> i64', '    mem_word_write(G_BIG_WIN_BSS, 16000, 123456)', '    return mem_word_read(G_BIG_WIN_BSS, 16000)', 'end', 'fn main() -> i64 uses [Io]', '    v = silicon_win_bss()', '    if v != 123456 return 1 end', '    say "CI: Win64 >4KB RW reloc & .pdata OK"', '    return 0', 'end') | Set-Content -Path win_bss.fd
+          @('@bss G_BIG_WIN_BSS 16384', 'fn silicon_win_bss() -> i64 uses [Silicon]', '    mem_word_write(G_BIG_WIN_BSS, 16000, 123456)', '    return mem_word_read(G_BIG_WIN_BSS, 16000)', 'end', 'fn main() -> i64 uses [Io, Silicon]', '    v = silicon_win_bss()', '    if v != 123456 return 1 end', '    say "CI: Win64 >4KB RW reloc & .pdata OK"', '    return 0', 'end') | Set-Content -Path win_bss.fd
           ./artifacts/fondic.exe win_bss.fd --target windows -o win_bss.exe
           ./win_bss.exe
           Remove-Item -Force -ErrorAction SilentlyContinue ci_win_tmp.txt, win_self.fd, win_self.exe, win_bss.fd, win_bss.exe, win_cross_multi.exe

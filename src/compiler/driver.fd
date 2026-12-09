@@ -1773,17 +1773,17 @@ fn compiler_driver_is_authentic_utso file_path fondi_root
     end
     root_norm = compiler_driver_strip_trailing_slash(fondi_root)
     if len(root_norm) > 0 and root_norm != "."
-        if compiler_driver_starts_with(p, root_norm + "/utso/") == 1 or compiler_driver_starts_with(p, root_norm + "/library/") == 1
+        if compiler_driver_starts_with(p, root_norm + "/utso/") == 1 or compiler_driver_starts_with(p, root_norm + "/library/") == 1 or compiler_driver_starts_with(p, root_norm + "/src/srota/") == 1
             return 1
         end
-        if (compiler_driver_starts_with(p, "utso/") == 1 or compiler_driver_starts_with(p, "library/") == 1) and compiler_driver_is_fondi_dir(".") == 1
+        if (compiler_driver_starts_with(p, "utso/") == 1 or compiler_driver_starts_with(p, "library/") == 1 or compiler_driver_starts_with(p, "src/srota/") == 1) and compiler_driver_is_fondi_dir(".") == 1
             if compiler_driver_streq(compiler_driver_get_cwd(), root_norm) == 1
                 return 1
             end
         end
         return 0
     end
-    if (compiler_driver_starts_with(p, "utso/") == 1 or compiler_driver_starts_with(p, "library/") == 1) and compiler_driver_is_fondi_dir(".") == 1
+    if (compiler_driver_starts_with(p, "utso/") == 1 or compiler_driver_starts_with(p, "library/") == 1 or compiler_driver_starts_with(p, "src/srota/") == 1) and compiler_driver_is_fondi_dir(".") == 1
         return 1
     end
     return 0
