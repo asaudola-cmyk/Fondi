@@ -251,21 +251,68 @@ fn x86_synth_emit_arena_helpers s
     tr_rel.cr_target_name = "_fondi_arena_reset_global"
     push(s.synth_call_relocs, tr_rel)
 
-    // 5e. _fondi_tls_zone_alloc(sz=%rdi) -> 0-lock per-thread bump allocation
+    // 5e. _fondi_kshetra_get_or_init_zone() -> dedicated 64B ST slot ([r14+504]) or MT ThreadSlot*
+    //     Lazy 4 MiB SYS_mmap in BOTH single-threaded and multithreaded modes with ZERO locks.
+    kz_off = s.synth_code.len()
+    x86_synth_register_helper_fn(s, "_fondi_kshetra_get_or_init_zone", kz_off)
+    x86_synth_emit_bytes(s, [85, 72, 137, 229, 83, 65, 86])
+    x86_synth_emit_call_helper(s, "_fondi_slab_buckets_ptr")
+    x86_synth_emit_bytes(s, [73, 137, 198, 65, 131, 190, 192, 1, 0, 0, 0, 15, 142])
+    p_ks_st = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [65, 94, 91, 93, 233])
+    p_ks_mt = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    ks_rel = X86CallReloc()
+    ks_rel.cr_patch_offset = p_ks_mt
+    ks_rel.cr_call_site_end = p_ks_mt + 4
+    ks_rel.cr_target_name = "_fondi_tls_get_or_init_zone"
+    push(s.synth_call_relocs, ks_rel)
+    ks_st = s.synth_code.len()
+    x86_synth_patch_u32(s, p_ks_st, ks_st - (p_ks_st + 4))
+    x86_synth_emit_bytes(s, [73, 141, 158, 248, 1, 0, 0, 72, 199, 3, 1, 0, 0, 0, 72, 139, 67, 32, 72, 133, 192, 15, 133])
+    p_ks_ok = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [49, 255, 190, 0, 0, 64, 0, 186, 3, 0, 0, 0, 65, 186, 34, 0, 0, 0, 73, 199, 192, 255, 255, 255, 255, 69, 49, 201, 184, 9, 0, 0, 0, 15, 5, 72, 61, 0, 240, 255, 255, 15, 135])
+    p_ks_z1 = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [72, 133, 192, 15, 132])
+    p_ks_z2 = s.synth_code.len()
+    x86_synth_emit_u32(s, 0)
+    x86_synth_emit_bytes(s, [72, 137, 67, 32, 72, 137, 67, 40, 72, 141, 144, 0, 0, 64, 0, 72, 137, 83, 48, 72, 199, 67, 56, 0, 0, 0, 0])
+    ks_ok = s.synth_code.len()
+    x86_synth_patch_u32(s, p_ks_ok, ks_ok - (p_ks_ok + 4))
+    x86_synth_emit_bytes(s, [72, 137, 216, 65, 94, 91, 93, 195])
+    ks_zero = s.synth_code.len()
+    x86_synth_patch_u32(s, p_ks_z1, ks_zero - (p_ks_z1 + 4))
+    x86_synth_patch_u32(s, p_ks_z2, ks_zero - (p_ks_z2 + 4))
+    x86_synth_emit_bytes(s, [49, 192, 65, 94, 91, 93, 195])
+
+    // 5f. _fondi_tls_zone_alloc(sz=%rdi) -> 0-lock per-thread bump allocation with 32B Kshetra header ([p-24]=KSHETRA_MAGIC^p)
     tz_alloc_off = s.synth_code.len()
     x86_synth_register_helper_fn(s, "_fondi_tls_zone_alloc", tz_alloc_off)
     x86_synth_register_helper_fn(s, "tls_zone_alloc", tz_alloc_off)
     x86_synth_register_helper_fn(s, "kshetra_alloc", tz_alloc_off)
     x86_synth_register_helper_fn(s, "ক্ষেত্র_বরাদ্দ", tz_alloc_off)
     x86_synth_emit_bytes(s, [85, 72, 137, 229, 72, 131, 255, 16, 125, 7, 72, 199, 199, 16, 0, 0, 0, 72, 131, 199, 15, 72, 131, 231, 240, 87, 72, 131, 236, 8])
-    x86_synth_emit_call_helper(s, "_fondi_tls_get_or_init_zone")
+    x86_synth_emit_call_helper(s, "_fondi_kshetra_get_or_init_zone")
     x86_synth_emit_bytes(s, [72, 131, 196, 8, 95, 72, 133, 192, 15, 132])
     p_ta_fb1 = s.synth_code.len()
     x86_synth_emit_u32(s, 0)
-    x86_synth_emit_bytes(s, [72, 139, 72, 40, 72, 141, 20, 57, 72, 59, 80, 48, 15, 135])
+    x86_synth_emit_bytes(s, [72, 139, 72, 40, 72, 141, 84, 57, 32, 72, 59, 80, 48, 15, 135])
     p_ta_fb2 = s.synth_code.len()
     x86_synth_emit_u32(s, 0)
-    x86_synth_emit_bytes(s, [72, 137, 80, 40, 72, 137, 200, 93, 195])
+    x86_synth_emit_bytes(s, [
+        72, 137, 80, 40,
+        72, 141, 65, 32,
+        72, 199, 64, 224, 0, 0, 0, 0,
+        72, 185, 165, 90, 90, 165, 49, 67, 71, 76,
+        72, 49, 193,
+        72, 137, 72, 232,
+        72, 199, 64, 240, 0, 0, 0, 0,
+        72, 137, 120, 248,
+        93, 195
+    ])
     ta_fb = s.synth_code.len()
     x86_synth_patch_u32(s, p_ta_fb1, ta_fb - (p_ta_fb1 + 4))
     x86_synth_patch_u32(s, p_ta_fb2, ta_fb - (p_ta_fb2 + 4))

@@ -82,7 +82,7 @@ fn main
     src_lp = base + ".fd"
     log_p = base + ".log"
 
-    parity_src = "fn main\n  v = [10, 20, 30, 40]\n  list_set(v, 1, 55)\n  n = len(v)\n  s = get(v, 0) + get(v, 1) + get(v, 2) + get(v, 3)\n  p = alloc(32)\n  free(p)\n  if n == 4 and s == 135\n    say \"PARITY_135\"\n    return 0\n  return 1\n\nmain()\n"
+    parity_src = "#![loose]\nfn main\n  v = [10, 20, 30, 40]\n  list_set(v, 1, 55)\n  n = len(v)\n  s = get(v, 0) + get(v, 1) + get(v, 2) + get(v, 3)\n  p = alloc(32)\n  free(p)\n  if n == 4 and s == 135\n    say \"PARITY_135\"\n    return 0\n  return 1\n\nmain()\n"
     ct_write_file(src_lp, parity_src)
 
     hdr = malloc(64)

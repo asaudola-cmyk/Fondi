@@ -84,7 +84,7 @@ fn SROTA_CHAN_MAGIC() -> i64 return 1397903188 end
 
 // ── 3. Canonical Capability & Ring Structures ────────────────────────────────
 struct SrotaCap
-    sc_kind: i64
+    sc_cap_kind: i64
     sc_valid: i64
     sc_rights: i64
     sc_epoch: i64
@@ -383,7 +383,7 @@ end
 // ── 6. Canonical SrotaCap & Legacy Capability Ring Helpers ──────────────────
 fn srota_cap_new_root(pid: i64) -> SrotaCap
     c = SrotaCap()
-    c.sc_kind = SROTA_KIND_ROOT()
+    c.sc_cap_kind = SROTA_KIND_ROOT()
     c.sc_valid = 1
     c.sc_rights = SROTA_CAP_ALL()
     c.sc_epoch = 1
@@ -396,7 +396,7 @@ end
 fn srota_cap_attenuate(root: SrotaCap, kind: i64, rights_mask: i64, scope: str, channel_id: i64) -> SrotaCap
     // WHY: Monotonic attenuation — derived capability can never exceed parent rights.
     c = SrotaCap()
-    c.sc_kind = kind
+    c.sc_cap_kind = kind
     c.sc_valid = 0
     c.sc_rights = 0
     c.sc_epoch = 0
@@ -1038,4 +1038,105 @@ end
 fn srota_proc_yield() -> i64 uses [Silicon]
     // SYS_sched_yield = 24
     return silicon_srota_syscall6(24, 0, 0, 0, 0, 0, 0)
+end
+
+// ── 12. Portable Toolchain HAL Wrappers (Srota Cutover for src/tools/) ─────
+fn srota_tool_mmap(size: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(9, 0, size, 3, 34, -1, 0)
+end
+
+fn srota_tool_munmap(ptr: i64, size: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(11, ptr, size, 0, 0, 0, 0)
+end
+
+fn srota_tool_open_ro(path: str) -> i64 uses [Silicon]
+    return silicon_srota_syscall_path(2, path, 0, 0)
+end
+
+fn srota_tool_open_rw(path: str) -> i64 uses [Silicon]
+    return silicon_srota_syscall_path(2, path, 2, 0)
+end
+
+fn srota_tool_open_trunc(path: str, mode: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall_path(2, path, 577, mode)
+end
+
+fn srota_tool_read(fd: i64, buf: i64, cap: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(0, fd, buf, cap, 0, 0, 0)
+end
+
+fn srota_tool_write(fd: i64, ptr: i64, count: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(1, fd, ptr, count, 0, 0, 0)
+end
+
+fn silicon_srota_write_str(fd: i64, s: str) -> i64 uses [Silicon]
+    return syscall(1, fd, s, len(s), 0, 0, 0)
+end
+
+fn silicon_srota_rename(old_p: str, new_p: str) -> i64 uses [Silicon]
+    return syscall(82, old_p, new_p, 0, 0, 0, 0)
+end
+
+fn srota_tool_write_str(fd: i64, s: str) -> i64 uses [Silicon]
+    return silicon_srota_write_str(fd, s)
+end
+
+fn srota_tool_close(fd: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(3, fd, 0, 0, 0, 0, 0)
+end
+
+fn srota_tool_fsync(fd: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(74, fd, 0, 0, 0, 0, 0)
+end
+
+fn srota_tool_dup2(oldfd: i64, newfd: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(33, oldfd, newfd, 0, 0, 0, 0)
+end
+
+fn srota_tool_access(path: str, mode: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall_path(21, path, mode, 0)
+end
+
+fn srota_tool_getpid() -> i64 uses [Silicon]
+    return silicon_srota_syscall6(39, 0, 0, 0, 0, 0, 0)
+end
+
+fn srota_tool_fork() -> i64 uses [Silicon]
+    return silicon_srota_syscall6(57, 0, 0, 0, 0, 0, 0)
+end
+
+fn srota_tool_execve(path: str, argv_p: i64, envp_p: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall_path(59, path, argv_p, envp_p)
+end
+
+fn srota_tool_wait4(pid: i64, st_p: i64, opts: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(61, pid, st_p, opts, 0, 0, 0)
+end
+
+fn srota_tool_getcwd(buf: i64, size: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(79, buf, size, 0, 0, 0, 0)
+end
+
+fn srota_tool_rename(old_path: str, new_path: str) -> i64 uses [Silicon]
+    return silicon_srota_rename(old_path, new_path)
+end
+
+fn srota_tool_mkdir(dir_path: str, mode: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall_path(83, dir_path, mode, 0)
+end
+
+fn srota_tool_unlink(path: str) -> i64 uses [Silicon]
+    return silicon_srota_syscall_path(87, path, 0, 0)
+end
+
+fn srota_tool_chmod(path: str, mode: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall_path(90, path, mode, 0)
+end
+
+fn srota_tool_getdents64(dfd: i64, buf: i64, cap: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(217, dfd, buf, cap, 0, 0, 0)
+end
+
+fn srota_tool_exit(code: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(231, code, 0, 0, 0, 0, 0)
 end

@@ -472,6 +472,30 @@ fn x86_synth_emit__fondi_sys_mmap s
     x86_synth_emit_bytes(s, [73, 137, 202, 184, 9, 0, 0, 0, 15, 5, 195])
     return off
 
+fn x86_synth_emit__fondi_sys_munmap s
+    // WHY: Native Linux munmap (syscall nr 11) unmapping virtual pages (rdi=addr, rsi=len).
+    off = s.synth_code.len()
+    x86_synth_register_helper_fn(s, "_fondi_sys_munmap", off)
+    x86_synth_emit_bytes(s, [184, 11, 0, 0, 0, 15, 5, 195])
+    return off
+
+fn x86_synth_emit__fondi_srota_read_path s
+    // WHY: Opens path (%rdi, O_RDONLY=0), reads <=max_len (%rdx) into buf (%rsi), closes fd, returns bytes read.
+    // Works on /proc virtual files where lseek(SEEK_END) returns 0.
+    off = s.synth_code.len()
+    x86_synth_register_helper_fn(s, "_fondi_srota_read_path", off)
+    x86_synth_emit_bytes(s, [
+        83, 65, 84, 65, 85,
+        73, 137, 244, 73, 137, 213,
+        49, 246, 49, 210, 184, 2, 0, 0, 0, 15, 5,
+        72, 133, 192, 120, 32,
+        72, 137, 195, 72, 137, 223, 76, 137, 230, 76, 137, 234, 49, 192, 15, 5,
+        73, 137, 196, 72, 137, 223, 184, 3, 0, 0, 0, 15, 5,
+        76, 137, 224,
+        65, 93, 65, 92, 91, 195
+    ])
+    return off
+
 fn x86_synth_emit__fondi_mem_word_read s
     // WHY: 64-bit QWORD memory read at [rdi + rsi] (SysV: rdi=base, rsi=offset)
     off = s.synth_code.len()
@@ -522,15 +546,88 @@ fn x86_synth_emit__fondi_cpu_clock s
     return off
 
 fn x86_synth_emit__fondi_clock_ms s
-    // WHY: Realtime millisecond clock via Linux SYS_clock_gettime (syscall nr 228)
+    // WHY: Realtime millisecond clock via Linux SYS_clock_gettime (syscall nr 228), or
+    // deterministic Kala virtual clock ([rw+608]) advancing under --sim-seed.
     off = s.synth_code.len()
     x86_synth_register_helper_fn(s, "_fondi_clock_ms", off)
+    if s.synth_sim_seed != 0
+        x86_synth_emit_bytes(s, [85, 72, 137, 229])
+        x86_synth_emit_call_helper(s, "_fondi_slab_buckets_ptr")
+        x86_synth_emit_bytes(s, [72, 137, 193, 184, 1, 0, 0, 0, 240, 72, 15, 193, 129, 64, 2, 0, 0, 72, 131, 192, 1, 93, 195])
+        return off
+    end
     x86_synth_emit_bytes(s, [
         85, 72, 137, 229, 72, 131, 236, 32, 72, 199, 192, 228, 0, 0, 0,
         72, 49, 255, 72, 137, 230, 15, 5, 72, 139, 4, 36, 72, 105, 192,
         232, 3, 0, 0, 72, 139, 84, 36, 8, 73, 199, 193, 64, 66, 15, 0,
         80, 72, 137, 208, 72, 49, 210, 73, 247, 241, 90, 72, 1, 208, 201, 195
     ])
+    return off
+
+fn x86_synth_emit__fondi_sleep_ms s
+    // WHY: Instant virtual time advance when --sim-seed is active, or Linux SYS_nanosleep (35).
+    off = s.synth_code.len()
+    x86_synth_register_helper_fn(s, "_fondi_sleep_ms", off)
+    if s.synth_sim_seed != 0
+        x86_synth_emit_bytes(s, [85, 72, 137, 229, 72, 133, 255, 127, 2, 49, 255, 87, 72, 131, 236, 8])
+        x86_synth_emit_call_helper(s, "_fondi_slab_buckets_ptr")
+        x86_synth_emit_bytes(s, [72, 131, 196, 8, 95, 240, 72, 1, 184, 64, 2, 0, 0, 49, 192, 93, 195])
+        return off
+    end
+    x86_synth_emit_bytes(s, [
+        85, 72, 137, 229, 72, 131, 236, 16,
+        72, 133, 255, 126, 41,
+        72, 137, 248, 49, 210, 185, 232, 3, 0, 0, 72, 247, 241,
+        72, 137, 4, 36,
+        72, 105, 210, 64, 66, 15, 0,
+        72, 137, 84, 36, 8,
+        72, 137, 231, 49, 246, 184, 35, 0, 0, 0, 15, 5,
+        49, 192, 72, 131, 196, 16, 93, 195
+    ])
+    return off
+
+fn x86_synth_emit__fondi_sim_rand s
+    // WHY: Lock-free deterministic xorshift64* PRNG when --sim-seed != 0; otherwise SYS_getrandom (318).
+    off = s.synth_code.len()
+    x86_synth_register_helper_fn(s, "_fondi_sim_rand", off)
+    if s.synth_sim_seed != 0
+        x86_synth_emit_bytes(s, [85, 72, 137, 229])
+        x86_synth_emit_call_helper(s, "_fondi_slab_buckets_ptr")
+        x86_synth_emit_bytes(s, [
+            72, 137, 193,
+            72, 139, 129, 72, 2, 0, 0,
+            72, 137, 194,
+            73, 137, 208, 73, 193, 232, 12, 76, 49, 194,
+            73, 137, 208, 73, 193, 224, 25, 76, 49, 194,
+            73, 137, 208, 73, 193, 232, 27, 76, 49, 194,
+            240, 72, 15, 177, 145, 72, 2, 0, 0,
+            117, 205,
+            72, 137, 208,
+            73, 184, 29, 221, 108, 79, 145, 244, 69, 37,
+            73, 15, 175, 192,
+            73, 184, 255, 255, 255, 255, 255, 255, 255, 127,
+            76, 33, 192,
+            93, 195
+        ])
+        return off
+    end
+    x86_synth_emit_bytes(s, [
+        72, 131, 236, 16, 72, 199, 4, 36, 0, 0, 0, 0,
+        72, 137, 231, 190, 8, 0, 0, 0, 49, 210, 184, 62, 1, 0, 0, 15, 5,
+        72, 131, 248, 8, 116, 13, 15, 49, 72, 193, 226, 32, 72, 9, 208, 72, 137, 4, 36,
+        72, 139, 4, 36, 73, 184, 255, 255, 255, 255, 255, 255, 255, 127, 76, 33, 192,
+        72, 131, 196, 16, 195
+    ])
+    return off
+
+fn x86_synth_emit__fondi_sim_is_seeded s
+    off = s.synth_code.len()
+    x86_synth_register_helper_fn(s, "_fondi_sim_is_seeded", off)
+    if s.synth_sim_seed != 0
+        x86_synth_emit_bytes(s, [184, 1, 0, 0, 0, 195])
+    else
+        x86_synth_emit_bytes(s, [49, 192, 195])
+    end
     return off
 
 fn x86_synth_emit__fondi_size_of s
@@ -794,6 +891,8 @@ fn x86_synth_emit_all_runtime_helpers s
     off__fondi_mem_byte_write = x86_synth_emit__fondi_mem_byte_write(s)
     off__fondi_sys_exit = x86_synth_emit__fondi_sys_exit(s)
     off__fondi_sys_mmap = x86_synth_emit__fondi_sys_mmap(s)
+    off__fondi_sys_munmap = x86_synth_emit__fondi_sys_munmap(s)
+    off__fondi_srota_read_path = x86_synth_emit__fondi_srota_read_path(s)
     off__fondi_mem_word_read = x86_synth_emit__fondi_mem_word_read(s)
     off__fondi_mem_word_write = x86_synth_emit__fondi_mem_word_write(s)
     off__fondi_sys_peek = x86_synth_emit__fondi_sys_peek(s)
@@ -801,6 +900,9 @@ fn x86_synth_emit_all_runtime_helpers s
     off__fondi_slab_buckets_ptr = x86_synth_emit__fondi_slab_buckets_ptr(s)
     off__fondi_cpu_clock = x86_synth_emit__fondi_cpu_clock(s)
     off__fondi_clock_ms = x86_synth_emit__fondi_clock_ms(s)
+    off__fondi_sleep_ms = x86_synth_emit__fondi_sleep_ms(s)
+    off__fondi_sim_rand = x86_synth_emit__fondi_sim_rand(s)
+    off__fondi_sim_is_seeded = x86_synth_emit__fondi_sim_is_seeded(s)
     off__fondi_size_of = x86_synth_emit__fondi_size_of(s)
     off__fondi_stack_pointer = x86_synth_emit__fondi_stack_pointer(s)
     off__fondi_fiber_context_switch = x86_synth_emit__fondi_fiber_context_switch(s)
@@ -902,6 +1004,8 @@ fn x86_synth_emit_all_runtime_helpers s
     x86_synth_register_helper_fn(s, "exit", off__fondi_sys_exit)
     x86_synth_register_helper_fn(s, "প্রস্থান", off__fondi_sys_exit)
     x86_synth_register_helper_fn(s, "sys_mmap", off__fondi_sys_mmap)
+    x86_synth_register_helper_fn(s, "sys_munmap", off__fondi_sys_munmap)
+    x86_synth_register_helper_fn(s, "srota_read_path", off__fondi_srota_read_path)
     x86_synth_register_helper_fn(s, "ord", off__fondi_ord)
     x86_synth_register_helper_fn(s, "কোড", off__fondi_ord)
     x86_synth_register_helper_fn(s, "ascii", off__fondi_ord)
@@ -953,8 +1057,15 @@ fn x86_synth_emit_all_runtime_helpers s
     x86_synth_register_helper_fn(s, "ক্লক", off__fondi_cpu_clock)
     x86_synth_register_helper_fn(s, "clock_ms", off__fondi_clock_ms)
     x86_synth_register_helper_fn(s, "time_now_ms", off__fondi_clock_ms)
+    x86_synth_register_helper_fn(s, "kala_now_ms", off__fondi_clock_ms)
     x86_synth_register_helper_fn(s, "time_now", off__fondi_clock_ms)
     x86_synth_register_helper_fn(s, "সময়_মিলি", off__fondi_clock_ms)
+    x86_synth_register_helper_fn(s, "kala_sleep_ms", off__fondi_sleep_ms)
+    x86_synth_register_helper_fn(s, "sleep_ms", off__fondi_sleep_ms)
+    x86_synth_register_helper_fn(s, "sim_rand", off__fondi_sim_rand)
+    x86_synth_register_helper_fn(s, "kala_rand", off__fondi_sim_rand)
+    x86_synth_register_helper_fn(s, "sim_is_seeded", off__fondi_sim_is_seeded)
+    x86_synth_register_helper_fn(s, "kala_is_seeded", off__fondi_sim_is_seeded)
 
     // Stack pointer & Atomics
     x86_synth_register_helper_fn(s, "stack_pointer", off__fondi_stack_pointer)

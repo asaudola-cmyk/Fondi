@@ -65,7 +65,7 @@ fn main
     ret_inst = get(bb.instructions, len(bb.instructions) - 1)
     test_assert_eq(ret_inst.op, OP_RET, "Last instruction is OP_RET")
     ret_opnd = get(ret_inst.operands, 0)
-    test_assert_eq(ret_opnd.kind, VAL_KIND_CONST, "Return operand propagated to constant")
+    test_assert_eq(ret_opnd.val_kind, VAL_KIND_CONST, "Return operand propagated to constant")
     test_assert_eq(ret_opnd.const_val, 60, "Folded return value == (10 + 20) * 2 == 60")
 
     // ── Phase 3: Dead Code Elimination (DCE) ─────────────────────────────────

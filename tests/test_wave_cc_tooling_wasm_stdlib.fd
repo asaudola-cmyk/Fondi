@@ -255,7 +255,7 @@ fn cc_test_fondi_dbg
     tgt_src = "/tmp/fondi_cc_dbg_tgt.fd"
     tgt_bin = "/tmp/fondi_cc_dbg_tgt"
     tgt_log = "/tmp/fondi_cc_dbg_build.log"
-    file_write(tgt_src, "fn main()\n    say \"CC_DBG_LIVE_OK\"\n    return 0\nend\n")
+    file_write(tgt_src, "fn main() uses [Io]\n    say \"CC_DBG_LIVE_OK\"\n    return 0\nend\n")
     brc = cc_spawn_io("", "./bin/fondic", [tgt_src, "-o", tgt_bin], "", tgt_log, 0)
     cc_check(brc == 0, "compiled live fondi-dbg target binary")
 
@@ -750,7 +750,7 @@ fn cc_test_jit_and_repl
     // Verify fondi run --jit reports honest mode (no misleading Zero Disk Latency theater)
     j_src = "/tmp/fondi_cc_jrun.fd"
     j_out = "/tmp/fondi_cc_jrun.out"
-    file_write(j_src, "fn main()\n    say 21 + 21\n    return 0\nend\n")
+    file_write(j_src, "fn main() uses [Io]\n    say 21 + 21\n    return 0\nend\n")
     jrc = cc_spawn_io("", "./bin/fondi", ["run", "--jit", j_src], "", j_out, 0)
     jtxt = file_read(j_out)
     cc_check(jrc == 0 and str_contains(jtxt, "42") == 1, "fondi run --jit executes program cleanly")

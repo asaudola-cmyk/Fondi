@@ -10,7 +10,7 @@
 //==============================================================================
 
 include "src/compiler/backend/so_emitter.fd"
-include "src/runtime/fondi_syscall.fd"
+include "utso/os/syscalls.fd"
 
 fn test_assert condition msg
     if condition == 0

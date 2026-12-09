@@ -1,10 +1,11 @@
 #![loose]
+#![legacy_gc]
 
 fn _fd_write_loose(p, c)
     out_c = c
     if len(p) >= 3 and str_sub(p, len(p) - 3, len(p)) == ".fd"
         if len(c) < 2 or str_sub(c, 0, 2) != "#!"
-            out_c = "#![loose]\n" + c
+            out_c = "#![loose]\n#![legacy_gc]\n" + c
         end
     end
     return file_write(p, out_c)
@@ -28,7 +29,7 @@ end
 import "utso/io"
 import "utso/string"
 import "utso/collections"
-import "utso/hashmap"
+import "utso/core/hashmap"
 include "utso/os/thread.fd"
 include "src/compiler/frontend/lexer/tokenizer.fd"
 

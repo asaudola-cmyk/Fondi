@@ -47,6 +47,9 @@ fn মিলিসেকেন্ড_ঘুম মিলি
     if মিলি <= 0
         return 0
     end
+    if sim_is_seeded() == 1
+        return kala_sleep_ms(মিলি)
+    end
     sec = মিলি / 1000
     rem_ms = মিলি % 1000
     nsec = rem_ms * 1000000

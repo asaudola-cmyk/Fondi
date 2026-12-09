@@ -55,7 +55,7 @@ fn fbip_trace_alloc_size ptr_val bb
         end
         if di.op == OP_CALL and di.extra_str == "_fondi_user_alloc" and len(di.operands) >= 1
             sz_v = get(di.operands, 0)
-            if sz_v != 0 and (sz_v.val_kind == VAL_KIND_CONST or sz_v.kind == VAL_KIND_CONST) and sz_v.const_val > 0
+            if sz_v != 0 and sz_v.val_kind == VAL_KIND_CONST and sz_v.const_val > 0
                 return sz_v.const_val
             end
             return 0
@@ -108,7 +108,7 @@ fn pass_fbip_run fn_obj
                 if inst != 0 and inst.is_dead == 0 and inst.op == OP_CALL and fbip_is_free_callee(inst.extra_str) == 1 and len(inst.operands) >= 1
                     freed_ptr = get(inst.operands, 0)
                     // Uniqueness & safety check: freed_ptr must have no other remaining uses
-                    if freed_ptr != 0 and (freed_ptr.val_kind == VAL_KIND_INST or freed_ptr.kind == VAL_KIND_INST) and len(freed_ptr.uses) == 1 and get(freed_ptr.uses, 0) == inst and (inst.result == 0 or len(inst.result.uses) == 0)
+                    if freed_ptr != 0 and freed_ptr.val_kind == VAL_KIND_INST and len(freed_ptr.uses) == 1 and get(freed_ptr.uses, 0) == inst and (inst.result == 0 or len(inst.result.uses) == 0)
                         freed_sz = fbip_trace_alloc_size(freed_ptr, bb)
                         if freed_sz >= 32
                             // Scan forward in the same basic block for a matching OP_STRUCT_NEW
@@ -202,5 +202,79 @@ fn pass_fbip_run fn_obj
         end
         bi = bi + 1
     end
+    reuses = reuses + pass_fbip_stack_elide(fn_obj)
     return reuses
+end
+
+fn fbip_val_can_stack_elide root_val def_bb
+    // WHY: Escape analysis for stack-eliding OP_STRUCT_NEW (<= 256B) onto the caller frame:
+    // allows ONLY transitive OP_COPY -> OP_FIELD_LOAD / OP_FIELD_STORE (as receiver, never stored value)
+    // within non-escaping same-block uses so addresses never escape across calls, phis, or loop back-edges.
+    if root_val == 0 or def_bb == 0 return 0 end
+    wl = [root_val]
+    wi = 0
+    while wi < len(wl)
+        if wi > 64 return 0 end
+        cur = get(wl, wi)
+        ui = 0
+        ucnt = len(cur.uses)
+        while ui < ucnt
+            u = get(cur.uses, ui)
+            if u != 0 and u.is_dead == 0 and u.op != OP_NOP
+                if u.parent_bb != def_bb
+                    return 0
+                end
+                if u.op == OP_COPY
+                    if u.result != 0
+                        push(wl, u.result)
+                    end
+                elif u.op == OP_FIELD_LOAD
+                    if len(u.operands) < 1 or get(u.operands, 0) != cur
+                        return 0
+                    end
+                elif u.op == OP_FIELD_STORE
+                    if len(u.operands) < 2 or get(u.operands, 0) != cur or get(u.operands, 1) == cur
+                        return 0
+                    end
+                else
+                    return 0
+                end
+            end
+            ui = ui + 1
+        end
+        wi = wi + 1
+    end
+    return 1
+end
+
+fn pass_fbip_stack_elide fn_obj
+    // WHY: Marks non-escaping OP_STRUCT_NEW instances with INST_FLAG_STACK_ELIDE (16) so
+    // ssa_lowerer.fd emits `lea rax, [rbp - slot]` instead of heap allocation (`_fondi_user_alloc`).
+    if fn_obj == 0 return 0 end
+    elided = 0
+    bi = 0
+    bcnt = len(fn_obj.blocks)
+    while bi < bcnt
+        bb = get(fn_obj.blocks, bi)
+        if bb != 0
+            insts = bb.instructions
+            icnt = len(insts)
+            ii = 0
+            while ii < icnt
+                inst = get(insts, ii)
+                if inst != 0 and inst.is_dead == 0 and inst.op == OP_STRUCT_NEW and inst.result != 0
+                    if (inst.flags & INST_FLAG_STACK_ELIDE) == 0
+                        need_sz = fbip_need_struct_bytes(inst)
+                        if need_sz > 0 and need_sz <= 256 and fbip_val_can_stack_elide(inst.result, bb) == 1
+                            inst.flags = inst.flags | INST_FLAG_STACK_ELIDE
+                            elided = elided + 1
+                        end
+                    end
+                end
+                ii = ii + 1
+            end
+        end
+        bi = bi + 1
+    end
+    return elided
 end

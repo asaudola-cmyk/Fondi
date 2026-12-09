@@ -19,7 +19,7 @@ import "src/compiler/backend/formats/elf/relocation.fd"
 import "src/compiler/backend/formats/elf/elf_writer.fd"
 import "src/compiler/backend/formats/debug/dwarf_line.fd"
 import "src/compiler/backend/formats/debug/dwarf_info.fd"
-include "src/runtime/fondi_syscall.fd"
+include "utso/os/syscalls.fd"
 
 fn test_assert condition msg
     if condition == 0

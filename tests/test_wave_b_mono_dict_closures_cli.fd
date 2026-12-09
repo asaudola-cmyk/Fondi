@@ -1,4 +1,5 @@
 #![loose]
+#![legacy_gc]
 //==============================================================================
 //Wave B Regression Test:
 //  B1: Untyped Function Float Call-Site Monomorphization (add_untyped(1.25, 2.75))

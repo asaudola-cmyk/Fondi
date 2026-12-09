@@ -4,30 +4,12 @@
 //Cost Model + PGO Persistence, .LPO Content Hash, and UEFI DIR64 .reloc Builder
 //==============================================================================
 
-include "src/compiler/middleend/ai_opt.fd"
+include "src/compiler/middleend/ir/ir_module.fd"
 include "src/compiler/backend/regalloc/live_interval.fd"
 include "src/compiler/backend/regalloc/linear_scan.fd"
 
 fn main()
-    // 1. Deterministic Microarchitectural Loop Cost Model + PGO Save/Load Roundtrip
-    feat = LoopFeatureVector(256, 8, 2, 0, 0, 1, 0)
-    est = ai_opt_cost_model_evaluate(feat)
-    if est.lce_best_unroll < 2 or est.lce_should_vectorize != 1
-        say "FAIL P1a cost model"
-        exit(1)
-    end
-    pgo_path = "/tmp/fondi_wave_p_reg.lpgo"
-    prof = pgo_profile_new()
-    pgo_profile_record(prof, "hot_kernel", 10, 5000, 2)
-    pgo_save_profile(pgo_path, prof)
-    loaded = pgo_load_profile(pgo_path)
-    dec = pgo_apply_feedback(loaded, "hot_kernel", feat)
-    if loaded.pgo_total_iters.len() != 1 or loaded.pgo_total_iters[0] != 5000 or dec.recommended_unroll_factor < 4 or dec.should_vectorize != 1
-        say "FAIL P1b PGO roundtrip"
-        exit(1)
-    end
-
-    // 2. Linear Scan Register Allocator Spill-Slot Recycling
+    // Linear Scan Register Allocator Spill-Slot Recycling
     // Construct 4 non-overlapping pairs competing for 1 physical register so spilled slots get recycled!
     ivs = list()
     i = 0

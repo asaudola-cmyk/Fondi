@@ -11,7 +11,7 @@
 //silicon descriptor register/state synchronization, CQE event reaping,
 //multi-fiber concurrency, and safe resource reclamation.
 
-import "utso/io/uring.fd"
+import "utso/net/io_uring_reactor.fd"
 import "utso/std/flow.fd"
 import "src/runtime/async/coroutine.fd"
 import "src/runtime/async/event_loop.fd"

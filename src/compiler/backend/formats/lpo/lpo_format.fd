@@ -472,10 +472,39 @@ fn lpo_patch_bytes_u64 arr off val
     return 0
 end
 
+fn lpo_patch_lea_rip_bytes arr u64_patch_off target_vaddr text_vaddr
+    // WHY: Rewrites movabs r64, imm64 (48/49 B8..BF <u64>) into ASLR-safe RIP-relative
+    // lea r64, [rip + disp32]; nop; nop; nop so LPO-linked ELF64 binaries run as Static-PIE ET_DYN (0 RWE).
+    inst_off = u64_patch_off - 2
+    if inst_off < 0 or u64_patch_off + 8 > arr.len()
+        return 0
+    end
+    rex = arr[inst_off]
+    op = arr[inst_off + 1]
+    if (rex == 72 or rex == 73) and op >= 184 and op <= 191
+        reg = op - 184
+        new_rex = 72
+        if rex == 73
+            new_rex = 76
+        end
+        disp32 = target_vaddr - (text_vaddr + inst_off + 7)
+        list_set(arr, inst_off + 0, new_rex)
+        list_set(arr, inst_off + 1, 141)
+        list_set(arr, inst_off + 2, 5 + (reg * 8))
+        lpo_patch_bytes_u32(arr, inst_off + 3, disp32)
+        list_set(arr, inst_off + 7, 144)
+        list_set(arr, inst_off + 8, 144)
+        list_set(arr, inst_off + 9, 144)
+        return 1
+    end
+    return 0
+end
+
 fn lpo_link_elf64_objects obj_paths output_path entry_sym base_vaddr
     // WHY: 100% Pure-Fondi ELF64 Multi-Object Linker (0% GNU ld, 0% lld, 0% C).
     // Merges N ELF64 ET_REL (.o) files, resolves cross-object SHN_UNDEF symbols across
-    // R_X86_64_PC32 (2), R_X86_64_PLT32 (4), and R_X86_64_64 (1), and emits a runnable ELF64 ET_EXEC!
+    // R_X86_64_PC32 (2), R_X86_64_PLT32 (4), and R_X86_64_64 (1), and emits Static-PIE ET_DYN (0 RWE)
+    // when custom_base == 0 (or fixed-base ET_EXEC when --base-addr is specified).
     res = LinkResult()
     res.lr_success = 0
     res.lr_file_size = 0
@@ -489,9 +518,11 @@ fn lpo_link_elf64_objects obj_paths output_path entry_sym base_vaddr
         res.lr_error_msg = "No input .o object files supplied to linker"
         return res
     end
+    is_pie = 0
     eff_base = base_vaddr
     if eff_base <= 0
-        eff_base = 1073741824 // 0x40000000
+        is_pie = 1
+        eff_base = 0
     end
 
     merged_text = list()
@@ -731,7 +762,7 @@ fn lpo_link_elf64_objects obj_paths output_path entry_sym base_vaddr
         end
     end
     tramp_rw_patch = 0 - 1
-    if eff_base == 1073741824
+    if is_pie == 1 or eff_base == 1073741824
         tramp_off = merged_text.len()
         // Populate argc/argv/stack_bottom/_gc_globals_bytes into rw_vaddr+0/+8/+112/+488 before calling entry_off
         // mov rdi, [rsp]; lea rsi, [rsp+8]; movabs rdx, <rw_vaddr>
@@ -774,7 +805,11 @@ fn lpo_link_elf64_objects obj_paths output_path entry_sym base_vaddr
     rodata_base_vaddr = code_base_vaddr + merged_text.len()
     rw_vaddr = eff_base + bare_align_up(304 + merged_text.len() + merged_rodata.len(), 4096)
     if tramp_rw_patch >= 0
-        lpo_patch_bytes_u64(merged_text, tramp_rw_patch, rw_vaddr)
+        if is_pie == 1
+            lpo_patch_lea_rip_bytes(merged_text, tramp_rw_patch, rw_vaddr, code_base_vaddr)
+        else
+            lpo_patch_bytes_u64(merged_text, tramp_rw_patch, rw_vaddr)
+        end
     end
     total_relocs = 0
     oi = 0
@@ -817,8 +852,12 @@ fn lpo_link_elf64_objects obj_paths output_path entry_sym base_vaddr
                                 sec_base_v = rw_vaddr + obj_rw_shift
                             end
                             if r_type == 1 and p_off + 8 <= merged_text.len()
-                                lpo_patch_bytes_u64(merged_text, p_off, sec_base_v + r_add)
-                                total_relocs = total_relocs + 1
+                                if is_pie == 1 and lpo_patch_lea_rip_bytes(merged_text, p_off, sec_base_v + r_add, code_base_vaddr) == 1
+                                    total_relocs = total_relocs + 1
+                                else
+                                    lpo_patch_bytes_u64(merged_text, p_off, sec_base_v + r_add)
+                                    total_relocs = total_relocs + 1
+                                end
                             end
                         end
                     end
@@ -855,9 +894,13 @@ fn lpo_link_elf64_objects obj_paths output_path entry_sym base_vaddr
                             lpo_patch_bytes_u32(merged_text, p_off, disp)
                             total_relocs = total_relocs + 1
                         elif r_type == 1 and p_off + 8 <= merged_text.len()
-                            // R_X86_64_64: code_base_vaddr + S + A
-                            lpo_patch_bytes_u64(merged_text, p_off, code_base_vaddr + target_off + r_add)
-                            total_relocs = total_relocs + 1
+                            // R_X86_64_64: code_base_vaddr + S + A (RIP-relative LEA when Static-PIE)
+                            if is_pie == 1 and lpo_patch_lea_rip_bytes(merged_text, p_off, code_base_vaddr + target_off + r_add, code_base_vaddr) == 1
+                                total_relocs = total_relocs + 1
+                            else
+                                lpo_patch_bytes_u64(merged_text, p_off, code_base_vaddr + target_off + r_add)
+                                total_relocs = total_relocs + 1
+                            end
                         end
                     end
                 end
@@ -867,8 +910,10 @@ fn lpo_link_elf64_objects obj_paths output_path entry_sym base_vaddr
         oi = oi + 1
     end
 
-    // Emit linked ELF64 ET_EXEC binary directly (patch e_entry if entry_off > 0!)
-    bw = bare_emit_elf64_kernel(merged_text, merged_rodata, total_bss, eff_base, 0, 0, 0, 0, output_path)
+    // Emit linked ELF64 Static-PIE ET_DYN (is_pie=1, 0 RWE) or fixed-base ET_EXEC (is_pie=0)
+    out_etype = 2
+    if is_pie == 1 out_etype = 3 end
+    bw = bare_emit_elf64_kernel_ext(merged_text, merged_rodata, total_bss, eff_base, 0, 0, 0, 0, 62, out_etype, output_path)
     if bw.bw_success == 0
         res.lr_error_msg = bw.bw_error_msg
         return res

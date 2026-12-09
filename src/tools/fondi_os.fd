@@ -17,6 +17,7 @@
 
 include "utso/io.fd"
 include "utso/memory.fd"
+include "src/srota/srota_abi.fd"
 
 //── 1. Multiboot2 & x86 Hardware Constants ────────────────────────────────────
 MULTIBOOT2_MAGIC          = 3897708758 // 0xE85250D6
@@ -277,18 +278,18 @@ fn unikernel_build_image builder
     return img
 
 fn os_resolve_fondic
-    if syscall(21, "bin/fondic", 1, 0, 0, 0, 0) == 0
+    if srota_tool_access("bin/fondic", 1) == 0
         return "bin/fondic"
-    if syscall(21, "/usr/local/bin/fondic", 1, 0, 0, 0, 0) == 0
+    if srota_tool_access("/usr/local/bin/fondic", 1) == 0
         return "/usr/local/bin/fondic"
-    if syscall(21, "/usr/bin/fondic", 1, 0, 0, 0, 0) == 0
+    if srota_tool_access("/usr/bin/fondic", 1) == 0
         return "/usr/bin/fondic"
     return "bin/fondic"
 
 fn os_compile_multiboot2_bare fondic_path input_path out_path
     // WHY: Compiles user .fd application directly into a real bare-metal Multiboot2 kernel image
-    // via bin/fondic --target=multiboot2-bare using Linux fork/execve/wait4.
-    argv_p = syscall(9, 0, 64, 3, 34, -1, 0)
+    // via bin/fondic --target=multiboot2-bare using Srota fork/execve/wait4.
+    argv_p = srota_tool_mmap(64)
     mem_word_write(argv_p, 0, fondic_path)
     mem_word_write(argv_p, 8, input_path)
     mem_word_write(argv_p, 16, "--target=multiboot2-bare")
@@ -296,18 +297,18 @@ fn os_compile_multiboot2_bare fondic_path input_path out_path
     mem_word_write(argv_p, 32, out_path)
     mem_word_write(argv_p, 40, 0)
 
-    env_p = syscall(9, 0, 16, 3, 34, -1, 0)
+    env_p = srota_tool_mmap(16)
     mem_word_write(env_p, 0, 0)
 
-    st_p = syscall(9, 0, 8, 3, 34, -1, 0)
+    st_p = srota_tool_mmap(8)
     mem_word_write(st_p, 0, 0)
 
-    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    pid = srota_tool_fork()
     if pid == 0
-        syscall(59, fondic_path, argv_p, env_p, 0, 0, 0)
-        syscall(231, 127, 0, 0, 0, 0, 0)
+        srota_tool_execve(fondic_path, argv_p, env_p)
+        srota_tool_exit(127)
 
-    syscall(61, pid, st_p, 0, 0, 0, 0)
+    srota_tool_wait4(pid, st_p, 0)
     raw = mem_word_read(st_p, 0)
     sig = raw & 127
     rc = 0
@@ -316,9 +317,9 @@ fn os_compile_multiboot2_bare fondic_path input_path out_path
     else
         rc = (raw / 256) % 256
 
-    syscall(11, argv_p, 64, 0, 0, 0, 0)
-    syscall(11, env_p, 16, 0, 0, 0, 0)
-    syscall(11, st_p, 8, 0, 0, 0, 0)
+    srota_tool_munmap(argv_p, 64)
+    srota_tool_munmap(env_p, 16)
+    srota_tool_munmap(st_p, 8)
     return rc
 
 fn unikernel_boot_main
@@ -344,14 +345,14 @@ fn unikernel_boot_main
 
         if len(input_path) > 0
             if len(out_path) == 0
-                syscall(83, "dist", 493, 0, 0, 0, 0)
+                srota_tool_mkdir("dist", 493)
                 out_path = "dist/fondi_kernel.bin"
             fondic_path = os_resolve_fondic()
             say "[fondi-os] Compiling bare-metal Multiboot2 kernel: " + input_path + " -> " + out_path
             rc = os_compile_multiboot2_bare(fondic_path, input_path, out_path)
             if rc != 0
                 say "error: bare-metal compilation failed (exit=" + str(rc) + ")"
-                syscall(231, rc, 0, 0, 0, 0, 0)
+                srota_tool_exit(rc)
             say "  [ok] bare-metal Multiboot2 image ready: " + out_path
             return 0
 
@@ -360,12 +361,12 @@ fn unikernel_boot_main
     builder = unikernel_builder_new("fondi_os_kernel")
     img = unikernel_build_image(builder)
 
-    // Ensure dist directory exists via Linux sys_mkdir (83)
-    syscall(83, "dist", 493, 0, 0, 0, 0)
+    // Ensure dist directory exists via Srota PAL mkdir
+    srota_tool_mkdir("dist", 493)
 
     out_path = "dist/fondi_kernel.bin"
     // Open for writing: O_WRONLY(1) | O_CREAT(64) | O_TRUNC(512) = 577, mode 0755 = 493
-    fd = syscall(2, out_path, 577, 493, 0, 0, 0)
+    fd = srota_tool_open_trunc(out_path, 493)
     if fd < 0
         say "error: failed to open output kernel file: " + out_path
         return 1
@@ -378,9 +379,9 @@ fn unikernel_boot_main
         mem_byte_write(buf, i, b_val)
         i = i + 1
 
-    syscall(1, fd, buf, img_len, 0, 0, 0)
-    syscall(74, fd, 0, 0, 0, 0, 0) // SYS_fsync
-    syscall(3, fd, 0, 0, 0, 0, 0)  // SYS_close
+    srota_tool_write(fd, buf, img_len)
+    srota_tool_fsync(fd)
+    srota_tool_close(fd)
     free(buf, img_len)
 
     say "  [ok] output binary: " + out_path + " (" + str(img_len) + " bytes Multiboot2 image)"

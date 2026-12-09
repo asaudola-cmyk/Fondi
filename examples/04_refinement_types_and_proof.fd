@@ -21,7 +21,7 @@ fn clamp_port(raw: i64) -> Port
     return raw
 end
 
-fn main() -> i64
+fn main() -> i64 uses [Io]
     http_port: Port = 80
     tls_port: Port = 443
     api_port = clamp_port(9090)

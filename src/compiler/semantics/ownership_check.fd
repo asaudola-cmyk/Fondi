@@ -54,8 +54,8 @@ import "compiler/frontend/ast/ast_node"
   rb_is_copy: i64
   rb_shared_borrow_count: i64
   rb_scope_depth: i64
-  rb_declared_span: SourceSpan
-  rb_moved_span: SourceSpan
+  rb_declared_span: SymSpan
+  rb_moved_span: SymSpan
   rb_borrows_target: string
   rb_zone_depth: i64
   rb_is_linear: i64
@@ -82,7 +82,7 @@ import "compiler/frontend/ast/ast_node"
 @struct OwnershipDiagnostic
   od_code: i64
   od_message: string
-  od_span: SourceSpan
+  od_span: SymSpan
   od_is_warning: i64
 @end
 
@@ -1644,7 +1644,8 @@ import "compiler/frontend/ast/ast_node"
 
   // 2. Assignment & Compound Assignment: target = value, target <op>= value, *ptr = value
   @if str_eq(k, "Assign") == 1 || str_eq(k, "AssignOp") == 1
-    @if str_eq(stmt.op, "deref_assign") == 1 || str_eq(stmt.target, "*") == 1
+    // WHY: Pointer dereference and complex lvalue writes (`*p = v`, `arr[i].f = v`) analyze both sides without binding `""`.
+    @if str_eq(stmt.op, "deref_assign") == 1 || str_eq(stmt.target, "*") == 1 || str_eq(stmt.op, "lval_assign") == 1 || (str_eq(stmt.target, "") == 1 && stmt.left != 0)
       @if stmt.left != 0 oc_analyze_expr(oc, stmt.left) @end
       val_da = stmt.value
       @if val_da == 0 val_da = stmt.expr @end

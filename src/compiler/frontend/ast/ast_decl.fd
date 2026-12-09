@@ -24,8 +24,8 @@ import "compiler/frontend/ast/ast_node"
 //WHY: Function formal parameter descriptor with zero-collision schema
 @struct ASTParam
   param_name: string
-  param_type: string
   name: string
+  param_type: string
   type_name: string
   ret_type: string
   param_default: ASTNode

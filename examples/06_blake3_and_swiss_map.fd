@@ -7,7 +7,7 @@ import "std/blake3"
 import "alloc/map_swiss"
 import "alloc/string_sso"
 
-fn main() -> i64
+fn main() -> i64 uses [Io]
     // 1. Official BLAKE3 test vector for ASCII "abc"
     digest = blake3_hex("abc")
     expected = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"

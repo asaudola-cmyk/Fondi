@@ -17,7 +17,7 @@ $ErrorActionPreference = "Stop"
 $tools = @(
     "fondi", "fondic", "fondi-pkg", "fondi-lsp", "fondi-dbg", "fondi-fmt", "fondi-doc",
     "fondi-repl", "fondi-inspect", "fondi-build", "fondi-test",
-    "fondi-convert", "fondi-migrate", "fondi-os"
+    "fondi-os"
 )
 
 if ($Uninstall) {

@@ -19,13 +19,13 @@ include "src/compiler/diagnostics/suggestion.fd"
 //     (e.g. primary error site + secondary original declaration site).
 //     Field is named 'label_text' to prevent collision with primary diagnostic 'message'.
 struct DiagnosticLabel
-    span
+    dl_span
     label_text
     is_primary
 
 fn diagnostic_label_new span label_text is_primary
     dl = DiagnosticLabel()
-    dl.span = span
+    dl.dl_span = span
     dl.label_text = label_text
     dl.is_primary = is_primary
     return dl
@@ -176,8 +176,8 @@ fn diagnostic_emit_terminal em d
     line = 1
     col = 1
     p_label = diagnostic_primary_label(d)
-    if p_label != 0 and p_label.span != 0
-        span = p_label.span
+    if p_label != 0 and p_label.dl_span != 0
+        span = p_label.dl_span
         sf = source_map_get_file(sm, span.file_id)
         if sf != 0
             file_path = sf.path
@@ -192,7 +192,7 @@ fn diagnostic_emit_terminal em d
     li = 0
     while li < n_labels
         lbl = d.labels[li]
-        snippet_text = snippet_render(sm, lbl.span, lbl.label_text, lbl.is_primary, ct, opt)
+        snippet_text = snippet_render(sm, lbl.dl_span, lbl.label_text, lbl.is_primary, ct, opt)
         if len(snippet_text) > 0
             out = out + snippet_text + "\n"
         li = li + 1
@@ -246,8 +246,8 @@ fn diagnostic_emit_json em d
     s_byte = 0
     e_byte = 0
 
-    if p_label != 0 and p_label.span != 0
-        sp = p_label.span
+    if p_label != 0 and p_label.dl_span != 0
+        sp = p_label.dl_span
         sf = source_map_get_file(sm, sp.file_id)
         if sf != 0
             file_path = sf.path
@@ -270,7 +270,7 @@ fn diagnostic_emit_json em d
     li = 0
     while li < n_labels
         lbl = d.labels[li]
-        l_sp = lbl.span
+        l_sp = lbl.dl_span
         l_file = file_path
         l_sline = 1
         l_scol = 1

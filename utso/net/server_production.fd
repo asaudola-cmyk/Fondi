@@ -6,7 +6,7 @@
 //   Real-Time SSE Streaming + Full-Duplex RFC 6455 WebSockets (Ping/Pong/Frag/Binary/Close)
 //==============================================================================
 
-include "src/runtime/fondi_syscall.fd"
+include "utso/os/syscalls.fd"
 include "utso/core/json.fd"
 include "utso/net/websocket.fd"
 

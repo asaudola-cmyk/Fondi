@@ -157,7 +157,7 @@ fn rvsdg_op_state_kind inst
     end
     if op == OP_CALL
         cname = inst.extra_str
-        if cname == "sleep" or cname == "sleep_ms" or cname == "clock_ms" or cname == "time_now_ms" or cname == "time_monotonic_ns" or cname == "syscall"
+        if cname == "sleep" or cname == "sleep_ms" or cname == "kala_sleep_ms" or cname == "clock_ms" or cname == "time_now_ms" or cname == "kala_now_ms" or cname == "time_monotonic_ns" or cname == "sim_rand" or cname == "kala_rand" or cname == "syscall"
             return RVSDG_STATE_KALA_CLOCK
         end
         if cname == "exit" or cname == "sys_exit" or cname == "sys_exit_group" or cname == "_fondi_throw_null_deref" or cname == "_fondi_div_by_zero"
@@ -1150,9 +1150,23 @@ fn rvsdg_cmc_region_escape_elide fn_obj
     return hits
 end
 
+fn rvsdg_cmc_is_inv_callee_pair c1 c2
+    if c1 == 0 or c2 == 0 return 0 end
+    n1 = len(c1)
+    n2 = len(c2)
+    if n1 == 0 or n2 == 0 return 0 end
+    if n2 == n1 + 4 and str_sub(c2, 0, n1) == c1 and str_sub(c2, n1, n2) == "_inv"
+        return 1
+    end
+    if n1 == n2 + 4 and str_sub(c1, 0, n2) == c2 and str_sub(c1, n2, n1) == "_inv"
+        return 1
+    end
+    return 0
+end
+
 fn rvsdg_cmc_reversible_fusion fn_obj
     // Pass 2 (Landauer Reversible Fusion): Cancels adjacent involutions `(x ^ k) ^ k`,
-    // `(x + k) - k`, and `(x - k) + k` in O(N) over SSA def-use chains.
+    // `(x + k) - k`, `(x - k) + k`, and symbolic bijection pairs `f_inv(f(x))` / `f(f_inv(x))` -> `x`.
     if fn_obj == 0 return 0 end
     hits = 0
     bi = 0
@@ -1183,6 +1197,24 @@ fn rvsdg_cmc_reversible_fusion fn_obj
                                         inst.is_dead = 1
                                         hits = hits + 1
                                     end
+                                end
+                            end
+                        end
+                    end
+                end
+            elif inst != 0 and inst.is_dead == 0 and inst.result != 0 and inst.op == OP_CALL and len(inst.operands) == 1
+                arg_v = get(inst.operands, 0)
+                if arg_v != 0 and arg_v.def_inst != 0
+                    prev = arg_v.def_inst
+                    if prev.is_dead == 0 and prev.op == OP_CALL and len(prev.operands) == 1 and len(arg_v.uses) == 1
+                        if rvsdg_cmc_is_inv_callee_pair(prev.extra_str, inst.extra_str) == 1
+                            x_orig = get(prev.operands, 0)
+                            if x_orig != 0 and x_orig != inst.result
+                                if x_orig.val_kind == VAL_KIND_CONST or x_orig.vtype == inst.result.vtype or x_orig.vtype == "" or inst.result.vtype == ""
+                                    ssa_value_replace_all_uses_with(inst.result, x_orig)
+                                    ssa_instr_remove_from_operands_use_lists(inst)
+                                    inst.is_dead = 1
+                                    hits = hits + 1
                                 end
                             end
                         end

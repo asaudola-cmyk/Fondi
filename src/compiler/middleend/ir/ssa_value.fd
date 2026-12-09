@@ -29,8 +29,8 @@ VAL_KIND_GLOBAL  = 4  // Global variable or function symbol reference (e.g. @mai
 struct SSAValue
     id          // string: unique symbol identifier (e.g. "%v0", "42", "%arg1")
     vtype       // string: type signature (e.g. "i64", "i32", "ptr", "void", "bool")
-    kind        // integer: VAL_KIND_*
-    const_val   // integer: literal value when kind == VAL_KIND_CONST
+    val_kind_compat // integer: legacy padding slot (SSA uses val_kind cleanly)
+    const_val   // integer: literal value when val_kind == VAL_KIND_CONST
     def_inst    // reference: SSAInstr that computes this value (0 if arg/const/global)
     uses        // list: SSAInstr references that consume this value as an operand
     val_kind    // integer: VAL_KIND_* (unique non-colliding field name avoiding collision with ASTNode.kind)
@@ -71,8 +71,8 @@ fn ssa_value_new id vtype kind
     val = SSAValue()
     val.id = id
     val.vtype = vtype
-    val.kind = kind
     val.val_kind = kind
+    val.val_kind_compat = kind
     val.const_val = 0
     val.def_inst = 0
     val.uses = ssa_empty_uses_list()
@@ -208,7 +208,7 @@ fn SSAValue.is_used self
 //Returns 1 if this value is an immediate constant
 fn ssa_value_is_const val
     if val == 0 return 0
-    if val.val_kind == VAL_KIND_CONST or val.kind == VAL_KIND_CONST
+    if val.val_kind == VAL_KIND_CONST
         return 1
     end
     return 0
@@ -256,7 +256,7 @@ fn replace_all_uses_with old_val new_val
 //Formats value identifier for human-readable IR dumps
 fn ssa_value_to_str val
     if val == 0 return "<nil>"
-    if val.val_kind == VAL_KIND_CONST or val.kind == VAL_KIND_CONST
+    if val.val_kind == VAL_KIND_CONST
         return str(val.const_val)
     end
     return val.id

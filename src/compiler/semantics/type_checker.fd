@@ -48,7 +48,7 @@ import "compiler/frontend/ast/ast_node"
 @struct SemanticDiagnostic
   sd_code: i64
   sd_message: string
-  sd_span: SourceSpan
+  sd_span: SymSpan
   sd_is_warning: i64
 @end
 
@@ -158,7 +158,7 @@ import "compiler/frontend/ast/ast_node"
   @if str_eq(fn_name, "char_at") == 1 || str_eq(fn_name, "অক্ষর") == 1 || str_eq(fn_name, "str_sub") == 1 return 1 @end
   @if str_eq(fn_name, "chr") == 1 || str_eq(fn_name, "অক্ষর_চিহ্ন") == 1 || str_eq(fn_name, "ord") == 1 || str_eq(fn_name, "ascii") == 1 || str_eq(fn_name, "কোড") == 1 || str_eq(fn_name, "str_char_at") == 1 return 1 @end
   @if str_eq(fn_name, "file_read") == 1 || str_eq(fn_name, "file_write") == 1 || str_eq(fn_name, "file_exists") == 1 || str_eq(fn_name, "file_size") == 1 || str_eq(fn_name, "file_write_bytes") == 1 return 1 @end
-  @if str_eq(fn_name, "clock_ms") == 1 || str_eq(fn_name, "cpu_clock") == 1 || str_eq(fn_name, "cpu_rdtsc_fenced") == 1 || str_eq(fn_name, "time_now") == 1 || str_eq(fn_name, "time_now_ms") == 1 || str_eq(fn_name, "ক্লক") == 1 || str_eq(fn_name, "সময়_মিলি") == 1 return 1 @end
+  @if str_eq(fn_name, "clock_ms") == 1 || str_eq(fn_name, "cpu_clock") == 1 || str_eq(fn_name, "cpu_rdtsc_fenced") == 1 || str_eq(fn_name, "time_now") == 1 || str_eq(fn_name, "time_now_ms") == 1 || str_eq(fn_name, "kala_now_ms") == 1 || str_eq(fn_name, "sleep_ms") == 1 || str_eq(fn_name, "kala_sleep_ms") == 1 || str_eq(fn_name, "sim_rand") == 1 || str_eq(fn_name, "kala_rand") == 1 || str_eq(fn_name, "sim_is_seeded") == 1 || str_eq(fn_name, "kala_is_seeded") == 1 || str_eq(fn_name, "ক্লক") == 1 || str_eq(fn_name, "সময়_মিলি") == 1 return 1 @end
   @if str_eq(fn_name, "tls_zone_alloc") == 1 || str_eq(fn_name, "kshetra_alloc") == 1 || str_eq(fn_name, "ক্ষেত্র_বরাদ্দ") == 1 return 1 @end
   @if str_eq(fn_name, "atomic_lock") == 1 || str_eq(fn_name, "atomic_unlock") == 1 || str_eq(fn_name, "atomic_cas") == 1 || str_eq(fn_name, "atomic_add") == 1 || str_eq(fn_name, "অ্যাটমিক_লক") == 1 || str_eq(fn_name, "অ্যাটমিক_আনলক") == 1 return 1 @end
   @if str_eq(fn_name, "fiber_switch") == 1 || str_eq(fn_name, "fiber_context_switch") == 1 || str_eq(fn_name, "stack_pointer") == 1 || str_eq(fn_name, "স্ট্যাক_পয়েন্টার") == 1 return 1 @end
@@ -1189,8 +1189,9 @@ import "compiler/frontend/ast/ast_node"
 
   // 1. Variable Assignment (target = value or compound target += value)
   @if str_eq(k, "Assign") == 1 || str_eq(k, "AssignOp") == 1
-    // WHY: Raw pointer dereference write `*ptr = val` validates both sides without binding `"*"`.
-    @if str_eq(stmt.op, "deref_assign") == 1 || str_eq(stmt.target, "*") == 1
+    // WHY: Raw pointer dereference write `*ptr = val` and complex lvalue writes (`arr[i].f = val`)
+    // validate both sides without binding `"*"` or `""`.
+    @if str_eq(stmt.op, "deref_assign") == 1 || str_eq(stmt.target, "*") == 1 || str_eq(stmt.op, "lval_assign") == 1 || (str_eq(stmt.target, "") == 1 && stmt.left != 0)
       @if stmt.left != 0 tc_check_expr(tc, stmt.left) @end
       val_da = stmt.value
       @if val_da == 0 val_da = stmt.expr @end

@@ -163,7 +163,7 @@ fn bare_emit_raw_bin_buf code_buf rodata_buf output_path
 
 //── 2. Freestanding ELF64 Kernel at Configurable Base Address (--target=elf-kernel) ──
 
-fn bare_emit_elf64_kernel_arch code_bytes rodata_bytes bss_size base_vaddr debug_line debug_info debug_abbrev eh_frame machine_id output_path
+fn bare_emit_elf64_kernel_ext code_bytes rodata_bytes bss_size base_vaddr debug_line debug_info debug_abbrev eh_frame machine_id elf_type_val output_path
     // WHY: freestanding ELF64 ET_EXEC kernel image parameterized by target e_machine
     // (62=EM_X86_64, 183=EM_AARCH64, 243=EM_RISCV), supporting arbitrary virtual/physical base
     // addresses (e.g. 0x100000, 0x40080000, 0x80200000, 0xFFFFFFFF80000000), zero Linux _start
@@ -272,11 +272,13 @@ fn bare_emit_elf64_kernel_arch code_bytes rodata_bytes bss_size base_vaddr debug
     shstr_idx = num_secs - 1
 
     bin = list()
-    // ELF64 Header (64 bytes, ET_EXEC=2, e_machine=eff_mach, e_phnum=3)
+    eff_etype = elf_type_val
+    if eff_etype <= 0 eff_etype = 2 end
+    // ELF64 Header (64 bytes, ET_EXEC=2 / ET_DYN=3, e_machine=eff_mach, e_phnum=3)
     push(bin, 127) push(bin, 69) push(bin, 76) push(bin, 70)
     push(bin, 2) push(bin, 1) push(bin, 1) push(bin, 0)
     bare_pad_to(bin, 16)
-    bare_push_u16(bin, 2)           // ET_EXEC
+    bare_push_u16(bin, eff_etype)   // ET_EXEC (2) or ET_DYN (3)
     bare_push_u16(bin, eff_mach)    // EM_X86_64(62) / EM_AARCH64(183) / EM_RISCV(243)
     bare_push_u32(bin, 1)           // EV_CURRENT
     bare_push_u64(bin, entry_vaddr) // e_entry
@@ -377,8 +379,11 @@ fn bare_emit_elf64_kernel_arch code_bytes rodata_bytes bss_size base_vaddr debug
     res.bw_error_msg = ""
     return res
 
+fn bare_emit_elf64_kernel_arch code_bytes rodata_bytes bss_size base_vaddr debug_line debug_info debug_abbrev eh_frame machine_id output_path
+    return bare_emit_elf64_kernel_ext(code_bytes, rodata_bytes, bss_size, base_vaddr, debug_line, debug_info, debug_abbrev, eh_frame, machine_id, 2, output_path)
+
 fn bare_emit_elf64_kernel code_bytes rodata_bytes bss_size base_vaddr debug_line debug_info debug_abbrev eh_frame output_path
-    return bare_emit_elf64_kernel_arch(code_bytes, rodata_bytes, bss_size, base_vaddr, debug_line, debug_info, debug_abbrev, eh_frame, 62, output_path)
+    return bare_emit_elf64_kernel_ext(code_bytes, rodata_bytes, bss_size, base_vaddr, debug_line, debug_info, debug_abbrev, eh_frame, 62, 2, output_path)
 
 //── 3. Dual Multiboot1+Multiboot2 32->64-bit Long-Mode Kernel (--target=multiboot2-bare / unikernel) ──
 

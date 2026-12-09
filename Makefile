@@ -51,10 +51,8 @@ build: bootstrap
 	@./bin/fondic src/tools/fondi_lsp.fd -O2 -o bin/fondi-lsp && chmod +x bin/fondi-lsp
 	@./bin/fondic src/tools/fondi_dbg.fd -O2 -o bin/fondi-dbg && chmod +x bin/fondi-dbg
 	@./bin/fondic src/tools/fondi_fmt.fd --kavach -O2 -o bin/fondi-fmt && chmod +x bin/fondi-fmt
-	@./bin/fondic src/tools/fondi_convert.fd -O2 -o bin/fondi-convert && chmod +x bin/fondi-convert
 	@./bin/fondic src/tools/fondi_doc.fd --kavach -O2 -o bin/fondi-doc && chmod +x bin/fondi-doc
 	@./bin/fondic src/tools/fondi_repl.fd -O2 -o bin/fondi-repl && chmod +x bin/fondi-repl
-	@./bin/fondic src/tools/fondi_migrate.fd -O2 -o bin/fondi-migrate && chmod +x bin/fondi-migrate
 	@./bin/fondic src/tools/fondi_inspect.fd --kavach -O2 -o bin/fondi-inspect && chmod +x bin/fondi-inspect
 	@./bin/fondic src/tools/fondi_os.fd -O2 -o bin/fondi-os && chmod +x bin/fondi-os
 	@./bin/fondic src/tools/fondi_build.fd -O2 -o bin/fondi-build && chmod +x bin/fondi-build
@@ -82,8 +80,6 @@ windows: build
 	@./bin/fondic src/tools/fondi_inspect.fd --target windows -o dist/fondi-inspect.exe
 	@./bin/fondic src/tools/fondi_build.fd --target windows -o dist/fondi-build.exe
 	@./bin/fondic tests/run_tests.fd --target windows -o dist/fondi-test.exe
-	@./bin/fondic src/tools/fondi_convert.fd --target windows -o dist/fondi-convert.exe
-	@./bin/fondic src/tools/fondi_migrate.fd --target windows -o dist/fondi-migrate.exe
 	@./bin/fondic src/tools/fondi_os.fd --target windows -o dist/fondi-os.exe
 	@rm -f dist/fondi-0.0.01-windows-x86_64.zip
 	@zip -q -r dist/fondi-0.0.01-windows-x86_64.zip dist/*.exe install.ps1 README.md LICENSE utso/ examples/ fondi.toml fondi.lock

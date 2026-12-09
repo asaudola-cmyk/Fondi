@@ -1,0 +1,15 @@
+// Fondi 0.0.01 Multi-OS Multi-Module Fixture: Entrypoint
+import "./math_mod"
+import "./fmt_mod"
+
+fn main() -> i64 uses [Io]
+    v = cm_sum_sq(3, 4)
+    if v != 25
+        return 1
+    end
+    if cm_acc(v, cm_square(5)) != 50
+        return 2
+    end
+    say "CROSS_MULTI_OK"
+    return 0
+end

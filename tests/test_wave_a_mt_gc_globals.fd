@@ -1,4 +1,5 @@
 #![loose]
+#![legacy_gc]
 //==============================================================================
 //FONDI WAVE A REGRESSION TEST: Multithreaded STW Auto-GC + Universal Top-Level Globals
 //100% Pure Fondi — Proves:

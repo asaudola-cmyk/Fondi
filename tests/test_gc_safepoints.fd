@@ -1,4 +1,5 @@
 #![loose]
+#![legacy_gc]
 //==============================================================================
 // FONDI FIRST 1.0.0 REGRESSION TEST: GC SAFEPOINTS & MEMORY WATERMARKS
 // Tests gc_collect, fondi_gc_collect, arena marks, and slab recycling

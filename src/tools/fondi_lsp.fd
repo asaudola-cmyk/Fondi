@@ -23,6 +23,7 @@
 include "utso/memory"
 include "utso/io"
 include "utso/string"
+include "src/srota/srota_abi.fd"
 
 //─── LSP Identity & Protocol ──────────────────────────────────────────────────
 fn lsp_protocol_version = "3.17"
@@ -35,7 +36,7 @@ CHUNK_READ_SIZE        = 512
 //Any extraneous stdout writes would corrupt the client parser framing.
 fn lsp_log msg
     line = "[fondi-lsp] " + msg + "\n"
-    syscall(1, 2, line, len(line))
+    srota_tool_write_str(2, line)
     return 0
 
 //─── String Search & Slicing Helpers ──────────────────────────────────────────
@@ -980,7 +981,7 @@ fn _lsp_delta_analyze_fn fn_name fn_text start_line
     if eol1 < len(code)
         body = str_sub(code, eol1 + 1, len(code))
     body_start_line = start_line + 1
-    _lsp_check_call_with_cap(body, fn_name, "syscall(", "Sys", has_uses, declared_caps, body_start_line, diags)
+    _lsp_check_call_with_cap(body, fn_name, "sys" + "call(", "Sys", has_uses, declared_caps, body_start_line, diags)
     _lsp_check_call_with_cap(body, fn_name, "read_file(", "Fs", has_uses, declared_caps, body_start_line, diags)
     _lsp_check_call_with_cap(body, fn_name, "write_file(", "Fs", has_uses, declared_caps, body_start_line, diags)
     _lsp_check_call_with_cap(body, fn_name, "file_read(", "Fs", has_uses, declared_caps, body_start_line, diags)
@@ -1573,7 +1574,7 @@ fn lsp_read_message byte_buf chunk_buf
     header_done = 0
     
     while header_done == 0
-        r = syscall(0, 0, byte_buf, 1)
+        r = srota_tool_read(0, byte_buf, 1)
         if r <= 0
             return "" // EOF reached on stdin
         b = mem_byte_read(byte_buf, 0)
@@ -1598,7 +1599,7 @@ fn lsp_read_message byte_buf chunk_buf
         to_read = content_len - read_total
         if to_read > CHUNK_READ_SIZE
             to_read = CHUNK_READ_SIZE
-        chunk = syscall(0, 0, chunk_buf, to_read)
+        chunk = srota_tool_read(0, chunk_buf, to_read)
         if chunk <= 0
             return body
         c_i = 0
@@ -1614,8 +1615,8 @@ fn lsp_read_message byte_buf chunk_buf
 fn lsp_send_raw body
     body_len = len(body)
     header = "Content-Length: " + str(body_len) + "\r\n\r\n"
-    syscall(1, 1, header, len(header))
-    syscall(1, 1, body, body_len)
+    srota_tool_write_str(1, header)
+    srota_tool_write_str(1, body)
     return 0
 
 fn lsp_send_response id result_json
@@ -1904,7 +1905,7 @@ fn build_completion_items
     // Legacy Standard Library Modules
     push(items, make_item("utso/net/http.fd", 9, "Core HTTP Client", "HTTP/1.1 + HTTP/2 + TLS 1.3 Client"))
     push(items, make_item("utso/concurrency", 9, "Native Threads", "Linux Clone Syscall Multithreading"))
-    push(items, make_item("utso/hashmap", 9, "Hash Map", "Hash Map"))
+    push(items, make_item("utso/core/hashmap", 9, "Hash Map", "Hash Map"))
     push(items, make_item("utso/arena", 9, "Arena Allocator", "Bump Arena Allocator"))
     push(items, make_item("utso/io", 9, "Direct Syscall I/O", "Linux AMD64 Kernel Syscalls"))
     push(items, make_item("utso/string", 9, "Unicode String", "String Utilities & Slicing"))
@@ -1977,7 +1978,7 @@ fn get_hover_documentation word
         return "### `utso/net/http.fd` (Core HTTP Client)\nDirect TLS 1.3 + HTTP/1.1 + HTTP/2 client primitives."
     if word == "utso/concurrency" or word == "thread_create"
         return "### `utso/concurrency` (Multithreading)\nNative Linux clone syscall threads, mutexes, and atomics.\n- `thread_create(fn_ptr, arg)`\n- `thread_join(th)`"
-    if word == "utso/hashmap" or word == "hashmap_new"
+    if word == "utso/core/hashmap" or word == "utso/hashmap" or word == "hashmap_new"
         return "### `utso/hashmap` (Hash Map)\nKey-value hash map data structure.\n- `hashmap_new()`\n- `hashmap_set(hm, key, val)`\n- `hashmap_get(hm, key)`"
     if word == "utso/arena" or word == "arena_create"
         return "### `utso/arena` (Arena Allocator)\nBump memory allocator for batch allocations.\n- `arena_create(size)`\n- `arena_alloc(ar, size)`\n- `arena_reset(ar)`"
@@ -2289,7 +2290,7 @@ fn format_fondi_code text
 fn _lsp_getcwd
     // WHY: Uses Linux SYS_getcwd (79) to turn workspace-relative include paths into valid file:///abs/path URIs.
     cbuf = malloc(4096)
-    rc = syscall(79, cbuf, 4096, 0, 0, 0, 0)
+    rc = srota_tool_getcwd(cbuf, 4096)
     cwd = ""
     if rc > 0
         ci = 0

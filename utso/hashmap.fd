@@ -1,6 +1,0 @@
-//==============================================================================
-// FONDI PRIMITIVE: LINEAR-PROBING HASHMAP (utso/hashmap.fd)
-// 100% Pure Silicon Machine Code | O(1) Key-Value Store Primitives
-//==============================================================================
-
-include "utso/core/hashmap.fd"

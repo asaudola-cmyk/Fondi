@@ -38,6 +38,9 @@ fn SROTA_LSYS_IO_URING_ENTER() -> i64   return 24 end
 fn SROTA_LSYS_IO_URING_REG() -> i64     return 25 end
 fn SROTA_LSYS_PREAD64() -> i64          return 26 end
 fn SROTA_LSYS_PWRITE64() -> i64         return 27 end
+fn SROTA_LSYS_OPEN() -> i64             return 28 end
+fn SROTA_LSYS_FSYNC() -> i64            return 29 end
+fn SROTA_LSYS_FORK() -> i64             return 30 end
 
 fn srota_linux_sysno(arch_id: i64, key: i64) -> i64
     // WHY: Maps canonical operation keys to exact Linux kernel ABI syscall numbers
@@ -70,6 +73,9 @@ fn srota_linux_sysno(arch_id: i64, key: i64) -> i64
         if key == 25 return 427 end
         if key == 26 return 17  end
         if key == 27 return 18  end
+        if key == 28 return 2   end
+        if key == 29 return 74  end
+        if key == 30 return 57  end
         return -1
     end
     // AArch64 and RV64 share Linux asm-generic/unistd.h syscall numbers
@@ -101,6 +107,9 @@ fn srota_linux_sysno(arch_id: i64, key: i64) -> i64
         if key == 25 return 427 end
         if key == 26 return 67  end
         if key == 27 return 68  end
+        if key == 28 return 56  end
+        if key == 29 return 82  end
+        if key == 30 return 220 end
         return -1
     end
     return -1
@@ -180,14 +189,14 @@ fn srota_linux_uring_setup(entries: i64, arch_id: i64) -> LinuxUringHandle uses 
     h.luh_cq_cqes_off = 0
     h.luh_ring = srota_ring_new(SROTA_OS_LINUX(), arch_id, n_ent)
 
-    params = silicon_srota_syscall6(9, 0, 4096, 3, 34, -1, 0)
+    params = silicon_srota_syscall6(srota_linux_sysno(arch_id, SROTA_LSYS_MMAP()), 0, 4096, 3, 34, -1, 0)
     if params > 0
         zi = 0
         while zi < 256
             silicon_srota_byte_write(params, zi, 0)
             zi = zi + 1
         end
-        rfd = silicon_srota_syscall6(425, n_ent, params, 0, 0, 0, 0)
+        rfd = silicon_srota_syscall6(srota_linux_sysno(arch_id, SROTA_LSYS_IO_URING_SETUP()), n_ent, params, 0, 0, 0, 0)
         if rfd >= 0
             sq_ent = silicon_srota_u32_read(params, 0)
             cq_ent = silicon_srota_u32_read(params, 4)
@@ -204,9 +213,9 @@ fn srota_linux_uring_setup(entries: i64, arch_id: i64) -> LinuxUringHandle uses 
             cq_sz = _srota_page_align(cq_co + (cq_ent * 16))
             sqes_sz = _srota_page_align(sq_ent * 64)
 
-            p_sq = silicon_srota_syscall6(9, 0, sq_sz, 3, 1, rfd, 0)
-            p_cq = silicon_srota_syscall6(9, 0, cq_sz, 3, 1, rfd, 134217728)
-            p_sqes = silicon_srota_syscall6(9, 0, sqes_sz, 3, 1, rfd, 268435456)
+            p_sq = silicon_srota_syscall6(srota_linux_sysno(arch_id, SROTA_LSYS_MMAP()), 0, sq_sz, 3, 1, rfd, 0)
+            p_cq = silicon_srota_syscall6(srota_linux_sysno(arch_id, SROTA_LSYS_MMAP()), 0, cq_sz, 3, 1, rfd, 134217728)
+            p_sqes = silicon_srota_syscall6(srota_linux_sysno(arch_id, SROTA_LSYS_MMAP()), 0, sqes_sz, 3, 1, rfd, 268435456)
 
             if p_sq > 0 and p_cq > 0 and p_sqes > 0
                 h.luh_fd = rfd
@@ -236,17 +245,17 @@ fn srota_linux_uring_setup(entries: i64, arch_id: i64) -> LinuxUringHandle uses 
                 return h
             end
             if p_sq > 0
-                silicon_srota_syscall6(11, p_sq, sq_sz, 0, 0, 0, 0)
+                silicon_srota_syscall6(srota_linux_sysno(arch_id, SROTA_LSYS_MUNMAP()), p_sq, sq_sz, 0, 0, 0, 0)
             end
             if p_cq > 0
-                silicon_srota_syscall6(11, p_cq, cq_sz, 0, 0, 0, 0)
+                silicon_srota_syscall6(srota_linux_sysno(arch_id, SROTA_LSYS_MUNMAP()), p_cq, cq_sz, 0, 0, 0, 0)
             end
             if p_sqes > 0
-                silicon_srota_syscall6(11, p_sqes, sqes_sz, 0, 0, 0, 0)
+                silicon_srota_syscall6(srota_linux_sysno(arch_id, SROTA_LSYS_MUNMAP()), p_sqes, sqes_sz, 0, 0, 0, 0)
             end
-            silicon_srota_syscall6(3, rfd, 0, 0, 0, 0, 0)
+            silicon_srota_syscall6(srota_linux_sysno(arch_id, SROTA_LSYS_CLOSE()), rfd, 0, 0, 0, 0, 0)
         end
-        silicon_srota_syscall6(11, params, 4096, 0, 0, 0, 0)
+        silicon_srota_syscall6(srota_linux_sysno(arch_id, SROTA_LSYS_MUNMAP()), params, 4096, 0, 0, 0, 0)
     end
     return h
 end
@@ -276,21 +285,21 @@ fn _srota_linux_exec_sync_sqe(sqe: SrotaSqe) -> i64 uses [Silicon]
     if op == 0
         return 0
     elif op == 22
-        r = silicon_srota_syscall6(17, sqe.ss_fd, sqe.ss_addr, sqe.ss_len, sqe.ss_off, 0, 0)
+        r = silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_PREAD64()), sqe.ss_fd, sqe.ss_addr, sqe.ss_len, sqe.ss_off, 0, 0)
         if r == -29
-            r = silicon_srota_syscall6(0, sqe.ss_fd, sqe.ss_addr, sqe.ss_len, 0, 0, 0)
+            r = silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_READ()), sqe.ss_fd, sqe.ss_addr, sqe.ss_len, 0, 0, 0)
         end
         return r
     elif op == 23
-        w = silicon_srota_syscall6(18, sqe.ss_fd, sqe.ss_addr, sqe.ss_len, sqe.ss_off, 0, 0)
+        w = silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_PWRITE64()), sqe.ss_fd, sqe.ss_addr, sqe.ss_len, sqe.ss_off, 0, 0)
         if w == -29
-            w = silicon_srota_syscall6(1, sqe.ss_fd, sqe.ss_addr, sqe.ss_len, 0, 0, 0)
+            w = silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_WRITE()), sqe.ss_fd, sqe.ss_addr, sqe.ss_len, 0, 0, 0)
         end
         return w
     elif op == 19
-        return silicon_srota_syscall6(3, sqe.ss_fd, 0, 0, 0, 0, 0)
+        return silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_CLOSE()), sqe.ss_fd, 0, 0, 0, 0, 0)
     elif op == 3
-        return silicon_srota_syscall6(74, sqe.ss_fd, 0, 0, 0, 0, 0)
+        return silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_FSYNC()), sqe.ss_fd, 0, 0, 0, 0, 0)
     end
     return -38
 end
@@ -338,9 +347,9 @@ fn srota_linux_uring_enter(h: LinuxUringHandle) -> i64 uses [Silicon]
         return 0
     end
     if h.luh_kernel_mapped == 1 and h.luh_fd >= 0
-        rc = silicon_srota_syscall6(426, h.luh_fd, sub, sub, 1, 0, 0)
+        rc = silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_IO_URING_ENTER()), h.luh_fd, sub, sub, 1, 0, 0)
         while rc == -4
-            rc = silicon_srota_syscall6(426, h.luh_fd, sub, sub, 1, 0, 0)
+            rc = silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_IO_URING_ENTER()), h.luh_fd, sub, sub, 1, 0, 0)
         end
         if rc >= 0
             srota_linux_uring_reap_cqes(h)
@@ -372,23 +381,23 @@ fn srota_linux_uring_close(h: LinuxUringHandle) -> i64 uses [Silicon]
         return 0
     end
     if h.luh_sqes_ptr > 0 and h.luh_sqes_sz > 0
-        silicon_srota_syscall6(11, h.luh_sqes_ptr, h.luh_sqes_sz, 0, 0, 0, 0)
+        silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_MUNMAP()), h.luh_sqes_ptr, h.luh_sqes_sz, 0, 0, 0, 0)
         h.luh_sqes_ptr = 0
     end
     if h.luh_cq_ptr > 0 and h.luh_cq_sz > 0
-        silicon_srota_syscall6(11, h.luh_cq_ptr, h.luh_cq_sz, 0, 0, 0, 0)
+        silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_MUNMAP()), h.luh_cq_ptr, h.luh_cq_sz, 0, 0, 0, 0)
         h.luh_cq_ptr = 0
     end
     if h.luh_sq_ptr > 0 and h.luh_sq_sz > 0
-        silicon_srota_syscall6(11, h.luh_sq_ptr, h.luh_sq_sz, 0, 0, 0, 0)
+        silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_MUNMAP()), h.luh_sq_ptr, h.luh_sq_sz, 0, 0, 0, 0)
         h.luh_sq_ptr = 0
     end
     if h.luh_params_ptr > 0
-        silicon_srota_syscall6(11, h.luh_params_ptr, 4096, 0, 0, 0, 0)
+        silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_MUNMAP()), h.luh_params_ptr, 4096, 0, 0, 0, 0)
         h.luh_params_ptr = 0
     end
     if h.luh_kernel_mapped == 1 and h.luh_fd >= 0
-        silicon_srota_syscall6(3, h.luh_fd, 0, 0, 0, 0, 0)
+        silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_CLOSE()), h.luh_fd, 0, 0, 0, 0, 0)
         h.luh_fd = -1
     end
     h.luh_kernel_mapped = 0
@@ -401,7 +410,7 @@ fn srota_linux_mmap(bytes: i64, prot: i64, flags: i64) -> i64 uses [Silicon]
         return -1
     end
     aligned = _srota_page_align(bytes)
-    addr = silicon_srota_syscall6(9, 0, aligned, prot, flags, -1, 0)
+    addr = silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_MMAP()), 0, aligned, prot, flags, -1, 0)
     if addr <= 0
         return -1
     end
@@ -425,7 +434,7 @@ fn srota_linux_futex_wait(word_ptr: i64, expected: i64) -> i64 uses [Silicon]
         return -1
     end
     // SYS_futex = 202, FUTEX_WAIT_PRIVATE = 128
-    return silicon_srota_syscall6(202, word_ptr, 128, expected, 0, 0, 0)
+    return silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_FUTEX()), word_ptr, 128, expected, 0, 0, 0)
 end
 
 fn srota_linux_futex_wake(word_ptr: i64, max_wake: i64) -> i64 uses [Silicon]
@@ -433,7 +442,7 @@ fn srota_linux_futex_wake(word_ptr: i64, max_wake: i64) -> i64 uses [Silicon]
         return -1
     end
     // SYS_futex = 202, FUTEX_WAKE_PRIVATE = 129
-    return silicon_srota_syscall6(202, word_ptr, 129, max_wake, 0, 0, 0)
+    return silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_FUTEX()), word_ptr, 129, max_wake, 0, 0, 0)
 end
 
 fn srota_linux_entropy_fill(buf_ptr: i64, nbytes: i64) -> i64 uses [Silicon]
@@ -445,23 +454,23 @@ fn srota_linux_spawn_exec(path_ptr: str, argv_ptr: i64, envp_ptr: i64) -> i64 us
     if len(path_ptr) == 0 or srota_path_is_safe(path_ptr) == 0
         return -1
     end
-    st = silicon_srota_syscall6(9, 0, 4096, 3, 34, -1, 0)
+    st = silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_MMAP()), 0, 4096, 3, 34, -1, 0)
     if st <= 0
         return -1
     end
     silicon_srota_word_write(st, 0, 0)
-    pid = silicon_srota_syscall6(57, 0, 0, 0, 0, 0, 0)
+    pid = silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_FORK()), 0, 0, 0, 0, 0, 0)
     if pid == 0
-        silicon_srota_syscall_path(59, path_ptr, argv_ptr, envp_ptr)
-        silicon_srota_syscall6(60, 127, 0, 0, 0, 0, 0)
+        silicon_srota_syscall_path(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_EXECVE()), path_ptr, argv_ptr, envp_ptr)
+        silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_EXIT()), 127, 0, 0, 0, 0, 0)
     end
     if pid < 0
-        silicon_srota_syscall6(11, st, 4096, 0, 0, 0, 0)
+        silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_MUNMAP()), st, 4096, 0, 0, 0, 0)
         return -1
     end
-    silicon_srota_syscall6(61, pid, st, 0, 0, 0, 0)
+    silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_WAIT4()), pid, st, 0, 0, 0, 0)
     raw = silicon_srota_word_read(st, 0)
-    silicon_srota_syscall6(11, st, 4096, 0, 0, 0, 0)
+    silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_MUNMAP()), st, 4096, 0, 0, 0, 0)
     sig = raw & 127
     if sig != 0
         return 128 + sig
@@ -474,16 +483,16 @@ fn srota_linux_hwcap_dit() -> i64 uses [Silicon]
     // 1. Queries kernel SYS_prctl (157, PR_GET_SPECULATION_CTRL=52, 0).
     // 2. Also scans /proc/self/auxv AT_HWCAP (type 16) for ARM64 HWCAP_DIT (1 << 24)
     //    without ever emitting privileged WRMSR or MSR DIT instructions.
-    pr = silicon_srota_syscall6(157, 52, 0, 0, 0, 0, 0)
+    pr = silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_PRCTL()), 52, 0, 0, 0, 0, 0)
     dit_bits = 0
     if pr >= 0
         dit_bits = pr & 15
     end
-    fd = silicon_srota_syscall_path(2, "/proc/self/auxv", 0, 0)
+    fd = silicon_srota_syscall_path(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_OPEN()), "/proc/self/auxv", 0, 0)
     if fd >= 0
-        buf = silicon_srota_syscall6(9, 0, 4096, 3, 34, -1, 0)
+        buf = silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_MMAP()), 0, 4096, 3, 34, -1, 0)
         if buf > 0
-            nread = silicon_srota_syscall6(0, fd, buf, 4096, 0, 0, 0)
+            nread = silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_READ()), fd, buf, 4096, 0, 0, 0)
             off = 0
             while off + 16 <= nread
                 a_type = silicon_srota_word_read(buf, off)
@@ -496,9 +505,9 @@ fn srota_linux_hwcap_dit() -> i64 uses [Silicon]
                 end
                 off = off + 16
             end
-            silicon_srota_syscall6(11, buf, 4096, 0, 0, 0, 0)
+            silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_MUNMAP()), buf, 4096, 0, 0, 0, 0)
         end
-        silicon_srota_syscall6(3, fd, 0, 0, 0, 0, 0)
+        silicon_srota_syscall6(srota_linux_sysno(SROTA_ARCH_X86_64(), SROTA_LSYS_CLOSE()), fd, 0, 0, 0, 0, 0)
     end
     return dit_bits
 end

@@ -11,6 +11,7 @@
 
 include "utso/io"
 include "utso/memory"
+include "src/srota/srota_abi.fd"
 
 //── 1. Data Structures ───────────────────────────────────────────────────────
 
@@ -27,24 +28,24 @@ struct DocItem
 
 //── 2. Memory & String Primitives ────────────────────────────────────────────
 
-//WHY: Hardware boundary for direct kernel memory/file syscalls under --kavach.
+//WHY: Hardware boundary for direct kernel memory/file ops via Srota ABI under --kavach.
 fn silicon_mmap_buf size
-    return syscall(9, 0, size, 3, 34, -1, 0)
+    return srota_tool_mmap(size)
 
 fn silicon_munmap_buf ptr size
-    return syscall(11, ptr, size, 0, 0, 0, 0)
+    return srota_tool_munmap(ptr, size)
 
 fn silicon_open_ro path
-    return syscall(2, path, 0, 0, 0, 0, 0)
+    return srota_tool_open_ro(path)
 
 fn silicon_read_fd fd buf cap
-    return syscall(0, fd, buf, cap, 0, 0, 0)
+    return srota_tool_read(fd, buf, cap)
 
 fn silicon_getdents64 dfd buf cap
-    return syscall(217, dfd, buf, cap, 0, 0, 0)
+    return srota_tool_getdents64(dfd, buf, cap)
 
 fn silicon_close_fd fd
-    return syscall(3, fd, 0, 0, 0, 0, 0)
+    return srota_tool_close(fd)
 
 fn silicon_mem_byte_read ptr off
     return mem_byte_read(ptr, off)

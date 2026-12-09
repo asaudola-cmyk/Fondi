@@ -20,10 +20,11 @@ include "src/compiler/cmc/cmc_frontend.fd"
 //── 1. Recursive Dependency Scanner & Source Bundler ─────────────────────────
 
 fn compiler_driver_dirname p
-    // WHY: Pure string path directory extractor with zero external dependencies.
+    // WHY: Pure string path directory extractor handling both POSIX '/' and Windows '\'.
     i = len(p) - 1
     while i >= 0
-        if mem_byte_read(p, i) == 47 // 47 is '/'
+        ch = mem_byte_read(p, i) & 255
+        if ch == 47 or ch == 92 // '/' or '\'
             if i == 0
                 return "/"
             return str_sub(p, 0, i)
@@ -173,7 +174,7 @@ fn compiler_driver_resolve_std target
     if target == "mul/crypto" or target == "মূল/ক্রিপ্টো" or target == "library/std/crypto" or target == "utso/std/crypto" return "utso/std/crypto.fd"
     if target == "mul/blake3" or target == "library/std/blake3" or target == "utso/std/blake3" return "utso/std/blake3.fd"
     if target == "mul/argon2id" or target == "library/std/argon2id" or target == "utso/std/argon2id" return "utso/std/argon2id.fd"
-    if target == "mul/deflate" or target == "library/std/deflate" or target == "utso/std/deflate" return "utso/std/deflate.fd"
+    if target == "mul/deflate" or target == "library/std/deflate" or target == "utso/std/deflate" return "utso/core/deflate.fd"
     if target == "mul/json" or target == "library/std/json" or target == "utso/std/json" return "utso/std/json.fd"
     if target == "mul/toml" or target == "library/std/toml" or target == "utso/std/toml" return "utso/std/toml.fd"
     if target == "mul/abi" or target == "মূল/বাহ্যিক" or target == "library/std/abi" or target == "utso/std/abi" return "utso/std/abi.fd"
@@ -194,7 +195,7 @@ fn compiler_driver_resolve_std target
     if target == "utso/syscalls" or target == "utso/syscalls.fd" or target == "utso/os" return "utso/syscalls.fd"
     if target == "utso/time" or target == "utso/time.fd" return "utso/time.fd"
     if target == "utso/fmt" or target == "utso/fmt.fd" return "utso/fmt.fd"
-    if target == "utso/hashmap" or target == "utso/hashmap.fd" return "utso/hashmap.fd"
+    if target == "utso/hashmap" or target == "utso/hashmap.fd" return "utso/core/hashmap.fd"
     if target == "utso/arena" or target == "utso/arena.fd" return "utso/arena.fd"
     if target == "utso/error" or target == "utso/error.fd" return "utso/error.fd"
     if target == "utso/option" or target == "utso/option.fd" return "utso/option.fd"
@@ -267,7 +268,7 @@ fn compiler_driver_resolve_std target
     end
     if target == "std/blake3" return "utso/std/blake3.fd" end
     if target == "std/argon2id" return "utso/std/argon2id.fd" end
-    if target == "std/deflate" return "utso/std/deflate.fd" end
+    if target == "std/deflate" return "utso/core/deflate.fd" end
     if target == "std/flow" return "utso/std/flow.fd" end
     if target == "std/ring_io" return "utso/std/ring_io.fd" end
     if target == "std/fs" return "utso/std/fs.fd" end
@@ -286,7 +287,7 @@ fn compiler_driver_resolve_std target
     if target == "std/str.fd" or target == "std/str" return "utso/string.fd"
     if target == "std/math.fd" or target == "std/math" return "utso/math.fd"
     if target == "std/arena.fd" or target == "std/arena" return "utso/arena.fd"
-    if target == "std/hashmap.fd" or target == "std/hashmap" return "utso/hashmap.fd"
+    if target == "std/hashmap.fd" or target == "std/hashmap" return "utso/core/hashmap.fd"
     if target == "std/fmt.fd" or target == "std/fmt" return "utso/fmt.fd"
     if target == "std/time.fd" or target == "std/time" return "utso/time.fd"
     if target == "std/json.fd" or target == "std/json" return "utso/core/json.fd"
@@ -352,7 +353,7 @@ fn compiler_driver_get_env name
 
 fn compiler_driver_strip_trailing_slash s
     n = len(s)
-    while n > 1 and mem_byte_read(s, n - 1) == 47
+    while n > 1 and ((mem_byte_read(s, n - 1) & 255) == 47 or (mem_byte_read(s, n - 1) & 255) == 92)
         n = n - 1
     end
     if n < len(s)
@@ -484,6 +485,22 @@ fn compiler_driver_resolve_path inc_target cur_dir fondi_root
             if file_exists(r_norm + "/" + inc_target + ".fd") == 1 return r_norm + "/" + inc_target + ".fd"
             if file_exists(r_norm + "/" + inc_target) == 1 return r_norm + "/" + inc_target
         end
+    end
+
+    // Normalize backslash separators and strip redundant leading ./ segments for deterministic diamond imports.
+    clean_inc = inc_target
+    was_dot_rel = 0
+    while len(clean_inc) >= 2 and mem_byte_read(clean_inc, 0) == 46 and ((mem_byte_read(clean_inc, 1) & 255) == 47 or (mem_byte_read(clean_inc, 1) & 255) == 92)
+        was_dot_rel = 1
+        clean_inc = str_sub(clean_inc, 2, len(clean_inc))
+    end
+    inc_target = clean_inc
+
+    if was_dot_rel == 1 and cur_dir != "." and len(cur_dir) > 0
+        if file_exists(cur_dir + "/" + inc_target + ".fd") == 1
+            return cur_dir + "/" + inc_target + ".fd"
+        if file_exists(cur_dir + "/" + inc_target) == 1
+            return cur_dir + "/" + inc_target
     end
 
     // Tier 1: CWD & relative project path first (.fd, then raw path)
@@ -2263,37 +2280,87 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
     // bit 3 (8): --strict-proof, bit 4 (16): --kavach, bit 5 (32): --strict-types,
     // bit 6 (64): --freestanding / --no-runtime, bit 7 (128): --ssa-codegen,
     // bit 8 (256): --prove, bit 9 (512): --loose, bit 10 (1024): .fd strict-by-default,
-    // bit 11 (2048): --no-gc / --kshetra, bit 12 (4096): --fuzz-cov.
-    if len(src_path) >= 3 and str_sub(src_path, len(src_path) - 3, len(src_path)) == ".fd"
-        if ((mode_flags / 512) % 2) == 0 and ((mode_flags / 1024) % 2) == 0
-            hdr_fd = file_read(src_path)
-            if len(hdr_fd) >= 9 and str_sub(hdr_fd, 0, 9) == "#![loose]"
-                mode_flags = mode_flags + 512
-            else
-                mode_flags = mode_flags + 1024
-            end
-            hdr_n_chk = len(hdr_fd)
-            if hdr_n_chk > 512 hdr_n_chk = 512 end
-            if hdr_n_chk >= 9 and str_contains(str_sub(hdr_fd, 0, hdr_n_chk), "#![no_gc]") == 1
-                if ((mode_flags / 2048) % 2) == 0
-                    mode_flags = mode_flags + 2048
-                end
-            end
-        elif ((mode_flags / 2048) % 2) == 0
-            hdr_fd2 = file_read(src_path)
-            hdr_n2 = len(hdr_fd2)
-            if hdr_n2 > 512 hdr_n2 = 512 end
-            if hdr_n2 >= 9 and str_contains(str_sub(hdr_fd2, 0, hdr_n2), "#![no_gc]") == 1
-                mode_flags = mode_flags + 2048
-            end
-        end
-    end
+    // bit 11 (2048): --no-gc / --kshetra, bit 12 (4096): --fuzz-cov,
+    // bit 13 (8192): --no-ambient, bit 14 (16384): --allow-ambient-bridge, bit 15 (32768): --legacy-gc.
     fondi_root = compiler_driver_get_fondi_root()
     if file_exists(src_path) == 0
         if len(fondi_root) > 0 and fondi_root != "."
             if file_exists(fondi_root + "/" + src_path) == 1
                 src_path = fondi_root + "/" + src_path
             end
+        end
+    end
+    if len(src_path) >= 3 and str_sub(src_path, len(src_path) - 3, len(src_path)) == ".fd"
+        hdr_fd = sutra_read_head_512(src_path)
+        if ((mode_flags / 512) % 2) == 0 and ((mode_flags / 1024) % 2) == 0
+            if len(hdr_fd) >= 9 and str_sub(hdr_fd, 0, 9) == "#![loose]"
+                mode_flags = mode_flags + 512
+            else
+                mode_flags = mode_flags + 1024
+            end
+        end
+        if len(hdr_fd) >= 9
+            if ((mode_flags / 2048) % 2) == 0 and str_contains(hdr_fd, "#![no_gc]") == 1
+                mode_flags = mode_flags + 2048
+            end
+            if ((mode_flags / 16384) % 2) == 0 and str_contains(hdr_fd, "#![allow_ambient_bridge]") == 1
+                mode_flags = mode_flags + 16384
+            end
+            if ((mode_flags / 32768) % 2) == 0 and str_contains(hdr_fd, "#![legacy_gc]") == 1
+                mode_flags = mode_flags + 32768
+            end
+        end
+        // Zero Ambient Authority default for strict .fd unless --loose or --allow-ambient-bridge
+        if ((mode_flags / 1024) % 2) == 1 and ((mode_flags / 512) % 2) == 0 and ((mode_flags / 16384) % 2) == 0 and ((mode_flags / 8192) % 2) == 0
+            mode_flags = mode_flags + 8192
+        end
+    end
+    env_no_cache = compiler_driver_get_env("FONDI_NO_CACHE")
+    cache_disabled = g_driver_no_cache
+    if env_no_cache != 0 and (env_no_cache == "1" or env_no_cache == "true")
+        cache_disabled = 1
+    end
+    active_cache_dir = ""
+    explicit_cache_dir = 0
+    sutra_dir = ""
+    if cache_disabled == 0
+        active_cache_dir = g_driver_cache_dir
+        if len(active_cache_dir) == 0
+            env_cd = compiler_driver_get_env("FONDI_CACHE_DIR")
+            if env_cd != 0 and len(env_cd) > 0
+                active_cache_dir = env_cd
+            end
+        end
+        if len(active_cache_dir) > 0
+            explicit_cache_dir = 1
+        else
+            active_cache_dir = ".sutra"
+        end
+        sutra_dir = ".sutra"
+        if explicit_cache_dir == 1
+            sutra_dir = active_cache_dir + "/sutra"
+        end
+    end
+    // Stat-first Sutra L1 fast path (<50ms): check <sutra>/meta/graph.idx BEFORE reading/bundling dependencies.
+    graph_cfg_key = ""
+    if cache_disabled == 0 and len(out_path) > 0 and len(sutra_dir) > 0
+        graph_cfg_key = sutra_sha256_hex(fdg_compiler_fingerprint() + "|" + src_path + "|" + str(target_arch) + "|" + str(opt_level) + "|" + str(emit_fmt) + "|" + str(mode_flags) + "|" + str(g_driver_base_vaddr) + "|" + g_driver_entry_sym + "|" + str(g_driver_sim_seed))
+        fast_skey = sutra_graph_idx_lookup(sutra_dir, graph_cfg_key)
+        if len(fast_skey) == 64 and sutra_store_lookup_fast(sutra_dir, fast_skey, out_path) == 1
+            s_meta_f = sutra_store_read_meta(sutra_dir, fast_skey)
+            if len(s_meta_f) > 0 and str_contains(s_meta_f, "--ssa-codegen active:") == 1
+                say s_meta_f
+            end
+            sf_res = compiler_result_new()
+            sf_res.res_success = 1
+            sf_res.res_stage_reached = PIPELINE_STAGE_COMPLETE()
+            sf_fd = sys_open(out_path, 0, 0)
+            if sf_fd >= 0
+                sf_sz = sys_lseek(sf_fd, 0, 2)
+                sys_close(sf_fd)
+                if sf_sz > 0 sf_res.res_output_bytes = sf_sz end
+            end
+            return sf_res
         end
     end
     visited = list()
@@ -2310,28 +2377,18 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
     end
     // Expand first-class CMC constructs (@delta, @grad, bij <->, lattice, budget [...], Shannon tables)
     source_code = cmc_preprocess_source(source_code)
-
-    env_no_cache = compiler_driver_get_env("FONDI_NO_CACHE")
-    cache_disabled = g_driver_no_cache
-    if env_no_cache != 0 and (env_no_cache == "1" or env_no_cache == "true")
-        cache_disabled = 1
-    end
-    active_cache_dir = ""
-    explicit_cache_dir = 0
-    if cache_disabled == 0
-        active_cache_dir = g_driver_cache_dir
-        if len(active_cache_dir) == 0
-            env_cd = compiler_driver_get_env("FONDI_CACHE_DIR")
-            if env_cd != 0 and len(env_cd) > 0
-                active_cache_dir = env_cd
+    if G_CMC_ROOTCAP_LINES > 0 and G_DRV_UTSO_RANGES != 0
+        rc_i = 0
+        while rc_i < G_DRV_UTSO_RANGES.len()
+            if G_DRV_UTSO_RANGES[rc_i] >= G_CMC_ROOTCAP_START
+                G_DRV_UTSO_RANGES[rc_i] = G_DRV_UTSO_RANGES[rc_i] + G_CMC_ROOTCAP_LINES
             end
+            rc_i = rc_i + 1
         end
-        if len(active_cache_dir) > 0
-            explicit_cache_dir = 1
-        else
-            active_cache_dir = ".sutra"
-        end
+        push(G_DRV_UTSO_RANGES, G_CMC_ROOTCAP_START)
+        push(G_DRV_UTSO_RANGES, G_CMC_ROOTCAP_START + G_CMC_ROOTCAP_LINES - 1)
     end
+
     cfg = compiler_config_new(src_path, out_path, target_arch, opt_level, emit_fmt, 0)
     cfg.cfg_debug_mode = mode_flags % 2
     cfg.cfg_no_pie = (mode_flags / 2) % 2
@@ -2348,7 +2405,11 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
     cfg.cfg_fuzz_cov = (mode_flags / 4096) % 2
     cfg.cfg_no_ambient = (mode_flags / 8192) % 2
     cfg.cfg_allow_ambient_bridge = (mode_flags / 16384) % 2
-    if cfg.cfg_no_gc == 1
+    cfg.cfg_legacy_gc = (mode_flags / 32768) % 2
+    if cfg.cfg_legacy_gc == 0
+        cfg.cfg_no_gc = 1
+    end
+    if ((mode_flags / 2048) % 2) == 1
         cfg.cfg_strict_ownership = 1
         cfg.cfg_strict_proof = 1
     end
@@ -2358,14 +2419,10 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
     cfg.cfg_base_vaddr = g_driver_base_vaddr
     cfg.cfg_entry_sym = g_driver_entry_sym
     cfg.cfg_utso_ranges = G_DRV_UTSO_RANGES
+    cfg.cfg_sim_seed = g_driver_sim_seed
     // Alpha-normalized Sutra Semantic Merkle `.sutra/` store + legacy `.fdg` cache
-    sutra_dir = ""
     sutra_key = ""
-    if cache_disabled == 0 and len(out_path) > 0
-        sutra_dir = ".sutra"
-        if explicit_cache_dir == 1
-            sutra_dir = active_cache_dir + "/sutra"
-        end
+    if cache_disabled == 0 and len(out_path) > 0 and len(sutra_dir) > 0
         sutra_path_tag = ""
         if (mode_flags % 2) != 0
             sutra_path_tag = "|" + src_path
@@ -2377,10 +2434,13 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
         if len(alpha_hex) != 64
             alpha_hex = sutra_alpha_normalize_and_hash(source_code)
         end
-        sutra_key = sutra_sha256_hex(fdg_compiler_fingerprint() + "|" + alpha_hex + "|" + str(target_arch) + "|" + str(opt_level) + "|" + str(emit_fmt) + "|" + str(mode_flags) + "|" + str(g_driver_base_vaddr) + "|" + g_driver_entry_sym + sutra_path_tag)
+        sutra_key = sutra_sha256_hex(fdg_compiler_fingerprint() + "|" + alpha_hex + "|" + str(target_arch) + "|" + str(opt_level) + "|" + str(emit_fmt) + "|" + str(mode_flags) + "|" + str(g_driver_base_vaddr) + "|" + g_driver_entry_sym + "|" + str(g_driver_sim_seed) + sutra_path_tag)
         if sutra_store_lookup(sutra_dir, sutra_key, out_path) == 1
+            if len(graph_cfg_key) == 64
+                sutra_graph_idx_save(sutra_dir, graph_cfg_key, sutra_key, G_DRV_GRAPH_PATHS)
+            end
             s_meta = sutra_store_read_meta(sutra_dir, sutra_key)
-            if len(s_meta) > 0 and str_contains(s_meta, "[x86_synth]") == 1
+            if len(s_meta) > 0 and str_contains(s_meta, "--ssa-codegen active:") == 1
                 say s_meta
             end
             s_res = compiler_result_new()
@@ -2412,11 +2472,23 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
     res = compiler_pipeline_execute(cfg, source_code)
     if res.res_success == 1 and len(sutra_key) > 0
         sutra_meta_str = src_path
-        last_ssa_log = x86_synth_get_last_ssa_log()
-        if target_arch == TARGET_ID_X86_64() and last_ssa_log != 0 and len(last_ssa_log) > 0
+        last_ssa_log = ""
+        if target_arch == TARGET_ID_X86_64()
+            last_ssa_log = x86_synth_get_last_ssa_log()
+        elif target_arch == TARGET_ID_ARM64()
+            last_ssa_log = arm64_synth_get_last_ssa_log()
+        elif target_arch == TARGET_ID_RISCV64()
+            last_ssa_log = riscv64_synth_get_last_ssa_log()
+        elif target_arch == TARGET_ID_WASM()
+            last_ssa_log = wasm_synth_get_last_ssa_log()
+        end
+        if last_ssa_log != 0 and len(last_ssa_log) > 0
             sutra_meta_str = last_ssa_log
         end
         sutra_store_commit(sutra_dir, sutra_key, out_path, sutra_meta_str)
+        if len(graph_cfg_key) == 64
+            sutra_graph_idx_save(sutra_dir, graph_cfg_key, sutra_key, G_DRV_GRAPH_PATHS)
+        end
     end
     if res.res_success == 1 and len(fdg_cache_path) > 0
         fdg_write_cache(active_cache_dir, fdg_cache_path, fdg_key_hex, out_path)

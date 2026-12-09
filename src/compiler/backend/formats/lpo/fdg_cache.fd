@@ -15,7 +15,7 @@
 
 import "utso/syscalls"
 
-G_FDG_COMP_FP = ""
+global G_FDG_COMP_FP = ""
 
 fn fdg_ror32 x n
     v = x & 4294967295

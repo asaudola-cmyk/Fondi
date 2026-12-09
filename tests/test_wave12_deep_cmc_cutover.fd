@@ -147,14 +147,14 @@ fn w12_test_2_win64_bss_pdata_and_macos_zero_svc() -> i64 {
     mac_src = "/tmp/w12_mac_zero_svc.fd"
     mac_bin = "/tmp/w12_mac_zero_svc.macho"
 
-    file_write(win_src, "@bss G_W12_BIG 16384\nfn silicon_w12_rw() -> i64\n    mem_word_write(G_W12_BIG, 16000, 98765)\n    return mem_word_read(G_W12_BIG, 16000)\nend\nfn main() -> i64\n    if silicon_w12_rw() != 98765 return 1 end\n    say \"w12_win_ok\"\n    return 0\nend\n")
+    file_write(win_src, "@bss G_W12_BIG 16384\nfn silicon_w12_rw() -> i64 uses [Silicon]\n    mem_word_write(G_W12_BIG, 16000, 98765)\n    return mem_word_read(G_W12_BIG, 16000)\nend\nfn main() -> i64 uses [Io, Silicon]\n    if silicon_w12_rw() != 98765 return 1 end\n    say \"w12_win_ok\"\n    return 0\nend\n")
     w12_assert(w12_spawn_capture("./bin/fondic", [win_src, "--target", "windows", "--no-cache", "-o", win_exe], "") == 0, "Win64 >4KB @bss program compiles cleanly")
     pe_r = win64_pe_runner_new()
     w12_assert(win64_pe_runner_load_file(pe_r, win_exe) == 1, "PE runner loads >4KB @bss Win64 binary")
     w12_assert(pe_r.wpr_is_valid_pe == 1 and pe_r.wpr_has_kernel32_import == 1, "Win64 PE valid with KERNEL32 IAT")
     w12_assert(pe_r.wpr_num_sections >= 6, "Win64 PE emits >= 6 sections including .pdata/.xdata")
 
-    file_write(mac_src, "fn main() -> i64\n    say \"w12_mac_ok\"\n    return 0\nend\n")
+    file_write(mac_src, "fn main() -> i64 uses [Io]\n    say \"w12_mac_ok\"\n    return 0\nend\n")
     w12_assert(w12_spawn_capture("./bin/fondic", [mac_src, "--target", "macos-arm64", "--no-cache", "-o", mac_bin], "") == 0, "macOS ARM64 smoke compiles cleanly")
     mor = macho_runner_new()
     w12_assert(macho_runner_load_file(mor, mac_bin) == 1, "Mach-O runner loads ARM64 binary")

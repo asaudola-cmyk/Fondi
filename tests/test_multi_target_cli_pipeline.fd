@@ -74,7 +74,7 @@ fn main
     end
     say "   Linux ELF64 Compiler Audit: PASS"
 
-    src_content = "fn main\n    say \"MultiTarget verified\"\n    return 0\n"
+    src_content = "#![loose]\nfn main\n    say \"MultiTarget verified\"\n    return 0\n"
     tmp_src = "/tmp/fondi_omni_test.fd"
     tmp_base = "/tmp/fondi_omni_test"
     file_write(tmp_src, src_content)

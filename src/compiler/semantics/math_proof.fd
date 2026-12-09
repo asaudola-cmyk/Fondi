@@ -67,7 +67,7 @@
 @struct MathProofViolation
   mpv_code: i64
   mpv_message: string
-  mpv_span: SourceSpan
+  mpv_span: SymSpan
   mpv_delta: i64
   mpv_path_name: string
 @end
@@ -88,7 +88,7 @@
   mvr_name: string
   mvr_scope_depth: i64
   mvr_is_allocated: i64
-  mvr_alloc_span: SourceSpan
+  mvr_alloc_span: SymSpan
   mvr_is_param: i64
 @end
 
@@ -100,7 +100,7 @@
   cbb_succs: array
   cbb_term_kind: i64
   cbb_scope_depth: i64
-  cbb_span: SourceSpan
+  cbb_span: SymSpan
 @end
 
 @struct CFGLoopDesc

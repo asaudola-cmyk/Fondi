@@ -1,0 +1,8 @@
+// Fondi 0.0.01 Multi-OS Multi-Module Fixture: Math Leaf Module
+fn cm_square(x: i64) -> i64
+    return x * x
+end
+
+fn cm_acc(a: i64, b: i64) -> i64
+    return a + b
+end

@@ -13,7 +13,9 @@
 //- Direct orchestration of the compiler, test suites, and deployment manifests.
 //==============================================================================
 
-//── 1. Build Status & Stage Constants ─────────────────────────────────────────
+//Build Status Constants
+include "src/srota/srota_abi.fd"
+
 BUILD_STATUS_PENDING    = 0
 BUILD_STATUS_OK         = 1
 BUILD_STATUS_FAIL       = 2
@@ -96,7 +98,7 @@ include "utso/string"
 //WHY: Isolates raw Linux kernel syscalls inside `silicon_*` hardware functions so
 //`src/tools/fondi_build.fd` passes both `--kavach` and `--strict-types` cleanly with 0% bash / 0% C.
 fn silicon_build_spawn_process_5 cmd_path arg1 arg2 arg3 arg4 arg5
-    argv = syscall(9, 0, 64, 3, 34, -1, 0)
+    argv = srota_tool_mmap(64)
     mem_word_write(argv, 0, cmd_path)
     idx = 1
     if len(arg1) > 0
@@ -116,26 +118,26 @@ fn silicon_build_spawn_process_5 cmd_path arg1 arg2 arg3 arg4 arg5
         idx = idx + 1
     mem_word_write(argv, idx * 8, 0)
 
-    env = syscall(9, 0, 32, 3, 34, -1, 0)
+    env = srota_tool_mmap(32)
     path_env = "PATH=/usr/bin:/bin:/usr/local/bin"
     mem_word_write(env, 0, path_env)
     mem_word_write(env, 8, 0)
 
-    st = syscall(9, 0, 8, 3, 34, -1, 0)
+    st = srota_tool_mmap(8)
     mem_word_write(st, 0, 0)
 
-    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    pid = srota_tool_fork()
     if pid == 0
         // Redirect child stdout and stderr to /dev/null for clean build status
-        null_fd = syscall(2, "/dev/null", 2, 0, 0, 0, 0)
+        null_fd = srota_tool_open_rw("/dev/null")
         if null_fd >= 0
-            syscall(33, null_fd, 1, 0, 0, 0, 0) // dup2 stdout
-            syscall(33, null_fd, 2, 0, 0, 0, 0) // dup2 stderr
-            syscall(3, null_fd, 0, 0, 0, 0, 0)
-        syscall(59, cmd_path, argv, env, 0, 0, 0)
-        syscall(60, 127, 0, 0, 0, 0, 0)
+            srota_tool_dup2(null_fd, 1) // dup2 stdout
+            srota_tool_dup2(null_fd, 2) // dup2 stderr
+            srota_tool_close(null_fd)
+        srota_tool_execve(cmd_path, argv, env)
+        srota_tool_exit(127)
 
-    syscall(61, pid, st, 0, 0, 0, 0)
+    srota_tool_wait4(pid, st, 0)
     raw_status = mem_word_read(st, 0)
     sig = raw_status & 127
     if sig != 0
@@ -144,9 +146,9 @@ fn silicon_build_spawn_process_5 cmd_path arg1 arg2 arg3 arg4 arg5
         exit_code = (raw_status / 256) % 256
     end
 
-    syscall(11, argv, 64, 0, 0, 0, 0)
-    syscall(11, env, 32, 0, 0, 0, 0)
-    syscall(11, st, 8, 0, 0, 0, 0)
+    srota_tool_munmap(argv, 64)
+    srota_tool_munmap(env, 32)
+    srota_tool_munmap(st, 8)
     return exit_code
 
 fn silicon_build_spawn_process_3 cmd_path arg1 arg2 arg3
@@ -163,24 +165,24 @@ fn spawn_process cmd_path arg1 arg2
 
 //WHY: Streams complete binary bytes in 64KB chunks until EOF inside a Kavach silicon boundary.
 fn silicon_build_copy_binary_file src_path dst_path
-    rfd = syscall(2, src_path, 0, 0, 0, 0, 0)
+    rfd = srota_tool_open_ro(src_path)
     if rfd < 0 return 0
-    wfd = syscall(2, dst_path, 577, 493, 0, 0, 0)
+    wfd = srota_tool_open_trunc(dst_path, 493)
     if wfd < 0
-        syscall(3, rfd, 0, 0, 0, 0, 0)
+        srota_tool_close(rfd)
         return 0
     end
-    cbuf = syscall(9, 0, 65536, 3, 34, -1, 0)
+    cbuf = srota_tool_mmap(65536)
     ok = 1
     while 1
-        rlen = syscall(0, rfd, cbuf, 65536, 0, 0, 0)
+        rlen = srota_tool_read(rfd, cbuf, 65536)
         if rlen <= 0
             if rlen < 0 ok = 0
             break
         end
         written = 0
         while written < rlen
-            w = syscall(1, wfd, cbuf + written, rlen - written, 0, 0, 0)
+            w = srota_tool_write(wfd, cbuf + written, rlen - written)
             if w <= 0
                 ok = 0
                 break
@@ -189,11 +191,11 @@ fn silicon_build_copy_binary_file src_path dst_path
         end
         if ok == 0 break
     end
-    syscall(11, cbuf, 65536, 0, 0, 0, 0)
-    syscall(3, rfd, 0, 0, 0, 0, 0)
-    syscall(3, wfd, 0, 0, 0, 0, 0)
+    srota_tool_munmap(cbuf, 65536)
+    srota_tool_close(rfd)
+    srota_tool_close(wfd)
     if ok == 1
-        syscall(90, dst_path, 493, 0, 0, 0, 0)
+        srota_tool_chmod(dst_path, 493)
     end
     return ok
 
@@ -201,13 +203,13 @@ fn copy_binary_file src_path dst_path
     return silicon_build_copy_binary_file(src_path, dst_path)
 
 fn silicon_build_chmod_exec path
-    return syscall(90, path, 493, 0, 0, 0, 0)
+    return srota_tool_chmod(path, 493)
 
 fn silicon_build_mkdir dir_path
-    return syscall(83, dir_path, 493, 0, 0, 0, 0)
+    return srota_tool_mkdir(dir_path, 493)
 
 fn silicon_build_exit code
-    syscall(60, code, 0, 0, 0, 0, 0)
+    srota_tool_exit(code)
     return 0
 
 fn build_pipeline_run_all pipe

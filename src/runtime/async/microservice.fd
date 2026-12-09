@@ -8,7 +8,7 @@
 //     JSON response construction, non-blocking I/O multiplexing, and robust error handling.
 //==============================================================================
 
-include "src/runtime/fondi_syscall.fd"
+include "utso/os/syscalls.fd"
 include "src/runtime/fondi_arena.fd"
 
 //── Kernel Memory Allocator Primitives ────────────────────────────────────────

@@ -972,6 +972,16 @@ fn x86_synth_compile_program_opt_internal tokens opt_const_names opt_const_vals 
             x86_synth_emit_u64(s, 0)
             x86_synth_emit_bytes(s, [72, 199, 0, 2, 0, 0, 0]) // mov qword [rax], 2
         end
+        if s.synth_sim_seed != 0
+            x86_synth_emit_bytes(s, [72, 184]) // movabs rax, <rw_vaddr + 600> (__fondi_sim_active)
+            s.synth_sim_rw_ptr_patch = s.synth_code.len()
+            x86_synth_emit_u64(s, 0)
+            x86_synth_emit_bytes(s, [72, 199, 0, 1, 0, 0, 0])       // mov qword [rax], 1
+            x86_synth_emit_bytes(s, [72, 199, 64, 8, 64, 66, 15, 0]) // mov qword [rax + 8], 1000000
+            x86_synth_emit_bytes(s, [72, 185])                       // movabs rcx, sim_seed
+            x86_synth_emit_u64(s, s.synth_sim_seed)
+            x86_synth_emit_bytes(s, [72, 137, 72, 16])               // mov [rax + 16], rcx
+        end
     end
     s.synth_source_toks = tokens
     x86_synth_prescan_signatures(s, tokens)
@@ -1334,6 +1344,10 @@ fn x86_synth_compile_program_opt_internal tokens opt_const_names opt_const_vals 
     if s.synth_nogc_rw_ptr_patch > 0
         x86_synth_patch_u64(s, s.synth_nogc_rw_ptr_patch, rw_vaddr - (0 - 392))
         x86_synth_record_reloc_patch(s, s.synth_nogc_rw_ptr_patch, rw_file_off + 392)
+    end
+    if s.synth_sim_rw_ptr_patch > 0
+        x86_synth_patch_u64(s, s.synth_sim_rw_ptr_patch, rw_vaddr - (0 - 600))
+        x86_synth_record_reloc_patch(s, s.synth_sim_rw_ptr_patch, rw_file_off + 600)
     end
     if s.synth_lsym_ptrs_off > 0
         lsym_vaddr = rodata_base_vaddr - (0 - lsym_ro_off)

@@ -8,7 +8,7 @@
 //   4. Tail handling for non-multiple-of-8 array bounds
 //==============================================================================
 
-include "src/runtime/fondi_syscall.fd"
+include "utso/os/syscalls.fd"
 
 fn malloc size
     return syscall(9, 0, size, 3, 34, 0 - 1, 0)

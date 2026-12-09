@@ -29,7 +29,7 @@ fn dot_points_soa(pts: Points) -> i64
     return acc
 end
 
-fn main() -> i64
+fn main() -> i64 uses [Io]
     pts = Points_new(16)
     Points_push(pts, 10, 20)
     Points_push(pts, 30, 40)

@@ -360,14 +360,14 @@ fn verilog_synth_gemm_tile mod_name tile_dim data_width
 
 fn _verilog_ssa_val_expr(val) {
     if val == 0 { return "64'd0" }
-    if val.kind == 2 or val.val_kind == 2 {
+    if val.val_kind == 2 {
         cv = val.const_val
         if cv < 0 {
             return "-64'sd" + str(0 - cv)
         }
         return "64'd" + str(cv)
     }
-    if val.kind == 3 or val.val_kind == 3 {
+    if val.val_kind == 3 {
         return "in_arg"
     }
     vn = val.id
@@ -406,17 +406,17 @@ fn _verilog_ssa_arg_map(fn_obj) {
 
 fn _verilog_ssa_val_expr_ctx(val, arg_map, local_wires) {
     if val == 0 { return "64'd0" }
-    if val.kind == 2 or val.val_kind == 2 {
+    if val.val_kind == 2 {
         cv = val.const_val
         if cv < 0 {
             return "-64'sd" + str(0 - cv)
         }
         return "64'd" + str(cv)
     }
-    if (val.kind == 3 or val.val_kind == 3) and arg_map != 0 and has_key(arg_map, val.id) == 1 {
+    if val.val_kind == 3 and arg_map != 0 and has_key(arg_map, val.id) == 1 {
         return arg_map[val.id]
     }
-    if val.kind == 3 or val.val_kind == 3 {
+    if val.val_kind == 3 {
         return "in_arg0"
     }
     if local_wires != 0 and has_key(local_wires, val.id) == 1 {

@@ -1541,10 +1541,16 @@ include "src/compiler/backend/targets/wasm/codegen_expr.fd"
 //── 9. Master Compilation Engine & Program Synthesizer ────────────────────────
 //==============================================================================
 
+global G_WASM_LAST_SSA_LOG = ""
+
+fn wasm_synth_get_last_ssa_log
+    return G_WASM_LAST_SSA_LOG
+
 fn wasm_synth_compile_program_ssa tokens ssa_lower_res
     // WHY: Master orchestration entry point. Transforms raw token stream (and optionally
     //      direct SSA CFG-lowered WebAssembly MVP functions when --ssa-codegen is active)
     //      into a complete, native, standalone W3C WebAssembly (.wasm) binary container.
+    G_WASM_LAST_SSA_LOG = ""
     s = wasm_synth_new()
     s.ws_source_toks = tokens
     toks = tokens
@@ -2777,7 +2783,8 @@ fn wasm_synth_compile_program_ssa tokens ssa_lower_res
             end
             si_w = si_w + 1
         end
-        say "    [wasm_synth] --ssa-codegen active: replaced " + str(s.ws_ssa_replaced_cnt) + "/" + str(sn_w) + " functions directly from SSA CFG (" + str(s.ws_ssa_replaced_bytes) + " bytes native WASM MVP IR, " + str(ssa_lower_res.slr_total_insts) + " IR insts)"
+        G_WASM_LAST_SSA_LOG = "    [wasm_synth] --ssa-codegen active: replaced " + str(s.ws_ssa_replaced_cnt) + "/" + str(sn_w) + " functions directly from SSA CFG (" + str(s.ws_ssa_replaced_bytes) + " bytes native WASM MVP IR, " + str(ssa_lower_res.slr_total_insts) + " IR insts)"
+        say G_WASM_LAST_SSA_LOG
     end
 
     // Register WASI standard _start signature: () -> () only in hosted WASI mode (omitted in --freestanding)

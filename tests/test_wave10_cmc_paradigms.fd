@@ -9,7 +9,7 @@ include "utso/io"
 include "utso/memory"
 include "utso/srota.fd"
 include "utso/cmc.fd"
-include "utso/std/deflate.fd"
+include "utso/core/deflate.fd"
 include "utso/core/collections.fd"
 include "utso/crypto/aes.fd"
 include "src/compiler/backend/emulators/gpu_spirv_runner.fd"
@@ -203,7 +203,7 @@ fn test_3_deflate_pq_and_ct_aes() -> i64 {
     comp = fd_deflate_compress(src)
     w10_assert(len(comp) < len(src) / 2, "LZ77+FixedHuffman compresses repetitive data >2x (" + str(len(src)) + " -> " + str(len(comp)) + ")")
     dec = fd_deflate_decompress(comp)
-    w10_assert(dec.fdr_ok == 1 and dec.fdr_data == src, "LZ77 deflate roundtrip exact")
+    w10_assert(dec.dr_ok == 1 and dec.dr_data == src, "LZ77 deflate roundtrip exact")
 
     pq = pq_new()
     i = 200
@@ -249,7 +249,7 @@ fn test_4_cli_prover_diff_and_targets() -> i64 {
 
     v_src = "/tmp/w10_vlog_src.fd"
     v_out = "/tmp/w10_vlog_hw.v"
-    file_write(v_src, "fn main() -> i64\n    a = 10\n    b = a + 5\n    c = b * 2\n    return c\nend\n")
+    file_write(v_src, "fn main(a: i64) -> i64\n    b = a + 5\n    c = b * 2\n    return c\nend\n")
     w10_assert(w10_spawn("./bin/fondic", v_src, "--target=verilog", "-o", v_out, "") == 0, "--target=verilog exit 0")
     v_code = file_read(v_out)
     w10_assert(w10_str_contains(v_code, "wire [63:0] w_") == 1, "Verilog SSA combinational wire forwarding emitted")

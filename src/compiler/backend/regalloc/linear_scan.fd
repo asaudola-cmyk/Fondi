@@ -400,7 +400,7 @@ fn linear_scan_compute_intervals fn_obj
                             is_reg_opnd = 1
                         elif len(opnd.id) > 0 and mem_byte_read(opnd.id, 0) == 37
                             is_reg_opnd = 1
-                        elif opnd.kind == 1 or opnd.kind == 3 or opnd.kind == VAL_KIND_INST or opnd.kind == VAL_KIND_ARG
+                        elif opnd.val_kind == VAL_KIND_INST or opnd.val_kind == VAL_KIND_ARG
                             is_reg_opnd = 1
                         end
                         if opnd.vtype == "v4i64" or opnd.vtype == "v4f64"

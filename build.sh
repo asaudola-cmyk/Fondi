@@ -55,8 +55,6 @@ else
     [ -x "bin/fondi-lsp" ] || (./bin/fondic src/tools/fondi_lsp.fd -O2 -o bin/fondi-lsp && chmod +x bin/fondi-lsp)
     [ -x "bin/fondi-dbg" ] || (./bin/fondic src/tools/fondi_dbg.fd -O2 -o bin/fondi-dbg && chmod +x bin/fondi-dbg)
     [ -x "bin/fondi-repl" ] || (./bin/fondic src/tools/fondi_repl.fd -O2 -o bin/fondi-repl && chmod +x bin/fondi-repl)
-    [ -x "bin/fondi-convert" ] || (./bin/fondic src/tools/fondi_convert.fd -O2 -o bin/fondi-convert && chmod +x bin/fondi-convert)
-    [ -x "bin/fondi-migrate" ] || (./bin/fondic src/tools/fondi_migrate.fd -O2 -o bin/fondi-migrate && chmod +x bin/fondi-migrate)
     [ -x "bin/fondi-os" ] || (./bin/fondic src/tools/fondi_os.fd -O2 -o bin/fondi-os && chmod +x bin/fondi-os)
     [ -x "bin/fondi-build" ] || (./bin/fondic src/tools/fondi_build.fd -O2 -o bin/fondi-build && chmod +x bin/fondi-build)
     [ -x "bin/fondi-test" ] || (./bin/fondic tests/run_tests.fd -O2 -o bin/fondi-test && chmod +x bin/fondi-test)

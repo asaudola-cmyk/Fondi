@@ -528,7 +528,6 @@ fn ast_to_ssa_resolve_field_offset ctx sname fname
             end
             fi = fi + 1
         end
-        return 0 - 1
     end
     if ctx.ctx_field_uniq_off != 0
         if has_key(ctx.ctx_field_uniq_off, fname) == 1
@@ -776,7 +775,7 @@ fn ast_to_ssa_is_pure_int val
     if val.vtype == "i64_int" or val.vtype == "bool" or ssa_is_unsigned_int_type(val.vtype) == 1
         return 1
     end
-    if (val.kind == VAL_KIND_CONST or val.val_kind == VAL_KIND_CONST) and val.vtype == "i64"
+    if val.val_kind == VAL_KIND_CONST and val.vtype == "i64"
         return 1
     end
     return 0
@@ -1525,6 +1524,26 @@ fn ast_to_ssa_lower_expr ctx expr
         elif (callee_name == "list" or callee_name == "তালিকা" or callee_name == "list_create") and ac == 0
             emit_callee = "fondi_fn_list"
             call_ret_t = "i64"
+        elif (callee_name == "list" or callee_name == "তালিকা" or callee_name == "list_create") and ac > 0
+            // WHY: Preserve legacy list(arg0, ...) semantics by constructing a fresh list and pushing each argument.
+            arr_v = fn_obj.new_val("i64")
+            mk_inst = ir_build_call(ctx.ctx_inst_counter, arr_v, "fondi_fn_list", list())
+            ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
+            basic_block_append_inst(ctx.ctx_curr_bb, mk_inst)
+            li_arg = 0
+            while li_arg < ac
+                el_v = get(arg_values, li_arg)
+                if el_v.vtype == "f64"
+                    ctx.ctx_has_float_dict = 1
+                    ctx.ctx_has_unsupported = 1
+                end
+                p_tmp = fn_obj.new_val("i64")
+                p_inst = ir_build_call(ctx.ctx_inst_counter, p_tmp, "_fondi_list_push", [arr_v, el_v])
+                ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
+                basic_block_append_inst(ctx.ctx_curr_bb, p_inst)
+                li_arg = li_arg + 1
+            end
+            return arr_v
         elif (callee_name == "get" or callee_name == "নাও" or callee_name == "list_get") and ac == 2
             if (expr.proof_flags & 4) != 0 and ctx.ctx_fn_has_float_cont == 0 and ctx.ctx_has_float_dict == 0
                 ug_res = fn_obj.new_val("i64")
@@ -1555,7 +1574,7 @@ fn ast_to_ssa_lower_expr ctx expr
         elif (callee_name == "push" or callee_name == "list_push" or callee_name == "ঠেলো" or callee_name == "যোগ_করো") and ac == 2
             emit_callee = "_fondi_list_push"
             call_ret_t = "i64"
-        elif (callee_name == "pop" or callee_name == "list_pop" or callee_name == "বাদ_দাও") and ac == 1
+        elif (callee_name == "pop" or callee_name == "list_pop" or callee_name == "বাদ_দাও" or callee_name == "_fondi_list_pop") and ac == 1
             emit_callee = "_fondi_list_pop"
             call_ret_t = "i64"
         elif (callee_name == "dict" or callee_name == "map_new") and (ac == 0 or ac == 1)
@@ -1598,11 +1617,17 @@ fn ast_to_ssa_lower_expr ctx expr
         elif (callee_name == "char_at" or callee_name == "অক্ষর") and ac == 2
             emit_callee = "_fondi_char_at"
             call_ret_t = "str"
-        elif (callee_name == "str_char_at" or callee_name == "mem_byte_read" or callee_name == "mem_read_byte" or callee_name == "মেমরি_বাইট_পড়ো" or callee_name == "sys_peek8") and ac == 2
+        elif (callee_name == "str_char_at" or callee_name == "mem_byte_read" or callee_name == "mem_read_byte" or callee_name == "মেমরি_বাইট_পড়ো" or callee_name == "mem_byte_পড়ো" or callee_name == "sys_peek8") and ac == 2
             emit_callee = "_fondi_mem_byte_read"
             call_ret_t = "i64_int"
-        elif (callee_name == "mem_byte_write" or callee_name == "mem_write_byte" or callee_name == "মেমরি_বাইট_লেখো" or callee_name == "sys_poke8") and ac == 3
+        elif (callee_name == "sys_peek8" or callee_name == "mem_read_byte" or callee_name == "mem_byte_read") and ac == 1
+            emit_callee = "mem_u8_read"
+            call_ret_t = "i64_int"
+        elif (callee_name == "mem_byte_write" or callee_name == "mem_write_byte" or callee_name == "মেমরি_বাইট_লেখো" or callee_name == "mem_byte_লেখো" or callee_name == "sys_poke8") and ac == 3
             emit_callee = "_fondi_mem_byte_write"
+            call_ret_t = "i64_int"
+        elif (callee_name == "sys_poke8" or callee_name == "mem_write_byte" or callee_name == "mem_byte_write") and ac == 2
+            emit_callee = "mem_u8_write"
             call_ret_t = "i64_int"
         elif (callee_name == "mem_word_read" or callee_name == "mem_read_word" or callee_name == "mem_read" or callee_name == "মেমরি_পড়ো" or callee_name == "মেমরি_শব্দ_পড়ো") and ac == 2
             emit_callee = "_fondi_mem_word_read"
@@ -1678,8 +1703,17 @@ fn ast_to_ssa_lower_expr ctx expr
         elif callee_name == "file_write_bytes" and ac == 2
             emit_callee = "_fondi_file_write_bytes"
             call_ret_t = "i64_int"
-        elif (callee_name == "clock_ms" or callee_name == "time_now_ms" or callee_name == "time_now" or callee_name == "সময়_মিলি") and ac == 0
+        elif (callee_name == "clock_ms" or callee_name == "time_now_ms" or callee_name == "time_now" or callee_name == "kala_now_ms" or callee_name == "সময়_মিলি") and ac == 0
             emit_callee = "_fondi_clock_ms"
+            call_ret_t = "i64_int"
+        elif (callee_name == "kala_sleep_ms" or callee_name == "sleep_ms") and ac == 1
+            emit_callee = "_fondi_sleep_ms"
+            call_ret_t = "i64_int"
+        elif (callee_name == "sim_rand" or callee_name == "kala_rand") and ac == 0
+            emit_callee = "_fondi_sim_rand"
+            call_ret_t = "i64_int"
+        elif (callee_name == "sim_is_seeded" or callee_name == "kala_is_seeded") and ac == 0
+            emit_callee = "_fondi_sim_is_seeded"
             call_ret_t = "i64_int"
         elif (callee_name == "exit" or callee_name == "sys_exit" or callee_name == "sys_exit_group" or callee_name == "প্রস্থান") and ac == 1
             emit_callee = "_fondi_sys_exit"
@@ -1762,6 +1796,12 @@ fn ast_to_ssa_lower_expr ctx expr
         elif callee_name == "sys_mmap" and ac == 6
             emit_callee = "_fondi_sys_mmap"
             call_ret_t = "i64"
+        elif callee_name == "sys_munmap" and ac == 2
+            emit_callee = "_fondi_sys_munmap"
+            call_ret_t = "i64_int"
+        elif callee_name == "srota_read_path" and ac == 3
+            emit_callee = "_fondi_srota_read_path"
+            call_ret_t = "i64_int"
         elif callee_name == "sys_peek" and ac == 1
             emit_callee = "_fondi_sys_peek"
             call_ret_t = "i64"
@@ -2104,6 +2144,76 @@ fn ast_to_ssa_lower_stmt ctx stmt
             ctx.ctx_has_unsupported = 1
             return 0
         end
+        if stmt.op == "lval_assign" and stmt.left != 0
+            lk_lv = stmt.left.kind
+            if lk_lv == "MemberAccess" or lk_lv == "FieldAccess"
+                // WHY: Directly lower complex struct field stores (`arr[i].f = v`, `a.b[i].c = v`) to OP_FIELD_STORE.
+                obj_nd_lv = stmt.left.left
+                if obj_nd_lv == 0
+                    obj_nd_lv = stmt.left.target
+                end
+                if obj_nd_lv == 0
+                    ctx.ctx_has_unsupported = 1
+                    return 0
+                end
+                prev_mb_lv = ctx.ctx_in_member_base
+                ctx.ctx_in_member_base = 1
+                obj_v_lv = ast_to_ssa_lower_expr(ctx, obj_nd_lv)
+                ctx.ctx_in_member_base = prev_mb_lv
+                fld_nm_lv = ""
+                if stmt.left.name != 0
+                    fld_nm_lv = stmt.left.name
+                end
+                byte_off_lv = ast_to_ssa_resolve_field_offset(ctx, obj_v_lv.vtype, fld_nm_lv)
+                if byte_off_lv < 0
+                    ctx.ctx_has_unsupported = 1
+                    return 0
+                end
+                rhs_v_lv = ast_to_ssa_lower_expr(ctx, stmt.value)
+                last_ft_lv = ast_to_ssa_resolve_field_type(ctx, obj_v_lv.vtype, fld_nm_lv)
+                if last_ft_lv == "f64" and rhs_v_lv.vtype != "f64"
+                    rhs_v_lv = ast_to_ssa_ensure_f64(ctx, rhs_v_lv)
+                elif ssa_is_narrow_int_type(last_ft_lv) == 1
+                    rhs_v_lv = ast_to_ssa_emit_truncate_int_width(ctx, rhs_v_lv, last_ft_lv)
+                end
+                fs_lv = ir_build_field_store(ctx.ctx_inst_counter, obj_v_lv, rhs_v_lv, byte_off_lv)
+                ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
+                basic_block_append_inst(ctx.ctx_curr_bb, fs_lv)
+                return 1
+            elif lk_lv == "Index"
+                c_nd_lv = stmt.left.left
+                if c_nd_lv == 0
+                    c_nd_lv = stmt.left.iterable
+                end
+                if c_nd_lv == 0
+                    c_nd_lv = stmt.left.target
+                end
+                i_nd_lv = stmt.left.index
+                if c_nd_lv == 0 or i_nd_lv == 0
+                    ctx.ctx_has_unsupported = 1
+                    return 0
+                end
+                cont_v_lv = ast_to_ssa_lower_expr(ctx, c_nd_lv)
+                idx_v_lv = ast_to_ssa_lower_expr(ctx, i_nd_lv)
+                rhs_v_lv2 = ast_to_ssa_lower_expr(ctx, stmt.value)
+                fn_obj_lv = ctx.ctx_curr_fn
+                s_tmp_lv = fn_obj_lv.new_val("i64")
+                if rhs_v_lv2.vtype == "f64"
+                    ctx.ctx_has_float_dict = 1
+                    s_inst_lv = ir_build_call(ctx.ctx_inst_counter, s_tmp_lv, "_fondi_list_set_typed", [cont_v_lv, idx_v_lv, rhs_v_lv2, ssa_value_new_const(1, "i64_int")])
+                elif rhs_v_lv2.vtype == "str"
+                    s_inst_lv = ir_build_call(ctx.ctx_inst_counter, s_tmp_lv, "_fondi_list_set_typed", [cont_v_lv, idx_v_lv, rhs_v_lv2, ssa_value_new_const(2, "i64_int")])
+                else
+                    s_inst_lv = ir_build_call(ctx.ctx_inst_counter, s_tmp_lv, "_fondi_list_set", [cont_v_lv, idx_v_lv, rhs_v_lv2])
+                end
+                ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
+                basic_block_append_inst(ctx.ctx_curr_bb, s_inst_lv)
+                return 1
+            else
+                ctx.ctx_has_unsupported = 1
+                return 0
+            end
+        end
         target_name = stmt.target
         if stmt.index != 0
             cont_v = 0
@@ -2155,10 +2265,19 @@ fn ast_to_ssa_lower_stmt ctx stmt
             else
                 cont_slot = ast_to_ssa_find_var(ctx, target_name)
                 if cont_slot == 0
-                    ctx.ctx_has_unsupported = 1
-                    return 0
+                    if ctx.ctx_target_name == "x86_64" and ast_to_ssa_is_mut_global(ctx, target_name) == 1
+                        fn_obj_g = ctx.ctx_curr_fn
+                        cont_v = fn_obj_g.new_val("i64")
+                        g_ld_c = ir_build_global_load(ctx.ctx_inst_counter, cont_v, target_name)
+                        ctx.ctx_inst_counter = ctx.ctx_inst_counter + 1
+                        basic_block_append_inst(ctx.ctx_curr_bb, g_ld_c)
+                    else
+                        ctx.ctx_has_unsupported = 1
+                        return 0
+                    end
+                else
+                    cont_v = ast_to_ssa_emit_load_typed(ctx, cont_slot, ast_to_ssa_get_var_type(ctx, target_name))
                 end
-                cont_v = ast_to_ssa_emit_load_typed(ctx, cont_slot, ast_to_ssa_get_var_type(ctx, target_name))
             end
             idx_v = ast_to_ssa_lower_expr(ctx, stmt.index)
             rhs_v = ast_to_ssa_lower_expr(ctx, stmt.value)
@@ -2324,6 +2443,10 @@ fn ast_to_ssa_lower_stmt ctx stmt
     // 3. Compound Assignment: target <op>= value (local, arr[i], or struct field)
     if skind == "AssignOp"
         target_name = stmt.target
+        if target_name == "" and stmt.left != 0
+            ctx.ctx_has_unsupported = 1
+            return 0
+        end
         if stmt.index != 0
             if str_contains(target_name, ".") == 1 or str_contains(target_name, "[") == 1 or ctx.ctx_fn_has_float_cont == 1 or ctx.ctx_has_float_dict == 1
                 ctx.ctx_has_unsupported = 1

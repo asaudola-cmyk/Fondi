@@ -66,7 +66,7 @@ fn main
 
     // ── Phase 1: Direct String Output & Return Code 42 ────────────────────────
     say "\n[Phase 1]: Compiling String Output & Return Status..."
-    src1 = "say \"Hello, Fondi Silicon!\"\nreturn 42\n"
+    src1 = "#![loose]\nsay \"Hello, Fondi Silicon!\"\nreturn 42\n"
     file_write("/tmp/parity_test_1.fd", src1)
     c_comp1 = run_shell_command("./bin/fondic /tmp/parity_test_1.fd -o /tmp/parity_bin_1 > /dev/null")
     test_assert_eq(c_comp1, 0, "fondic compiles /tmp/parity_test_1.fd to ELF64")
@@ -76,7 +76,7 @@ fn main
 
     // ── Phase 2: Arithmetic Evaluation & Variable Stacking ────────────────────
     say "\n[Phase 2]: Compiling Arithmetic Expressions & Variables..."
-    src2 = "x = 100\ny = 58\nreturn x - y\n"
+    src2 = "#![loose]\nx = 100\ny = 58\nreturn x - y\n"
     file_write("/tmp/parity_test_2.fd", src2)
     c_comp2 = run_shell_command("./bin/fondic /tmp/parity_test_2.fd -o /tmp/parity_bin_2 > /dev/null")
     test_assert_eq(c_comp2, 0, "fondic compiles arithmetic expressions")
@@ -86,7 +86,7 @@ fn main
 
     // ── Phase 3: Function Declarations & SysV ABI Calling ─────────────────────
     say "\n[Phase 3]: Compiling Multi-Function ABI Parameter Passing..."
-    src3 = "fn multiply a b\n    return a * b\nfn main\n    return multiply(6, 7)\n"
+    src3 = "#![loose]\nfn multiply a b\n    return a * b\nfn main\n    return multiply(6, 7)\n"
     file_write("/tmp/parity_test_3.fd", src3)
     c_comp3 = run_shell_command("./bin/fondic /tmp/parity_test_3.fd -o /tmp/parity_bin_3 > /dev/null")
     test_assert_eq(c_comp3, 0, "fondic compiles multi-function source")
@@ -96,7 +96,7 @@ fn main
 
     // ── Phase 4: Bilingual Bengali Keyword & Rune Parity ──────────────────────
     say "\n[Phase 4]: Compiling Bilingual Bengali Keywords & Runes..."
-    src4 = "কাজ যোগ ক খ\n    ফেরত ক + খ\nকাজ main\n    বলো \"বাংলা ফন্দিতে তৈরি িক বাইনারি\"\n    ফেরত যোগ(20, 22)\n"
+    src4 = "#![loose]\nকাজ যোগ ক খ\n    ফেরত ক + খ\nকাজ main\n    বলো \"বাংলা ফন্দিতে তৈরি িক বাইনারি\"\n    ফেরত যোগ(20, 22)\n"
     file_write("/tmp/parity_test_4.fd", src4)
     c_comp4 = run_shell_command("./bin/fondic /tmp/parity_test_4.fd -o /tmp/parity_bin_4 > /dev/null")
     test_assert_eq(c_comp4, 0, "fondic compiles pure Bengali keywords & functions")
@@ -106,7 +106,7 @@ fn main
 
     // ── Phase 5: Integer Formatting & Calculation Printing ────────────────────
     say "\n[Phase 5]: Compiling Integer Printing & Dynamic Expression Format..."
-    src5 = "say 10 + 20 + 12\nreturn 0\n"
+    src5 = "#![loose]\nsay 10 + 20 + 12\nreturn 0\n"
     file_write("/tmp/parity_test_5.fd", src5)
     c_comp5 = run_shell_command("./bin/fondic /tmp/parity_test_5.fd -o /tmp/parity_bin_5 > /dev/null")
     test_assert_eq(c_comp5, 0, "fondic compiles integer formatting expressions")

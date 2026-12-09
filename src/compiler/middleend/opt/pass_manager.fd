@@ -80,13 +80,19 @@ fn pass_manager_run_on_function pm fn_obj
     if pm.opt_level == 0
         return 1 // O0: No optimizations
 
-    // ── O1: Local Optimizations ───────────────────────────────────────────────
+    // ── O1: Local Optimizations + Always-On Perceus FBIP & Stack Elision ──────
     if pm.opt_level == 1
+        m2r1_hits = pass_mem2reg_run(fn_obj)
+        pm.stat_passes_run = pm.stat_passes_run + 1
+
         p_hits = pass_peephole_run(fn_obj)
         pm.stat_peephole = pm.stat_peephole + p_hits
 
         c_hits = pass_const_fold_run(fn_obj)
         pm.stat_const_folds = pm.stat_const_folds + c_hits
+
+        fbip1_hits = pass_fbip_run(fn_obj)
+        pm.stat_passes_run = pm.stat_passes_run + 1
 
         d_hits = pass_dce_run(fn_obj)
         pm.stat_dce = pm.stat_dce + d_hits
@@ -184,7 +190,16 @@ fn pass_manager_run_on_function pm fn_obj
 
         iter = iter + 1
 
-    // Dominance Range & Loop Bounds-Check Elimination + RVSDG/Aegraph + Perceus FBIP + Unroll + SIMD (-O2/-O3)
+    // Always-on Perceus FBIP + non-escaping stack elision at -O1 and above
+    if pm.opt_level >= 1
+        fbip_hits = pass_fbip_run(fn_obj)
+        pm.stat_passes_run = pm.stat_passes_run + 1
+        if fbip_hits > 0 and pm.verify_each_pass == 1
+            ir_verify_function(fn_obj)
+        end
+    end
+
+    // Dominance Range & Loop Bounds-Check Elimination + RVSDG/Aegraph + Unroll + SIMD (-O2/-O3)
     if pm.opt_level >= 2
         ae_hits = rvsdg_Aegraph_optimize(fn_obj, "x86_64")
         pm.stat_passes_run = pm.stat_passes_run + 1
@@ -195,12 +210,6 @@ fn pass_manager_run_on_function pm fn_obj
         cmc_hits = rvsdg_cmc_run_all_passes(fn_obj, "x86_64")
         pm.stat_passes_run = pm.stat_passes_run + 5
         if cmc_hits > 0 and pm.verify_each_pass == 1
-            ir_verify_function(fn_obj)
-        end
-
-        fbip_hits = pass_fbip_run(fn_obj)
-        pm.stat_passes_run = pm.stat_passes_run + 1
-        if fbip_hits > 0 and pm.verify_each_pass == 1
             ir_verify_function(fn_obj)
         end
 

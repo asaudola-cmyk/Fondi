@@ -11,6 +11,11 @@ include "src/compiler/backend/targets/riscv64/codegen_expr.fd"
 include "src/compiler/backend/targets/riscv64/codegen_stmt.fd"
 include "src/compiler/backend/targets/riscv64/riscv64_vector.fd"
 
+global G_RV64_LAST_SSA_LOG = ""
+
+fn riscv64_synth_get_last_ssa_log
+    return G_RV64_LAST_SSA_LOG
+
 //── 11b. RV64G Dynamic Runtime Helpers (List, File I/O) ──────────────────────
 
 fn riscv64_synth_emit_list_create_helper s
@@ -204,6 +209,7 @@ fn riscv64_synth_emit_rvv_vector_helpers s
 fn riscv64_synth_compile_program_ssa tokens ssa_lower_res
     // WHY: Master orchestration entry point. Transforms complete token stream into
     // relocatable RISC-V 64 machine code, splicing SSA CFG-lowered functions when --ssa-codegen is active.
+    G_RV64_LAST_SSA_LOG = ""
     s = riscv64_synth_new()
     s.rv_ssa_lower_res = ssa_lower_res
 
@@ -535,7 +541,8 @@ fn riscv64_synth_compile_program_ssa tokens ssa_lower_res
         end
 
     if g_rv64_ssa_codegen == 1 and ssa_lower_res != 0
-        say "    [riscv64_synth] --ssa-codegen active: replaced " + str(s.rv_ssa_replaced_cnt) + "/" + str(ssa_lower_res.slr_fn_names.len()) + " functions directly from SSA CFG (" + str(s.rv_ssa_replaced_bytes) + " bytes native RV64IM IR, " + str(ssa_lower_res.slr_total_insts) + " IR insts)"
+        G_RV64_LAST_SSA_LOG = "    [riscv64_synth] --ssa-codegen active: replaced " + str(s.rv_ssa_replaced_cnt) + "/" + str(ssa_lower_res.slr_fn_names.len()) + " functions directly from SSA CFG (" + str(s.rv_ssa_replaced_bytes) + " bytes native RV64IM IR, " + str(ssa_lower_res.slr_total_insts) + " IR insts)"
+        say G_RV64_LAST_SSA_LOG
     end
 
     return s

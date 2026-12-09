@@ -39,7 +39,7 @@ import "utso/string"
 
 //── 2. SOURCE LOCATION TRACKING ──────────────────────────────────────────────
 
-@struct SourceSpan
+@struct SymSpan
   sp_start_line: i64
   sp_start_col: i64
   sp_end_line: i64
@@ -49,7 +49,7 @@ import "utso/string"
 
 @fn span_new(start_line, start_col, end_line, end_col, file)
   // WHY: Factory constructor guaranteeing exact binary field layout
-  sp = SourceSpan()
+  sp = SymSpan()
   sp.sp_start_line = start_line
   sp.sp_start_col = start_col
   sp.sp_end_line = end_line
@@ -60,7 +60,7 @@ import "utso/string"
 
 @fn span_default()
   // WHY: Fallback span for compiler-synthesized symbols (e.g. built-ins)
-  sp = SourceSpan()
+  sp = SymSpan()
   sp.sp_start_line = 0
   sp.sp_start_col = 0
   sp.sp_end_line = 0
@@ -85,7 +85,7 @@ import "utso/string"
   sym_kind: i64
   sym_type_ref: i64
   sym_is_const: i64
-  sym_span: SourceSpan
+  sym_span: SymSpan
   sym_scope_id: i64
   sym_is_moved: i64
   sym_is_pure: i64

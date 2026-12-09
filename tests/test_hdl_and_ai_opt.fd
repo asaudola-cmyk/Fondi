@@ -11,7 +11,6 @@
 //==============================================================================
 
 include "src/compiler/backend/targets/target_machine.fd"
-include "src/compiler/middleend/ai_opt.fd"
 
 fn test_assert cond msg
     if cond == 0
@@ -92,32 +91,6 @@ fn main
     test_assert(tm_v.arch_name == "verilog", "Verilog architecture name string matches 'verilog'")
     test_assert(tm_v.num_int_registers == 64, "Verilog target allocates 64 hardware registers")
 
-    // ── Phase 2: AI Neural Heuristic Optimization Model ──────────────────────
-    say "\n[Phase 2]: Testing Middle-End AI Optimizer Neural Forward Pass..."
-    weights = ai_opt_default_weights()
-    test_assert(weights.layer1_weights.len() == 28, "Layer 1 weights has 7x4=28 parameters")
-    test_assert(weights.layer2_weights.len() == 8, "Layer 2 weights has 4x2=8 parameters")
-
-    // Compute decision for high-throughput loop
-    feat = LoopFeatureVector(1000, 16, 4, 0, 1, 1, 0)
-    decision = ai_opt_evaluate_loop(weights, feat)
-    test_assert(decision.recommended_unroll_factor >= 2, "AI unroll heuristic predicts loop unroll factor >= 2")
-    test_assert(decision.should_vectorize == 1, "AI vectorization heuristic recommends SIMD acceleration")
-    test_assert(decision.predicted_speedup_pct > 100, "AI speedup prediction model indicates positive speedup")
-
-    // Hardware instruction cache bound verification
-    bound_small = ai_opt_cache_aware_unroll_bound(4, 16, 512)
-    test_assert(bound_small == 4, "Small loop body fits within L1 instruction cache budget")
-    bound_large = ai_opt_cache_aware_unroll_bound(8, 80, 512)
-    test_assert(bound_large == 1, "Large loop body clamped to factor 1 to avoid L1i cache eviction stalls")
-
-    // Profile-guided telemetry evaluation (PGO)
-    telem = ai_opt_telemetry_new(100, 50000, 10)
-    test_assert(telem.average_trip_count == 500, "Telemetry correctly computes average trip count 500")
-    dec_pgo = ai_opt_evaluate_with_telemetry(weights, feat, telem)
-    test_assert(dec_pgo.recommended_unroll_factor >= 2, "PGO evaluation confirms profitable unrolling")
-    test_assert(dec_pgo.should_vectorize == 1, "PGO evaluation confirms SIMD vectorization")
-
     // ── Phase 3: Verilog RTL Silicon Synthesis CLI Integration ───────────────
     say "\n[Phase 3]: Testing Verilog RTL CLI Code Generation (--target=verilog)..."
     out_v = "/tmp/test_hdl_out.v"
@@ -132,16 +105,6 @@ fn main
     test_assert(contains_substr(v_content, "input wire rst_n"), "Verilog module declares reset port 'input wire rst_n'")
     test_assert(contains_substr(v_content, "output reg done"), "Verilog module declares status port 'output reg done'")
     test_assert(contains_substr(v_content, "endmodule"), "Verilog module terminates properly with 'endmodule'")
-
-    // ── Phase 4: AI Optimization CLI Compilation & Execution ────────────────
-    say "\n[Phase 4]: Testing AI-Guided Compilation & Execution (-O3 --ai-opt)..."
-    out_ai = "/tmp/test_ai_out.bin"
-    syscall(87, out_ai, 0, 0, 0, 0, 0) // unlink
-    ai_compile_code = run_cmd("./bin/fondic -O3 --ai-opt tests/01_hello.fd -o " + out_ai + " > /dev/null 2>&1")
-    test_assert(ai_compile_code == 0, "fondic -O3 --ai-opt compiles cleanly with exit code 0")
-
-    ai_exec_code = run_cmd(out_ai + " > /dev/null 2>&1")
-    test_assert(ai_exec_code == 0, "AI-optimized native binary executes with exit code 0")
 
     // ── Phase 5: JIT In-Memory Execution ─────────────────────────────────────
     say "\n[Phase 5]: Testing In-Memory JIT Execution (fondi run --jit)..."

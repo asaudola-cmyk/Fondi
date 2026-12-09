@@ -316,8 +316,6 @@ fn installer_main
     installer_add_file(engine, "bin/fondi-lsp", bin_dir + "/fondi-lsp", 1)
     installer_add_file(engine, "bin/fondi-repl", bin_dir + "/fondi-repl", 1)
     installer_add_file(engine, "bin/fondi-inspect", bin_dir + "/fondi-inspect", 1)
-    installer_add_file(engine, "bin/fondi-convert", bin_dir + "/fondi-convert", 1)
-    installer_add_file(engine, "bin/fondi-migrate", bin_dir + "/fondi-migrate", 1)
     installer_add_file(engine, "bin/fondi-os", bin_dir + "/fondi-os", 1)
     installer_add_file(engine, "bin/fondi-build", bin_dir + "/fondi-build", 1)
     installer_add_file(engine, "bin/fondi-test", bin_dir + "/fondi-test", 1)

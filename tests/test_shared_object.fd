@@ -8,7 +8,7 @@
 //     and RIP-relative addressing without calling gcc -shared or GNU ld.
 //==============================================================================
 
-include "src/runtime/fondi_syscall.fd"
+include "utso/os/syscalls.fd"
 
 say "========================================================"
 say " Testing Fondi Shared Object (.so) Emitter"

@@ -40,8 +40,8 @@ fn main
 
     val_a = ssa_value_new_arg("%a", "i64")
     val_b = ssa_value_new_const(10, "i64")
-    test_assert(val_a.kind == VAL_KIND_ARG, "val_a kind is ARG")
-    test_assert(val_b.kind == VAL_KIND_CONST, "val_b kind is CONST")
+    test_assert(val_a.val_kind == VAL_KIND_ARG, "val_a kind is ARG")
+    test_assert(val_b.val_kind == VAL_KIND_CONST, "val_b kind is CONST")
     test_assert(val_b.const_val == 10, "val_b immediate value is 10")
     test_assert(ssa_value_use_count(val_a) == 0, "Initial use count is 0")
 

@@ -130,7 +130,7 @@ fn main
     out_b = "/tmp/det_b_" + str(pid)
     log_p = "/tmp/det_log_" + str(pid) + ".txt"
 
-    src = ""
+    src = "#![loose]\n"
     si = 0
     while si < 30
         src = src + "struct Node" + str(si) + "\n    val" + str(si) + "\n\n"

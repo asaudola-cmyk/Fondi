@@ -53,12 +53,12 @@ fn main
     v4 = ssa_value_new_inst("%v4", "i64", 0)
     i4 = ir_build_binop(4, OP_SUB, v4, p_x, p_x)
     r4 = peephole_simplify_inst(i4)
-    assert_true(r4 != 0 and r4.kind == VAL_KIND_CONST and r4.const_val == 0, "x - x simplified to const 0")
+    assert_true(r4 != 0 and r4.val_kind == VAL_KIND_CONST and r4.const_val == 0, "x - x simplified to const 0")
 
     v5 = ssa_value_new_inst("%v5", "i64", 0)
     i5 = ir_build_binop(5, OP_XOR, v5, p_x, p_x)
     r5 = peephole_simplify_inst(i5)
-    assert_true(r5 != 0 and r5.kind == VAL_KIND_CONST and r5.const_val == 0, "x ^ x simplified to const 0")
+    assert_true(r5 != 0 and r5.val_kind == VAL_KIND_CONST and r5.const_val == 0, "x ^ x simplified to const 0")
 
     // Test 5: neg(neg(x)) -> x
     v_neg1 = ssa_value_new_inst("%n1", "i64", 0)

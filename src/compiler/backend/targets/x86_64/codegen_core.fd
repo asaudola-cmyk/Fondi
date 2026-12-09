@@ -227,6 +227,8 @@ struct X86Synthesizer
     synth_source_toks          // Full module token stream (for default-arg & mono evaluation inside ${expr} sub-streams)
     synth_no_gc                // 1 in --no-gc / --kshetra / #![no_gc] mode (0 GC pauses, 0 _gc_head linking)
     synth_nogc_rw_ptr_patch    // Patch offset for setting [rw_vaddr + 392] = 2 in _start
+    synth_sim_seed             // Nonzero --sim-seed value for Kala deterministic virtual clock & PRNG
+    synth_sim_rw_ptr_patch     // Patch offset for initializing __fondi_sim_* slots at rw+600..616 in _start
 
 global g_x86_strict_types = 0
 global g_x86_freestanding = 0
@@ -236,6 +238,12 @@ global g_x86_ssa_codegen = 0
 global g_x86_emit_obj = 0
 global g_x86_entry_sym = ""
 global g_x86_no_gc = 0
+global g_x86_sim_seed = 0
+
+fn x86_synth_set_sim_seed s_val
+    g_x86_sim_seed = s_val
+    return s_val
+end
 
 fn x86_synth_set_no_gc flag
     g_x86_no_gc = flag
@@ -544,6 +552,8 @@ fn x86_synth_new
     s.synth_freestanding = g_x86_freestanding
     s.synth_no_gc = g_x86_no_gc
     s.synth_nogc_rw_ptr_patch = 0
+    s.synth_sim_seed = g_x86_sim_seed
+    s.synth_sim_rw_ptr_patch = 0
     s.synth_base_vaddr = g_x86_base_vaddr
     s.synth_code_file_off = g_x86_code_file_off
     s.synth_pending_fn_naked = 0
@@ -589,6 +599,21 @@ fn x86_synth_new
     x86_synth_alloc_mutable_global(s, "__fondi_heap_bump")
     x86_synth_alloc_mutable_global(s, "__fondi_heap_chunks_ptr")
     x86_synth_alloc_mutable_global(s, "__fondi_heap_chunks_cnt")
+    // WHY: Reserve dedicated 64B ThreadSlot (rw+536..599 == [r14+504..567]) for lock-free
+    // single-threaded TLS Kshetra zone allocation & rollback without mutating global _heap_ptr.
+    x86_synth_alloc_mutable_global(s, "__fondi_st_tls_0")
+    x86_synth_alloc_mutable_global(s, "__fondi_st_tls_1")
+    x86_synth_alloc_mutable_global(s, "__fondi_st_tls_2")
+    x86_synth_alloc_mutable_global(s, "__fondi_st_tls_3")
+    x86_synth_alloc_mutable_global(s, "__fondi_st_tls_4")
+    x86_synth_alloc_mutable_global(s, "__fondi_st_tls_5")
+    x86_synth_alloc_mutable_global(s, "__fondi_st_tls_6")
+    x86_synth_alloc_mutable_global(s, "__fondi_st_tls_7")
+    // WHY: Reserve 3 permanent 64-bit slots (rw+600..616 == [r14+568..584]) for --sim-seed
+    // deterministic Kala virtual time & SplitMix64/xorshift64* PRNG state.
+    x86_synth_alloc_mutable_global(s, "__fondi_sim_active")
+    x86_synth_alloc_mutable_global(s, "__fondi_sim_clock")
+    x86_synth_alloc_mutable_global(s, "__fondi_sim_rng")
     return s
 
 fn x86_synth_is_uint_type tname

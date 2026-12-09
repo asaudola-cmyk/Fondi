@@ -464,10 +464,6 @@ fn main
         passed = passed + 1
     else
         failed = failed + 1
-    if run_single_test(compiler, "tests/test_migrate.fd", "test_migrate") == 1
-        passed = passed + 1
-    else
-        failed = failed + 1
     if run_single_test(compiler, "tests/test_auto_register.fd", "test_auto_register") == 1
         passed = passed + 1
     else
@@ -780,12 +776,6 @@ fn main
 
     // 189: Direct Linux io_uring Asynchronous Reactor (0% liburing)
     if run_single_test(compiler, "tests/test_io_uring_pure_reactor.fd", "test_io_uring_pure_reactor") == 1
-        passed = passed + 1
-    else
-        failed = failed + 1
-
-    // 190: Universal Code Assimilator & Transpilation Silicon Pipeline
-    if run_single_test(compiler, "tests/test_migrate_advanced.fd", "test_migrate_advanced") == 1
         passed = passed + 1
     else
         failed = failed + 1
@@ -1284,6 +1274,11 @@ fn main
         failed = failed + 1
 
     if run_single_test(compiler, "tests/test_wave12_deep_cmc_cutover.fd", "test_wave12_deep_cmc_cutover") == 1
+        passed = passed + 1
+    else
+        failed = failed + 1
+
+    if run_single_test(compiler, "tests/test_wave13_full_master_plan_e2e.fd", "test_wave13_full_master_plan_e2e") == 1
         passed = passed + 1
     else
         failed = failed + 1

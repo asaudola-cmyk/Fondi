@@ -16,7 +16,7 @@
 //   - Serializes complete contiguous ELF64 binary with executable permissions (0755).
 //==============================================================================
 
-include "src/runtime/fondi_syscall.fd"
+include "utso/os/syscalls.fd"
 
 //── 1. ELF64 Constants ────────────────────────────────────────────────────────
 

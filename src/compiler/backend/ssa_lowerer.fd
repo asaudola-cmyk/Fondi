@@ -513,7 +513,7 @@ fn ssa_lower_x86_load_val_to_reg low val dst
         ssa_x86_emit_mov_imm(low, dst, 0)
         return 0
     end
-    if val.kind == VAL_KIND_CONST or val.val_kind == VAL_KIND_CONST
+    if val.val_kind == VAL_KIND_CONST
         ssa_x86_emit_mov_imm(low, dst, val.const_val)
         return 0
     end
@@ -576,7 +576,7 @@ fn ssa_lower_instruction_x86 low inst
             else
                 off_s = ssa_lowerer_get_or_add_slot(low, ptr_op.id)
                 src_r = 0 - 1
-                if val_op != 0 and val_op.kind != VAL_KIND_CONST and val_op.val_kind != VAL_KIND_CONST
+                if val_op != 0 and val_op.val_kind != VAL_KIND_CONST
                     src_r = ssa_x86_find_phys_reg(low, val_op.id)
                 end
                 if src_r >= 0
@@ -599,7 +599,7 @@ fn ssa_lower_instruction_x86 low inst
             else
                 off_d = ssa_lowerer_get_or_add_slot(low, inst.result.id)
                 src_r = 0 - 1
-                if ptr_op != 0 and ptr_op.kind != VAL_KIND_CONST and ptr_op.val_kind != VAL_KIND_CONST
+                if ptr_op != 0 and ptr_op.val_kind != VAL_KIND_CONST
                     src_r = ssa_x86_find_phys_reg(low, ptr_op.id)
                 end
                 if src_r >= 0
@@ -636,7 +636,7 @@ fn ssa_lower_instruction_x86 low inst
                     imm_ext = 6
                 end
                 is_imm32_b = 0
-                if val_b != 0 and (val_b.kind == VAL_KIND_CONST or val_b.val_kind == VAL_KIND_CONST) and val_b.vtype != "f64" and val_b.const_val >= (0 - 2147483648) and val_b.const_val <= 2147483647
+                if val_b != 0 and val_b.val_kind == VAL_KIND_CONST and val_b.vtype != "f64" and val_b.const_val >= (0 - 2147483648) and val_b.const_val <= 2147483647
                     is_imm32_b = 1
                 end
                 if is_imm32_b == 1
@@ -653,7 +653,7 @@ fn ssa_lower_instruction_x86 low inst
                     return 0
                 end
                 b_reg_a = 0 - 1
-                if val_b != 0 and val_b.kind != VAL_KIND_CONST and val_b.val_kind != VAL_KIND_CONST
+                if val_b != 0 and val_b.val_kind != VAL_KIND_CONST
                     b_reg_a = ssa_x86_find_phys_reg(low, val_b.id)
                 end
                 if b_reg_a >= 0 and b_reg_a != dst_r_alu
@@ -672,7 +672,7 @@ fn ssa_lower_instruction_x86 low inst
                 end
                 return 0
             end
-            if dst_r_alu >= 0 and (op == OP_SHL or op == OP_SHR) and val_b != 0 and (val_b.kind == VAL_KIND_CONST or val_b.val_kind == VAL_KIND_CONST) and val_b.vtype != "f64" and val_b.const_val >= 0 and val_b.const_val < 64
+            if dst_r_alu >= 0 and (op == OP_SHL or op == OP_SHR) and val_b != 0 and val_b.val_kind == VAL_KIND_CONST and val_b.vtype != "f64" and val_b.const_val >= 0 and val_b.const_val < 64
                 ssa_lower_x86_load_val_to_reg(low, val_a, dst_r_alu)
                 sh_imm = val_b.const_val
                 if sh_imm > 0
@@ -694,7 +694,7 @@ fn ssa_lower_instruction_x86 low inst
             // Direct load to rax & rcx: ZERO push/pop and ZERO mov rcx, rax!
             ssa_lower_x86_load_val_to_reg(low, val_a, 0)
             is_const_dm = 0
-            if (op == OP_DIV or op == OP_MOD) and val_b != 0 and (val_b.kind == VAL_KIND_CONST or val_b.val_kind == VAL_KIND_CONST) and val_b.vtype != "f64" and val_b.const_val >= 1 and val_b.const_val <= 4611686018427387903
+            if (op == OP_DIV or op == OP_MOD) and val_b != 0 and val_b.val_kind == VAL_KIND_CONST and val_b.vtype != "f64" and val_b.const_val >= 1 and val_b.const_val <= 4611686018427387903
                 is_const_dm = 1
             end
             if is_const_dm == 0
@@ -986,16 +986,56 @@ fn ssa_lower_instruction_x86 low inst
             if alloc_sz < 32
                 alloc_sz = 32
             end
-            // mov edi, alloc_sz; call _fondi_user_alloc
-            ssa_x86_emit_mov_imm(low, 7, alloc_sz)
-            ssa_lowerer_emit_byte(low, 232)
-            p_alloc = low.low_code.len()
-            ssa_lowerer_emit_u32(low, 0)
-            jp_al = SsaJumpPatch()
-            jp_al.sjp_offset = p_alloc
-            jp_al.sjp_target = "_fondi_user_alloc"
-            jp_al.sjp_kind = 10
-            push(low.low_call_patches, jp_al)
+            aligned_sz = ((alloc_sz + 7) / 8) * 8
+            if (inst.flags & INST_FLAG_STACK_ELIDE) != 0
+                // WHY: Non-escaping short struct elided directly onto caller stack frame (`lea rax, [rbp - base_off]`)
+                // reserving 32B header [rax - 32..rax - 8] + aligned_sz payload with ZERO heap allocation.
+                base_off = low.low_cur_offset + aligned_sz - 8
+                low.low_cur_offset = base_off + 32 + 8
+                if base_off <= 128
+                    ssa_lowerer_emit_bytes(low, [72, 141, 69, (256 - base_off) & 255]) // lea rax, [rbp - disp8]
+                else
+                    ssa_lowerer_emit_bytes(low, [72, 141, 133]) // lea rax, [rbp - disp32]
+                    ssa_lowerer_emit_u32(low, 0 - base_off)
+                end
+                ssa_lowerer_emit_bytes(low, [
+                    72, 199, 64, 224, 0, 0, 0, 0,                   // mov qword [rax - 32], 0
+                    72, 185, 165, 90, 90, 165, 49, 67, 71, 76,      // movabs rcx, KSHETRA_MAGIC
+                    72, 49, 193,                                    // xor rcx, rax
+                    72, 137, 72, 232,                               // mov [rax - 24], rcx
+                    72, 199, 64, 240, 0, 0, 0, 0                    // mov qword [rax - 16], 0
+                ])
+                ssa_lowerer_emit_bytes(low, [72, 199, 64, 248])     // mov qword [rax - 8], imm32
+                ssa_lowerer_emit_u32(low, aligned_sz)
+                total_q = aligned_sz / 8
+                zfi = inst.operands.len()
+                if zfi < total_q
+                    ssa_lowerer_emit_bytes(low, [49, 201])          // xor ecx, ecx
+                    while zfi < total_q
+                        zoff = zfi * 8
+                        if zoff == 0
+                            ssa_lowerer_emit_bytes(low, [72, 137, 8])
+                        elif zoff < 128
+                            ssa_lowerer_emit_bytes(low, [72, 137, 72, zoff])
+                        else
+                            ssa_lowerer_emit_bytes(low, [72, 137, 136])
+                            ssa_lowerer_emit_u32(low, zoff)
+                        end
+                        zfi = zfi + 1
+                    end
+                end
+            else
+                // mov edi, alloc_sz; call _fondi_user_alloc
+                ssa_x86_emit_mov_imm(low, 7, alloc_sz)
+                ssa_lowerer_emit_byte(low, 232)
+                p_alloc = low.low_code.len()
+                ssa_lowerer_emit_u32(low, 0)
+                jp_al = SsaJumpPatch()
+                jp_al.sjp_offset = p_alloc
+                jp_al.sjp_target = "_fondi_user_alloc"
+                jp_al.sjp_kind = 10
+                push(low.low_call_patches, jp_al)
+            end
             // Stamp dyn-Trait runtime type tag into unused [rax - 32] GC header slot
             if inst.extra_str != 0 and len(inst.extra_str) > 0
                 th_h = 2166136261
@@ -1163,7 +1203,7 @@ fn ssa_lower_instruction_x86 low inst
         if inst.operands.len() >= 1
             cond_val = inst.operands[0]
             cond_pr = 0 - 1
-            if cond_val != 0 and cond_val.kind != VAL_KIND_CONST and cond_val.val_kind != VAL_KIND_CONST
+            if cond_val != 0 and cond_val.val_kind != VAL_KIND_CONST
                 cond_pr = ssa_x86_find_phys_reg(low, cond_val.id)
             end
             if cond_pr >= 0
@@ -1643,7 +1683,7 @@ fn ssa_a64_load_val_to_reg low val dst
         ssa_lowerer_emit_u32(low, 3531603968 | (dst & 31)) // movz Xd, #0
         return 0
     end
-    if val.kind == VAL_KIND_CONST or val.val_kind == VAL_KIND_CONST
+    if val.val_kind == VAL_KIND_CONST
         ssa_a64_emit_imm64(low, dst, val.const_val)
         return 0
     end
@@ -1659,7 +1699,7 @@ end
 
 fn ssa_a64_resolve_val_reg low val scratch_reg
     // WHY: Returns physical register directly if allocated (0 instructions!), else loads into scratch_reg.
-    if val != 0 and val.kind != VAL_KIND_CONST and val.val_kind != VAL_KIND_CONST
+    if val != 0 and val.val_kind != VAL_KIND_CONST
         pr = ssa_a64_find_phys_reg(low, val.id)
         if pr >= 0 return pr end
     end
@@ -1770,7 +1810,7 @@ fn ssa_lower_instruction_arm64 low inst
             no_dz_a64 = (inst.extra_int & INST_FLAG_NO_DIV0) != 0
             val_b_a64 = inst.operands[1]
             did_fast_a64 = 0
-            if (op == OP_DIV or op == OP_MOD) and val_b_a64 != 0 and (val_b_a64.kind == VAL_KIND_CONST or val_b_a64.val_kind == VAL_KIND_CONST) and val_b_a64.vtype != "f64" and val_b_a64.const_val >= 1 and val_b_a64.const_val <= 4611686018427387903
+            if (op == OP_DIV or op == OP_MOD) and val_b_a64 != 0 and val_b_a64.val_kind == VAL_KIND_CONST and val_b_a64.vtype != "f64" and val_b_a64.const_val >= 1 and val_b_a64.const_val <= 4611686018427387903
                 cd_a64 = val_b_a64.const_val
                 ssa_a64_load_val_to_reg(low, inst.operands[0], 0)
                 if cd_a64 == 1
@@ -2521,7 +2561,7 @@ fn ssa_rv_load_val_to_reg low val dst
         ssa_rv_i(low, 19, dst, 0, 0, 0) // li dst, 0
         return 0
     end
-    if val.kind == VAL_KIND_CONST or val.val_kind == VAL_KIND_CONST
+    if val.val_kind == VAL_KIND_CONST
         ssa_rv_emit_li(low, dst, val.const_val)
         return 0
     end
@@ -2537,7 +2577,7 @@ end
 
 fn ssa_rv_resolve_val_reg low val scratch_reg
     // WHY: Returns physical register directly if allocated (0 instructions!), else loads into scratch_reg.
-    if val != 0 and val.kind != VAL_KIND_CONST and val.val_kind != VAL_KIND_CONST
+    if val != 0 and val.val_kind != VAL_KIND_CONST
         pr = ssa_rv_find_phys_reg(low, val.id)
         if pr >= 0 return pr end
     end
@@ -2648,7 +2688,7 @@ fn ssa_lower_instruction_riscv64 low inst
             no_dz_rv = (inst.extra_int & INST_FLAG_NO_DIV0) != 0
             val_b_rv = inst.operands[1]
             did_fast_rv = 0
-            if (op == OP_DIV or op == OP_MOD) and val_b_rv != 0 and (val_b_rv.kind == VAL_KIND_CONST or val_b_rv.val_kind == VAL_KIND_CONST) and val_b_rv.vtype != "f64" and val_b_rv.const_val >= 1 and val_b_rv.const_val <= 4611686018427387903
+            if (op == OP_DIV or op == OP_MOD) and val_b_rv != 0 and val_b_rv.val_kind == VAL_KIND_CONST and val_b_rv.vtype != "f64" and val_b_rv.const_val >= 1 and val_b_rv.const_val <= 4611686018427387903
                 cd_rv = val_b_rv.const_val
                 ssa_rv_load_val_to_reg(low, inst.operands[0], 10)
                 if cd_rv == 1
@@ -3265,7 +3305,7 @@ fn ssa_wasm_emit_val low val
         ssa_lowerer_emit_byte(low, 0)
         return 0
     end
-    if val.kind == VAL_KIND_CONST or val.val_kind == VAL_KIND_CONST
+    if val.val_kind == VAL_KIND_CONST
         ssa_lowerer_emit_byte(low, 66) // i64.const
         ssa_wasm_emit_sleb64(low, val.const_val)
         return 0

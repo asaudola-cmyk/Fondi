@@ -136,7 +136,7 @@ fn main
     say "\n[Phase 4]: Verifying `./bin/fondic --target=arm64` CLI Pipeline..."
     src_path = "/tmp/s4_arm64_cli.fd"
     cli_elf = "/tmp/s4_arm64_cli.elf"
-    file_write(src_path, prog_src)
+    file_write(src_path, "#![loose]\n" + prog_src)
     rc = run_subcommand("./bin/fondic --target=arm64 " + src_path + " -o " + cli_elf + " > /dev/null")
     test_assert_eq(rc, 0, "./bin/fondic --target=arm64 exited 0")
     cli_bin = file_read(cli_elf)

@@ -1397,3 +1397,115 @@ fn gzip_decompress_streaming gz_str chunk_sz
     buf_free(out_b)
     return DeflateResult(1, out, "")
 end
+
+// ── 5. Standard-Library Compatibility API (Canonical Consolidated Entrypoint) ──
+
+struct FdDeflateRes
+    dr_ok: i64
+    dr_data: str
+    dr_err: str
+end
+
+struct FdInflateStream
+    fis_inner: InflateStream
+    fis_out: str
+    fis_has_err: i64
+    fis_err: str
+end
+
+fn _fd_wrap_res(r: DeflateResult) -> FdDeflateRes
+    w = FdDeflateRes()
+    w.dr_ok = r.dr_ok
+    w.dr_data = r.dr_data
+    w.dr_err = r.dr_err
+    return w
+end
+
+fn fd_crc32(data: str) -> i64
+    return deflate_crc32_str(data)
+end
+
+fn fd_adler32(data: str) -> i64
+    return deflate_adler32_str(data)
+end
+
+fn fd_deflate_store_compress(data: str) -> str
+    return deflate_raw_compress(data)
+end
+
+fn fd_deflate_compress(data: str) -> str
+    return deflate_raw_compress(data)
+end
+
+fn fd_gzip_compress(data: str) -> str
+    return gzip_compress(data)
+end
+
+fn fd_zlib_compress(data: str) -> str
+    return zlib_compress(data)
+end
+
+fn fd_deflate_decompress(comp: str) -> FdDeflateRes
+    return _fd_wrap_res(deflate_raw_decompress(comp))
+end
+
+fn fd_gzip_decompress(gz: str) -> FdDeflateRes
+    return _fd_wrap_res(gzip_decompress(gz))
+end
+
+fn fd_zlib_decompress(z: str) -> FdDeflateRes
+    return _fd_wrap_res(zlib_decompress(z))
+end
+
+fn fd_inflate_stream_new(mode: i64) -> FdInflateStream
+    enc = "raw"
+    if mode == 1
+        enc = "gzip"
+    elif mode == 2
+        enc = "zlib"
+    end
+    st = FdInflateStream()
+    st.fis_inner = inflate_stream_new(enc)
+    st.fis_out = ""
+    st.fis_has_err = 0
+    st.fis_err = ""
+    return st
+end
+
+fn fd_inflate_stream_feed(st: FdInflateStream, chunk: str) -> i64
+    if st.fis_has_err == 1
+        return 0 - 1
+    end
+    r = inflate_stream_push(st.fis_inner, chunk)
+    if r.dr_ok != 1
+        st.fis_has_err = 1
+        st.fis_err = r.dr_err
+        return 0 - 1
+    end
+    if len(r.dr_data) > 0
+        st.fis_out = st.fis_out + r.dr_data
+    end
+    return len(chunk)
+end
+
+fn fd_inflate_stream_finish(st: FdInflateStream) -> FdDeflateRes
+    if st.fis_has_err == 1
+        w_e = FdDeflateRes()
+        w_e.dr_ok = 0
+        w_e.dr_data = ""
+        w_e.dr_err = st.fis_err
+        return w_e
+    end
+    fr = inflate_stream_finish(st.fis_inner)
+    if fr.dr_ok != 1
+        return _fd_wrap_res(fr)
+    end
+    if len(fr.dr_data) > 0
+        st.fis_out = st.fis_out + fr.dr_data
+    end
+    w_ok = FdDeflateRes()
+    w_ok.dr_ok = 1
+    w_ok.dr_data = st.fis_out
+    w_ok.dr_err = ""
+    return w_ok
+end

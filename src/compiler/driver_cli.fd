@@ -9,7 +9,6 @@
 //==============================================================================
 
 include "src/compiler/driver.fd"
-include "src/compiler/middleend/ai_opt.fd"
 include "src/compiler/backend/emulators/riscv64_vm.fd"
 include "src/compiler/backend/emulators/win64_pe_runner.fd"
 include "src/compiler/backend/emulators/macho_runner.fd"
@@ -425,7 +424,7 @@ fn main
         link_objs = list()
         link_out = "a.out"
         link_entry = ""
-        link_base = 1073741824
+        link_base = 0
         li = 2
         while li < argc
             la = get(args, li)
@@ -442,6 +441,10 @@ fn main
                 link_base = cli_parse_u64_addr(get(args, li))
             elif len(la) > 12 and str_sub(la, 0, 12) == "--base-addr="
                 link_base = cli_parse_u64_addr(str_sub(la, 12, len(la)))
+            elif la == "--no-pie"
+                link_base = 1073741824
+            elif la == "--pie"
+                link_base = 0
             else
                 push(link_objs, la)
             end
@@ -473,6 +476,7 @@ fn main
     prove_mode = 0
     loose_mode = 0
     no_gc_mode = 0
+    legacy_gc_mode = 0
     fuzz_cov_mode = 0
     base_vaddr_val = 1073741824
     entry_sym_val = ""
@@ -482,7 +486,6 @@ fn main
     allow_ambient_bridge = 0
     no_ambient_mode = 0
     emit_format = FORMAT_ELF()
-    ai_opt_enabled = 0
     omni_mode = 0
     run_rv64_mode = 0
     verify_only_mode = 0
@@ -549,8 +552,6 @@ fn main
             emit_format = FORMAT_VERILOG()
         elif arg == "--format=multiboot2" or arg == "--unikernel"
             emit_format = FORMAT_UNIKERNEL()
-        elif arg == "--ai-opt" or arg == "-ai"
-            ai_opt_enabled = 1
         elif arg == "--no-pie"
             no_pie_mode = 1
         elif arg == "--pie"
@@ -607,6 +608,8 @@ fn main
             no_gc_mode = 1
             strict_ownership_mode = 1
             strict_proof_mode = 1
+        elif arg == "--legacy-gc"
+            legacy_gc_mode = 1
         elif arg == "--fuzz-cov"
             fuzz_cov_mode = 1
         elif arg == "--sim-seed"
@@ -699,6 +702,9 @@ fn main
     if allow_ambient_bridge != 0
         mode_flags = mode_flags + 16384
     end
+    if legacy_gc_mode != 0
+        mode_flags = mode_flags + 32768
+    end
     compiler_driver_set_base_vaddr(base_vaddr_val)
     compiler_driver_set_entry_sym(entry_sym_val)
     compiler_driver_set_cache_dir(cache_dir_val)
@@ -755,21 +761,6 @@ fn main
         else
             out_file = in_file + ".bin"
         end
-    end
-
-    // Run static optimization heuristics if requested
-    if ai_opt_enabled == 1
-        say "[opt] heuristic loop & register pressure analysis enabled"
-        opt_weights = ai_opt_default_weights()
-        src_text = file_read(in_file)
-        if len(src_text) > 0
-            feat = ai_opt_extract_features_from_source(src_text)
-        else
-            feat = LoopFeatureVector(100, 16, 4, 0, 1, 1, 0)
-        end
-        decision = ai_opt_evaluate_loop(opt_weights, feat)
-        say "  instructions=" + str(feat.body_instruction_count) + " loop_bound=" + str(feat.trip_count_hint) + " mem_refs=" + str(feat.memory_access_count)
-        say "  unroll=" + str(decision.recommended_unroll_factor) + " vectorize=" + str(decision.should_vectorize) + " est_speedup=" + str(decision.predicted_speedup_pct) + "% reg_pressure=" + str(decision.register_pressure_score) + "/100"
     end
 
     say "[compile] " + in_file + " -> " + out_file

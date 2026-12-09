@@ -1,0 +1,6 @@
+// Fondi 0.0.01 Multi-OS Multi-Module Fixture: Intermediate Formatting/Compute Module
+import "./math_mod"
+
+fn cm_sum_sq(x: i64, y: i64) -> i64
+    return cm_acc(cm_square(x), cm_square(y))
+end

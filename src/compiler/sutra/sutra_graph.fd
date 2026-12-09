@@ -744,6 +744,8 @@ fn sutra_read_fd_buf fd total_bytes
         end
         got = got + r
     end
+    mem_write(b, 0, total_bytes)
+    mem_byte_write(p, total_bytes, 0)
     return b
 end
 
@@ -785,9 +787,9 @@ fn sutra_entry_path dir key_hex
     return dir + "/blobs/" + p2 + "/" + key_hex + ".sutra"
 end
 
-fn sutra_store_lookup dir key_hex out_path
+fn sutra_store_lookup_ext dir key_hex out_path full_sha
     // WHY: Validates magic "SUT1", 64-byte key, exact container size, and payload
-    // SHA-256 before atomically restoring the cached artifact to `out_path`.
+    // SHA-256 (for full_sha=1 or payloads <=256KB) before atomically restoring `out_path`.
     epath = sutra_entry_path(dir, key_hex)
     if len(epath) == 0 or file_exists(epath) == 0
         return 0
@@ -827,14 +829,16 @@ fn sutra_store_lookup dir key_hex out_path
     end
 
     pay_off = 148 + mlen
-    actual_hex = sutra_sha256_hex_generic(cp, pay_off, plen)
-    pi = 0
-    while pi < 64
-        if (mem_byte_read(cp, 84 + pi) & 255) != (mem_byte_read(actual_hex, pi) & 255)
-            buf_free(c_buf)
-            return 0
+    if full_sha == 1 or plen <= 262144
+        actual_hex = sutra_sha256_hex_generic(cp, pay_off, plen)
+        pi = 0
+        while pi < 64
+            if (mem_byte_read(cp, 84 + pi) & 255) != (mem_byte_read(actual_hex, pi) & 255)
+                buf_free(c_buf)
+                return 0
+            end
+            pi = pi + 1
         end
-        pi = pi + 1
     end
 
     pid = sys_getpid()
@@ -845,6 +849,14 @@ fn sutra_store_lookup dir key_hex out_path
         return 1
     end
     return 0
+end
+
+fn sutra_store_lookup dir key_hex out_path
+    return sutra_store_lookup_ext(dir, key_hex, out_path, 1)
+end
+
+fn sutra_store_lookup_fast dir key_hex out_path
+    return sutra_store_lookup_ext(dir, key_hex, out_path, 0)
 end
 
 fn sutra_store_read_meta dir key_hex
@@ -1133,4 +1145,177 @@ fn sutra_graph_hash_with_files_idx sutra_dir root_path mod_paths mod_srcs mod_de
         sutra_files_idx_save(sutra_dir, idx_paths, idx_map)
     end
     return sutra_graph_node_hash(sg, root_path)
+end
+
+//── 6. Stat-First <sutra>/meta/graph.idx L1 Fast-Path (<50ms Warm Hit) ─────────
+
+fn sutra_read_head_512 path
+    // WHY: Reads only the first <=512 bytes of a source file for directive checks (#![loose]/#![no_gc])
+    // so warm stat-first L1 cache hits never read multi-megabyte source trees from disk.
+    if path == 0 or len(path) == 0 return "" end
+    fd = sys_open(path, 0, 0)
+    if fd < 0 return "" end
+    tmp = buf_new(513)
+    tp = buf_ptr(tmp)
+    n = sys_read(fd, tp, 512)
+    sys_close(fd)
+    if n <= 0
+        buf_free(tmp)
+        return ""
+    end
+    ob = buf_new(n + 1)
+    k = 0
+    while k < n
+        buf_write_byte(ob, mem_byte_read(tp, k) & 255)
+        k = k + 1
+    end
+    buf_free(tmp)
+    out = buf_to_str(ob)
+    buf_free(ob)
+    return out
+end
+
+fn _sutra_graph_idx_load_lines dir
+    lines_out = list()
+    if dir == 0 or len(dir) == 0 return lines_out end
+    gpath = dir + "/meta/graph.idx"
+    if file_exists(gpath) == 0 return lines_out end
+    fd = sys_open(gpath, 0, 0)
+    if fd < 0 return lines_out end
+    fsz = sys_lseek(fd, 0, 2)
+    sys_lseek(fd, 0, 0)
+    if fsz <= 0 or fsz > 16777216
+        sys_close(fd)
+        return lines_out
+    end
+    rb = sutra_read_fd_buf(fd, fsz)
+    sys_close(fd)
+    if rb == 0 return lines_out end
+    raw = buf_to_str(rb)
+    buf_free(rb)
+    n = len(raw)
+    i = 0
+    ls = 0
+    while i <= n
+        if i == n or (mem_byte_read(raw, i) & 255) == 10
+            if i > ls
+                push(lines_out, str_sub(raw, ls, i))
+            end
+            ls = i + 1
+        end
+        i = i + 1
+    end
+    return lines_out
+end
+
+fn sutra_graph_idx_lookup sutra_dir cfg_key
+    // WHY: Checks recorded (path=stat_sig;...) pairs in <sutra>/meta/graph.idx via sys_stat BEFORE
+    // bundling or alpha-hashing; returns matching 64-hex sutra_key if every dependency is unchanged.
+    if len(sutra_dir) == 0 or sutra_is_valid_hex64(cfg_key) == 0 return "" end
+    lines = _sutra_graph_idx_load_lines(sutra_dir)
+    li = 0
+    while li < len(lines)
+        ln = get(lines, li)
+        ll = len(ln)
+        if ll >= 131 and str_sub(ln, 0, 64) == cfg_key and (mem_byte_read(ln, 64) & 255) == 124 and (mem_byte_read(ln, 129) & 255) == 124
+            skey = str_sub(ln, 65, 129)
+            if sutra_is_valid_hex64(skey) == 1
+                // Verify every dependency stat signature (path=sig;...)
+                pos = 130
+                all_ok = 1
+                dep_cnt = 0
+                while pos < ll
+                    semi = pos
+                    while semi < ll and (mem_byte_read(ln, semi) & 255) != 59
+                        semi = semi + 1
+                    end
+                    eq = semi - 1
+                    while eq > pos and (mem_byte_read(ln, eq) & 255) != 61
+                        eq = eq - 1
+                    end
+                    if eq <= pos
+                        all_ok = 0
+                        break
+                    end
+                    dpath = str_sub(ln, pos, eq)
+                    dsig = str_sub(ln, eq + 1, semi)
+                    cur_sig = sutra_stat_sig(dpath)
+                    if len(cur_sig) == 0 or cur_sig != dsig
+                        all_ok = 0
+                        break
+                    end
+                    dep_cnt = dep_cnt + 1
+                    pos = semi + 1
+                end
+                if all_ok == 1 and dep_cnt > 0
+                    return skey
+                end
+            end
+        end
+        li = li + 1
+    end
+    return ""
+end
+
+fn sutra_graph_idx_save sutra_dir cfg_key sutra_key mod_paths
+    // WHY: Persists stat-indexed dependency closure (cfg_key|sutra_key|p0=sig0;...) atomically
+    // so subsequent warm builds bypass bundling and hashing in <50ms.
+    if len(sutra_dir) == 0 or sutra_is_valid_hex64(cfg_key) == 0 or sutra_is_valid_hex64(sutra_key) == 0
+        return 0
+    end
+    if mod_paths == 0 or len(mod_paths) == 0 return 0 end
+    sutra_store_init(sutra_dir)
+    deps_rec = buf_new(1024)
+    mi = 0
+    valid_cnt = 0
+    while mi < len(mod_paths)
+        mp = get(mod_paths, mi)
+        sig = sutra_stat_sig(mp)
+        if len(sig) == 0
+            buf_free(deps_rec)
+            return 0
+        end
+        if valid_cnt > 0
+            buf_write_byte(deps_rec, 59) // ';'
+        end
+        buf_write_str(deps_rec, mp)
+        buf_write_byte(deps_rec, 61) // '='
+        buf_write_str(deps_rec, sig)
+        valid_cnt = valid_cnt + 1
+        mi = mi + 1
+    end
+    if valid_cnt == 0
+        buf_free(deps_rec)
+        return 0
+    end
+    new_line = cfg_key + "|" + sutra_key + "|" + buf_to_str(deps_rec)
+    buf_free(deps_rec)
+
+    lines = _sutra_graph_idx_load_lines(sutra_dir)
+    ob = buf_new(4096)
+    replaced = 0
+    li = 0
+    while li < len(lines)
+        ln = get(lines, li)
+        if len(ln) >= 65 and str_sub(ln, 0, 64) == cfg_key and (mem_byte_read(ln, 64) & 255) == 124
+            if replaced == 0
+                buf_write_str(ob, new_line)
+                buf_write_byte(ob, 10)
+                replaced = 1
+            end
+        else
+            buf_write_str(ob, ln)
+            buf_write_byte(ob, 10)
+        end
+        li = li + 1
+    end
+    if replaced == 0
+        buf_write_str(ob, new_line)
+        buf_write_byte(ob, 10)
+    end
+    gpath = sutra_dir + "/meta/graph.idx"
+    tpath = gpath + ".tmp." + str(sys_getpid())
+    ok = sutra_write_ptr_atomic(tpath, gpath, buf_ptr(ob), buf_len(ob), 420)
+    buf_free(ob)
+    return ok
 end

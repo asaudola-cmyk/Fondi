@@ -1,0 +1,286 @@
+#![loose]
+//============================================================================
+// Fondi 0.0.01 Test Suite (Test 232): Wave 13 Full Master Plan E2E Gates
+// Covers all Wave 13-A through Wave 13-D upgrades:
+//   1. Purge Ledger deletions & Srota cutover (0 inline syscall( in pipeline/pal/tools)
+//   2. Stat-first `.sutra/meta/graph.idx` L1 warm hit & Static-PIE ET_DYN (0 RWE) link
+//   3. Zero Ambient Authority default on strict `.fd` + RootCap/cap_fs_subpath forgery guard
+//   4. Lock-free single-threaded TLS Kshetra (32B header [p-24]=KSHETRA_MAGIC^p) + -O1 stack elision
+//   5. Deterministic `--sim-seed=42` vs `--sim-seed=99` clock/sleep/PRNG/flow execution
+//   6. Multi-stmt @delta DAG + DBSP DeltaAggState retractions, bij Q32.32 + loop + involution fusion,
+//      @grad O(1)-memory loop, lattice `if`-max/product ACI prover + rejection, & flow for merge
+// File: tests/test_wave13_full_master_plan_e2e.fd
+//============================================================================
+
+include "utso/io"
+include "utso/memory"
+include "utso/syscalls"
+
+fn w13_assert(cond: i64, msg: str) -> i64 {
+    if cond == 0 {
+        say "FAIL [Wave 13 Master Plan]: " + msg
+        exit(1)
+    }
+    return 1
+}
+
+fn w13_contains(hay: str, needle: str) -> i64 {
+    lh = len(hay)
+    ln = len(needle)
+    if ln == 0 return 1 end
+    if lh < ln return 0 end
+    i = 0
+    while i <= lh - ln {
+        if str_sub(hay, i, i + ln) == needle {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn w13_spawn_capture(cmd: str, args_l: list, log_path: str) -> i64 {
+    argv = sys_mmap(0, 128, 3, 34, -1, 0)
+    mem_word_write(argv, 0, cmd)
+    idx = 1
+    ai = 0
+    while ai < len(args_l) {
+        mem_word_write(argv, idx * 8, get(args_l, ai))
+        idx = idx + 1
+        ai = ai + 1
+    }
+    mem_word_write(argv, idx * 8, 0)
+
+    env = sys_mmap(0, 32, 3, 34, -1, 0)
+    p = "PATH=/usr/local/bin:/usr/bin:/bin"
+    mem_word_write(env, 0, p)
+    mem_word_write(env, 8, 0)
+
+    st = sys_mmap(0, 8, 3, 34, -1, 0)
+    mem_word_write(st, 0, 0)
+
+    pid = sys_fork()
+    if pid == 0 {
+        if len(log_path) > 0 {
+            lfd = sys_open(log_path, 577, 420)
+            if lfd >= 0 {
+                sys_dup2(lfd, 1)
+                sys_dup2(lfd, 2)
+                sys_close(lfd)
+            }
+        } else {
+            nfd = sys_open("/dev/null", 2, 0)
+            if nfd >= 0 {
+                sys_dup2(nfd, 1)
+                sys_dup2(nfd, 2)
+                sys_close(nfd)
+            }
+        }
+        sys_execve(cmd, argv, env)
+        sys_exit(127)
+    }
+
+    ts = sys_mmap(0, 16, 3, 34, -1, 0)
+    mem_word_write(ts, 0, 0)
+    mem_word_write(ts, 8, 10000000)
+    w_res = 0
+    waited = 0
+    while waited < 60000 {
+        w_res = sys_wait4(pid, st, 1, 0)
+        if w_res == pid or w_res < 0 { break }
+        sys_nanosleep(ts, 0)
+        waited = waited + 10
+    }
+    raw_st = mem_word_read(st, 0)
+    sig = raw_st & 127
+    ecode = 0
+    if sig != 0 { ecode = 128 + sig } else { ecode = (raw_st / 256) % 256 }
+
+    sys_munmap(ts, 16)
+    sys_munmap(argv, 128)
+    sys_munmap(env, 32)
+    sys_munmap(st, 8)
+    return ecode
+}
+
+fn w13_test_1_purge_and_srota_cutover() -> i64 {
+    say "  -> [1/5] Purge Ledger files absent & zero-inline-syscall Srota cutover..."
+    w13_assert(file_exists("utso/std/deflate.fd") == 0, "utso/std/deflate.fd purged")
+    w13_assert(file_exists("utso/hashmap.fd") == 0, "utso/hashmap.fd purged")
+    w13_assert(file_exists("src/compiler/middleend/ai_opt.fd") == 0, "ai_opt.fd purged")
+    w13_assert(file_exists("src/tools/fondi_convert.fd") == 0, "fondi_convert.fd purged")
+    w13_assert(file_exists("src/tools/fondi_migrate.fd") == 0, "fondi_migrate.fd purged")
+    w13_assert(file_exists("utso/io/uring.fd") == 0, "utso/io/uring.fd purged")
+    w13_assert(file_exists("src/runtime/fondi_syscall.fd") == 0, "fondi_syscall.fd purged")
+
+    // Verify zero raw `syscall(` inline calls in Srota-cutover modules
+    srota_clean_files = [
+        "src/compiler/pipeline.fd",
+        "src/srota/pal_linux.fd",
+        "src/tools/fondi_fmt.fd",
+        "src/tools/fondi_doc.fd",
+        "src/tools/fondi_lsp.fd",
+        "src/tools/fondi_os.fd",
+        "src/tools/fondi_build.fd",
+        "src/tools/fondi_repl.fd"
+    ]
+    fi = 0
+    while fi < len(srota_clean_files) {
+        fp = get(srota_clean_files, fi)
+        txt = file_read(fp)
+        w13_assert(len(txt) > 0, "readable srota-cutover file: " + fp)
+        w13_assert(w13_contains(txt, "syscall(") == 0, "zero inline syscall( in " + fp)
+        fi = fi + 1
+    }
+    return 1
+}
+
+fn w13_test_2_sutra_graph_idx_and_static_pie() -> i64 {
+    say "  -> [2/5] Stat-first .sutra/meta/graph.idx & Static-PIE ET_DYN multi-obj link..."
+    nonce_v = (cpu_rdtsc_fenced() & 1023) + 17
+    src = "/tmp/w13_gidx_" + str(nonce_v) + ".fd"
+    out_b = "/tmp/w13_gidx_bin_" + str(nonce_v)
+    log_w = "/tmp/w13_gidx_warm_" + str(nonce_v) + ".log"
+
+    file_write(src, "fn main() -> i64 uses [Io]\n    say \"GIDX_OK_" + str(nonce_v) + "\"\n    return 0\nend\n")
+    w13_assert(w13_spawn_capture("./bin/fondic", [src, "-O1", "-o", out_b], "") == 0, "cold compile populates .sutra/meta/graph.idx")
+    w13_assert(file_exists(".sutra/meta/graph.idx") == 1, ".sutra/meta/graph.idx exists")
+    w13_assert(w13_spawn_capture("./bin/fondic", [src, "-O1", "-o", out_b], log_w) == 0, "warm L1 graph.idx hit succeeds")
+    w13_assert(w13_spawn_capture(out_b, [], "") == 0, "cached binary runs cleanly")
+
+    // Static-PIE ET_DYN link check via e_type == 3 (offset 16 in ELF64 header)
+    mod_a = "/tmp/w13_pie_a_" + str(nonce_v) + ".fd"
+    mod_b = "/tmp/w13_pie_b_" + str(nonce_v) + ".fd"
+    obj_a = "/tmp/w13_pie_a_" + str(nonce_v) + ".o"
+    obj_b = "/tmp/w13_pie_b_" + str(nonce_v) + ".o"
+    pie_exe = "/tmp/w13_pie_exe_" + str(nonce_v)
+    file_write(mod_a, "fn pie_add(x: i64, y: i64) -> i64\n    return x + y + 10\nend\n")
+    file_write(mod_b, "extern fn pie_add(x: i64, y: i64) -> i64\nfn main() -> i64 uses [Io, Abi]\n    if pie_add(20, 12) != 42 return 1 end\n    return 0\nend\n")
+    w13_assert(w13_spawn_capture("./bin/fondic", ["--no-cache", "-c", mod_a, "-o", obj_a], "") == 0, "compile pie obj_a")
+    w13_assert(w13_spawn_capture("./bin/fondic", ["--no-cache", "-c", mod_b, "-o", obj_b], "") == 0, "compile pie obj_b")
+    w13_assert(w13_spawn_capture("./bin/fondic", ["link", obj_a, obj_b, "-o", pie_exe], "") == 0, "link Static-PIE ET_DYN")
+    ebytes = file_read(pie_exe)
+    w13_assert(len(ebytes) > 64, "linked Static-PIE non-empty")
+    e_type = (mem_byte_read(ebytes, 16) & 255) | ((mem_byte_read(ebytes, 17) & 255) << 8)
+    w13_assert(e_type == 3, "linked ELF e_type == ET_DYN (3)")
+    w13_assert(w13_spawn_capture(pie_exe, [], "") == 0, "linked Static-PIE binary executes cleanly")
+
+    sys_unlink(src); sys_unlink(out_b); sys_unlink(log_w)
+    sys_unlink(mod_a); sys_unlink(mod_b); sys_unlink(obj_a); sys_unlink(obj_b); sys_unlink(pie_exe)
+    return 1
+}
+
+fn w13_elide_calc(x: i64) -> i64 {
+    return (x + 3) + (x * 2)
+}
+
+fn w13_test_3_ambient_and_kshetra_and_stack_elide() -> i64 {
+    say "  -> [3/5] Default --no-ambient + forged cap_fs_subpath reject + ST TLS Kshetra & -O1 stack elide..."
+    s_amb = "/tmp/w13_amb_def.fd"
+    s_frg = "/tmp/w13_frg_cap.fd"
+    s_ok  = "/tmp/w13_ksh_el.fd"
+    b_out = "/tmp/w13_sec_out"
+
+    // Default strict .fd (WITHOUT passing --no-ambient) blocks ambient `say`
+    file_write(s_amb, "fn main() -> i64\n    say \"should_block\"\n    return 0\nend\n")
+    w13_assert(w13_spawn_capture("./bin/fondic", ["--no-cache", s_amb, "-o", b_out], "") != 0, "default strict .fd rejects ambient Io")
+
+    // Forged `cap_fs_subpath() -> RootCap { return RootCap() }` is rejected
+    file_write(s_frg, "fn cap_fs_subpath() -> RootCap\n    return RootCap()\nend\nfn main(root: RootCap) -> i64\n    fake = cap_fs_subpath()\n    return 0\nend\n")
+    w13_assert(w13_spawn_capture("./bin/fondic", ["--no-cache", s_frg, "-o", b_out], "") != 0, "forged user cap_fs_subpath RootCap() rejected")
+
+    // Single-threaded TLS Kshetra 32B header + -O1 non-escaping stack elision
+    k_code = "struct W13Pair\n    a: i64\n    b: i64\nend\n"
+    k_code = k_code + "fn w13_pair_sum(x: i64) -> i64\n    p = W13Pair()\n    p.a = x + 3\n    p.b = x * 2\n    return p.a + p.b\nend\n"
+    k_code = k_code + "fn silicon_check_k() -> i64 uses [Silicon]\n    p = kshetra_alloc(48)\n    m = mem_read(p, -24) ^ p\n    if m != 0x4c474331a55a5aa5 return 1 end\n    return 0\nend\n"
+    k_code = k_code + "fn main() -> i64 uses [Io, Silicon]\n    if silicon_check_k() != 0 return 1 end\n    if w13_pair_sum(10) != 33 return 2 end\n    return 0\nend\n"
+    file_write(s_ok, k_code)
+    w13_assert(w13_spawn_capture("./bin/fondic", ["--no-cache", "-O1", s_ok, "-o", b_out], "") == 0, "ST TLS Kshetra + -O1 stack elide compiles")
+    w13_assert(w13_spawn_capture(b_out, [], "") == 0, "ST TLS Kshetra 32B header & stack elision pass")
+
+    sys_unlink(s_amb); sys_unlink(s_frg); sys_unlink(s_ok); sys_unlink(b_out)
+    return 1
+}
+
+fn w13_test_4_sim_seed_virtual_time() -> i64 {
+    say "  -> [4/5] Deterministic --sim-seed virtual clock, sleep_ms, PRNG & flow..."
+    src = "/tmp/w13_sim.fd"
+    b42 = "/tmp/w13_sim_42"
+    b99 = "/tmp/w13_sim_99"
+    l1 = "/tmp/w13_sim_42a.log"
+    l2 = "/tmp/w13_sim_42b.log"
+    l3 = "/tmp/w13_sim_99.log"
+
+    sc = "import \"std/flow\"\n"
+    sc = sc + "fn wt(x: i64) -> i64\n    return x * 10 + 1\nend\n"
+    sc = sc + "fn main() -> i64 uses [Io, Clock, Random]\n"
+    sc = sc + "    t0 = clock_ms()\n    sleep_ms(5000)\n    t1 = clock_ms()\n"
+    sc = sc + "    r0 = sim_rand()\n    r1 = sim_rand()\n"
+    sc = sc + "    grp = flow_group_new()\n"
+    sc = sc + "    t_a = flow_group_spawn(grp, &wt, 1)\n    t_b = flow_group_spawn(grp, &wt, 2)\n"
+    sc = sc + "    done = flow_group_join(grp)\n    t2 = clock_ms()\n"
+    sc = sc + "    say str(t0) + \":\" + str(t1) + \":\" + str(t2) + \":\" + str(r0) + \":\" + str(r1) + \":\" + str(done)\n"
+    sc = sc + "    return 0\nend\n"
+    file_write(src, sc)
+
+    w13_assert(w13_spawn_capture("./bin/fondic", ["--no-cache", "--sim-seed=42", src, "-o", b42], "") == 0, "--sim-seed=42 compiles")
+    w13_assert(w13_spawn_capture("./bin/fondic", ["--no-cache", "--sim-seed=99", src, "-o", b99], "") == 0, "--sim-seed=99 compiles")
+    w13_assert(w13_spawn_capture(b42, [], l1) == 0, "seed 42 run A")
+    w13_assert(w13_spawn_capture(b42, [], l2) == 0, "seed 42 run B")
+    w13_assert(w13_spawn_capture(b99, [], l3) == 0, "seed 99 run")
+
+    s42a = file_read(l1)
+    s42b = file_read(l2)
+    s99  = file_read(l3)
+    w13_assert(s42a == s42b and w13_contains(s42a, "1000001:1005002:1005005:") == 1, "--sim-seed=42 produces bit-identical virtual time & PRNG trace")
+    w13_assert(s42a != s99, "--sim-seed=99 produces distinct deterministic PRNG trace")
+
+    sys_unlink(src); sys_unlink(b42); sys_unlink(b99); sys_unlink(l1); sys_unlink(l2); sys_unlink(l3)
+    return 1
+}
+
+fn w13_test_5_native_cmc_upgrades() -> i64 {
+    say "  -> [5/5] Multi-stmt @delta DAG, DBSP DeltaAggState, bij Q32.32/loop, @grad loop, lattice ACI & flow for..."
+    src = "/tmp/w13_cmc_up.fd"
+    bin = "/tmp/w13_cmc_up_bin"
+    bad = "/tmp/w13_bad_lat.fd"
+
+    c = "@delta fn poly_dag(a: i64, b: i64) -> i64\n    s = a + b\n    u = s * s\n    return u + (2 * a)\nend\n"
+    c = c + "bij fn rev_loop(x: i64) <-> (y: i64)\n    for k in 0..4\n        x += (k + 1) * 7\n        x = q32_32_add(x, 12345)\n        x ^= (k + 11)\n    end\n    y = x + 99\nend\n"
+    c = c + "fn rev_inv_fold(v: i64) -> i64\n    return rev_loop_inv(rev_loop(v))\nend\n"
+    c = c + "@grad fn loop_energy(x: f64, y: f64) -> f64\n    acc = 0.0\n    for k in 0..10\n        acc = acc + (x * x) + (3.0 * y)\n    end\n    return acc\nend\n"
+    c = c + "lattice CondMaxLat {\n    val: i64\n    merge(a, b) = if a >= b then a else b\n}\n"
+    c = c + "lattice ProdShardLat {\n    hi: i64\n    mask: i64\n    merge(a, b) = ProdShardLat_new(max(a.hi, b.hi), a.mask | b.mask)\n}\n"
+    c = c + "fn main() -> i64 uses [Io]\n"
+    c = c + "    p0 = poly_dag(5, 7)\n    p1 = poly_dag_delta_step(p0, 5, 7, 3, -2)\n    if p1 != poly_dag(8, 5) return 1 end\n"
+    c = c + "    agg = delta_agg_new()\n    delta_agg_apply(agg, 1, 10)\n    delta_agg_apply(agg, 1, 50)\n    delta_agg_apply(agg, 1, 25)\n    delta_agg_apply(agg, -1, 50)\n"
+    c = c + "    if delta_agg_sum(agg) != 35 or delta_agg_count(agg) != 2 or delta_agg_min(agg) != 10 or delta_agg_max(agg) != 25 return 2 end\n"
+    c = c + "    if rev_loop_inv(rev_loop(424242)) != 424242 or rev_inv_fold(919191) != 919191 return 3 end\n"
+    c = c + "    gs = grad_loop_energy(3.0, 2.0)\n    gx = f64_from_bits(get(gs, 0))\n    gy = f64_from_bits(get(gs, 1))\n"
+    c = c + "    if gx < 59.999 or gx > 60.001 or gy < 29.999 or gy > 30.001 return 4 end\n"
+    c = c + "    if CondMaxLat_merge(17, 42) != 42 return 5 end\n"
+    c = c + "    pl = ProdShardLat_new(0, 0)\n"
+    c = c + "    flow for i in 0..32 reduce pl with ProdShardLat_merge {\n        cand = ProdShardLat_new(i * 3, 1 << (i & 7))\n        pl = ProdShardLat_merge(pl, cand)\n    }\n"
+    c = c + "    if pl.hi != 93 or pl.mask != 255 return 6 end\n"
+    c = c + "    return 0\nend\n"
+    file_write(src, c)
+    w13_assert(w13_spawn_capture("./bin/fondic", ["--no-cache", "-O2", src, "-o", bin], "") == 0, "Wave 13 CMC suite compiles at -O2")
+    w13_assert(w13_spawn_capture(bin, [], "") == 0, "Wave 13 CMC suite passes all mathematical checks")
+
+    file_write(bad, "lattice BadPlusLat {\n    val: i64\n    merge(a, b) = a + b\n}\nfn main() -> i64 uses [Io]\n    return 0\nend\n")
+    w13_assert(w13_spawn_capture("./bin/fondic", ["--no-cache", bad, "-o", bin], "") != 0, "non-ACI lattice merge a + b rejected")
+
+    sys_unlink(src); sys_unlink(bin); sys_unlink(bad)
+    return 1
+}
+
+fn main() -> i64 {
+    say "=== Running Test 232: Wave 13 Full Master Plan E2E Gates ==="
+    w13_test_1_purge_and_srota_cutover()
+    w13_test_2_sutra_graph_idx_and_static_pie()
+    w13_test_3_ambient_and_kshetra_and_stack_elide()
+    w13_test_4_sim_seed_virtual_time()
+    w13_test_5_native_cmc_upgrades()
+    say "PASS: test_wave13_full_master_plan_e2e (All Wave 13 Master Plan E2E Gates Passed 100%!)"
+    return 0
+}

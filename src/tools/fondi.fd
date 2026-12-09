@@ -43,7 +43,6 @@ fn print_usage
     say "  \033[1;32mdoc\033[0m <file.fd> [out]                        Generate documentation (fondi-doc)"
     say "  \033[1;32mdbg|debug\033[0m <binary>                         Launch ptrace native debugger (fondi-dbg)"
     say "  \033[1;32mlsp\033[0m                                        Launch Language Server daemon (fondi-lsp)"
-    say "  \033[1;32mconvert\033[0m <file.fd> [syntax]                 Convert syntax style (fondi-convert)"
     say "  \033[1;32mos\033[0m [build|boot]                            Build bare-metal kernel image (fondi-os)\n"
     say "\033[1;36mSystem & Bootstrapping:\033[0m"
     say "  \033[1;32mclean\033[0m                                      Remove temporary build artifacts"
@@ -1418,9 +1417,6 @@ fn handle_repl
     say "[repl] launching Fondi 0.0.01 interactive REPL..."
     return spawn_exec_cmd(resolve_tool_bin("fondi-repl", "fondi-repl"), "", "", "", "")
 
-fn handle_convert file_path to_syntax
-    return spawn_exec_cmd(resolve_tool_bin("fondi-convert", "fondi-convert"), file_path, to_syntax, "", "")
-
 //WHY: Launches pure-Fondi inspector (fondi-inspect) with PID-isolated execution.
 fn handle_inspect arg1 arg2 arg3
     ins_bin = resolve_tool_bin("fondi-inspect", "fondi-inspect")
@@ -1629,14 +1625,10 @@ fn handle_update
     syscall(90, l_root + "/bin/fondi-dbg", 493, 0, 0, 0, 0)
     spawn_exec_list(new_fondic, [l_root + "/src/tools/fondi_fmt.fd", "--kavach", "-O2", "-o", l_root + "/bin/fondi-fmt"])
     syscall(90, l_root + "/bin/fondi-fmt", 493, 0, 0, 0, 0)
-    spawn_exec_cmd(new_fondic, l_root + "/src/tools/fondi_convert.fd", "-O2", "-o", l_root + "/bin/fondi-convert")
-    syscall(90, l_root + "/bin/fondi-convert", 493, 0, 0, 0, 0)
     spawn_exec_list(new_fondic, [l_root + "/src/tools/fondi_doc.fd", "--kavach", "-O2", "-o", l_root + "/bin/fondi-doc"])
     syscall(90, l_root + "/bin/fondi-doc", 493, 0, 0, 0, 0)
     spawn_exec_cmd(new_fondic, l_root + "/src/tools/fondi_repl.fd", "-O2", "-o", l_root + "/bin/fondi-repl")
     syscall(90, l_root + "/bin/fondi-repl", 493, 0, 0, 0, 0)
-    spawn_exec_cmd(new_fondic, l_root + "/src/tools/fondi_migrate.fd", "-O2", "-o", l_root + "/bin/fondi-migrate")
-    syscall(90, l_root + "/bin/fondi-migrate", 493, 0, 0, 0, 0)
     spawn_exec_list(new_fondic, [l_root + "/src/tools/fondi_inspect.fd", "--kavach", "-O2", "-o", l_root + "/bin/fondi-inspect"])
     syscall(90, l_root + "/bin/fondi-inspect", 493, 0, 0, 0, 0)
     spawn_exec_cmd(new_fondic, l_root + "/src/tools/fondi_os.fd", "-O2", "-o", l_root + "/bin/fondi-os")
@@ -1657,10 +1649,8 @@ fn handle_update
             copy_file_direct(l_root + "/bin/fondi-lsp", local_b + "/fondi-lsp")
             copy_file_direct(l_root + "/bin/fondi-dbg", local_b + "/fondi-dbg")
             copy_file_direct(l_root + "/bin/fondi-fmt", local_b + "/fondi-fmt")
-            copy_file_direct(l_root + "/bin/fondi-convert", local_b + "/fondi-convert")
             copy_file_direct(l_root + "/bin/fondi-doc", local_b + "/fondi-doc")
             copy_file_direct(l_root + "/bin/fondi-repl", local_b + "/fondi-repl")
-            copy_file_direct(l_root + "/bin/fondi-migrate", local_b + "/fondi-migrate")
             copy_file_direct(l_root + "/bin/fondi-inspect", local_b + "/fondi-inspect")
             copy_file_direct(l_root + "/bin/fondi-os", local_b + "/fondi-os")
             copy_file_direct(l_root + "/bin/fondi-build", local_b + "/fondi-build")
@@ -2293,16 +2283,6 @@ fn main
 
     if cmd == "repl"
         return handle_repl()
-
-    if cmd == "convert"
-        if argc < 3
-            // WHY: Displays canonical 3-syntax options (bengali, english, or directives)
-            say "Usage: fondi convert <file.fd> [bengali|english|directives]"
-            return 1
-        end
-        to_s = ""
-        if argc >= 4 to_s = get(args, 3)
-        return handle_convert(get(args, 2), to_s)
 
     if cmd == "os" or cmd == "unikernel"
         act = "build"

@@ -623,7 +623,7 @@ fn kavach_builtin_required_cap cname
   if str_starts_with(cname, "tcp_") == 1 or str_starts_with(cname, "udp_") == 1 or str_starts_with(cname, "http_") == 1 or str_starts_with(cname, "tls_") == 1 or str_starts_with(cname, "dns_") == 1 or str_starts_with(cname, "ws_") == 1
     return "Net"
   end
-  if cname == "clock_ms" or cname == "cpu_clock" or cname == "time_now" or cname == "time_now_ms" or cname == "sleep_ms" or cname == "sys_nanosleep"
+  if cname == "clock_ms" or cname == "cpu_clock" or cname == "time_now" or cname == "time_now_ms" or cname == "kala_now_ms" or cname == "sleep_ms" or cname == "kala_sleep_ms" or cname == "sys_nanosleep"
     return "Clock"
   end
   if cname == "spawn_process" or str_starts_with(cname, "proc_") == 1 or cname == "sys_fork" or cname == "sys_execve"
@@ -726,9 +726,7 @@ fn kavach_check_caps_node kv fn_name caller_caps node fn_caps_map fn_enforced_ma
       end
     end
     if kv.kv_strict_no_ambient == 1 and (cn == "RootCap" or cn == "root_cap_new" or cn == "__cmc_mint_root_cap")
-      if fn_name != "root_cap_new" and fn_name != "cap_fs_subpath" and fn_name != "cap_net_host" and fn_name != "__cmc_mint_root_cap"
-        kavach_record_cap_error(kv, fn_name, "RootCap", cn + " (forged RootCap disallowed under --no-ambient)")
-      end
+      kavach_record_cap_error(kv, fn_name, "RootCap", cn + " (forged RootCap disallowed under --no-ambient)")
     end
     bcap = kavach_builtin_required_cap(cn)
     if bcap != "" and kavach_caps_contains(caller_caps, bcap) == 0
@@ -837,9 +835,7 @@ fn kavach_verify_capabilities_ex ast_decls utso_ranges is_fd_strict no_ambient a
         else
           fn_caps_map[d.name] = list()
         end
-        if d.name != "root_cap_new" and d.name != "cap_fs_subpath" and d.name != "cap_net_host" and d.name != "cap_verify_fs" and d.name != "cap_verify_net" and d.name != "__cmc_mint_root_cap"
-          fn_enforced_map[d.name] = 1
-        end
+        fn_enforced_map[d.name] = 1
       end
     end
     di = di + 1

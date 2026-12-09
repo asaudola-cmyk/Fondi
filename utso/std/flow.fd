@@ -181,9 +181,46 @@ fn flow_group_spawn(grp: FlowGroup, fn_ref: i64, arg: i64) -> FlowTask
 end
 
 fn flow_group_join(grp: FlowGroup) -> i64
-    i = 0
     n = len(grp.fg_tasks)
     completed = 0
+    if n <= 0
+        return 0
+    end
+    if sim_is_seeded() == 1
+        // WHY: Under --sim-seed, permute task wakeup order deterministically using Kala PRNG
+        // and advance virtual clock 1ms per scheduled task for bit-identical trace replay.
+        order = list()
+        oi = 0
+        while oi < n
+            push(order, oi)
+            oi = oi + 1
+        end
+        k = n - 1
+        while k > 0
+            r = sim_rand()
+            j = r % (k + 1)
+            tmp = order[k]
+            order[k] = order[j]
+            order[j] = tmp
+            k = k - 1
+        end
+        si = 0
+        while si < n
+            t = grp.fg_tasks[order[si]]
+            if t.ft_done == 0 and t.ft_fn_ptr > 0
+                f = t.ft_fn_ptr
+                t.ft_result = f(t.ft_arg)
+                t.ft_done = 1
+                kala_sleep_ms(1)
+            end
+            if t.ft_done == 1
+                completed = completed + 1
+            end
+            si = si + 1
+        end
+        return completed
+    end
+    i = 0
     while i < n
         t = grp.fg_tasks[i]
         if t.ft_done == 0 and t.ft_fn_ptr > 0

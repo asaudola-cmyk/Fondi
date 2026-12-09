@@ -8,7 +8,7 @@
 //     Section Header Table (.text, .debug_line, .shstrtab) for gdb/lldb native debugging.
 //==============================================================================
 
-include "src/runtime/fondi_syscall.fd"
+include "utso/os/syscalls.fd"
 
 say "========================================================"
 say " Testing Fondi DWARF v4 Debug Symbols & ELF Sections"

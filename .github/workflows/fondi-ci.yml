@@ -158,7 +158,12 @@ jobs:
           ./bin/fondic tests/test_wave_h_arm64_riscv64_parity.fd --target macos-arm64 --verify -o /tmp/cross_artifacts/fondi_mac_parity.macho
           ./bin/fondic examples/01_hello_bilingual.fd --target arm64 -o /tmp/cross_artifacts/fondi_arm64_smoke
           ./bin/fondic tests/test_wave_h_arm64_riscv64_parity.fd -O2 --target arm64 -o /tmp/cross_artifacts/fondi_arm64_parity
-          rm -f /tmp/win_smoke.fd /tmp/win_parity.fd
+          ./bin/fondic tests/cross_multi/main.fd -O2 -o /tmp/ci_linux_cross_multi
+          /tmp/ci_linux_cross_multi | grep -q "CROSS_MULTI_OK"
+          ./bin/fondic tests/cross_multi/main.fd -O2 --target windows --verify -o /tmp/cross_artifacts/fondi_win_cross_multi.exe
+          ./bin/fondic tests/cross_multi/main.fd -O2 --target macos-arm64 --verify -o /tmp/cross_artifacts/fondi_mac_cross_multi.macho
+          ./bin/fondic tests/cross_multi/main.fd -O2 --target arm64 -o /tmp/cross_artifacts/fondi_arm64_cross_multi
+          rm -f /tmp/win_smoke.fd /tmp/win_parity.fd /tmp/ci_linux_cross_multi
 
       - name: Upload Cross-Compiled Windows, macOS & ARM64 Artifacts
         uses: actions/upload-artifact@v7
@@ -172,6 +177,9 @@ jobs:
     runs-on: windows-latest
 
     steps:
+      - name: Checkout Source Repository
+        uses: actions/checkout@v7
+
       - name: Download Cross-Compiled PE32+ Executables
         uses: actions/download-artifact@v8
         with:
@@ -182,6 +190,9 @@ jobs:
         run: |
           ./artifacts/fondi_win_smoke.exe
           ./artifacts/fondi_win_parity.exe
+          ./artifacts/fondi_win_cross_multi.exe
+          ./artifacts/fondic.exe tests\cross_multi\main.fd --target windows -o win_cross_multi.exe
+          ./win_cross_multi.exe
           ./artifacts/fondi.exe --version
           ./artifacts/fondic.exe --version
           ./artifacts/fondi-pkg.exe --version
@@ -191,7 +202,7 @@ jobs:
           @('@bss G_BIG_WIN_BSS 16384', 'fn silicon_win_bss() -> i64', '    mem_word_write(G_BIG_WIN_BSS, 16000, 123456)', '    return mem_word_read(G_BIG_WIN_BSS, 16000)', 'end', 'fn main() -> i64 uses [Io]', '    v = silicon_win_bss()', '    if v != 123456 return 1 end', '    say "CI: Win64 >4KB RW reloc & .pdata OK"', '    return 0', 'end') | Set-Content -Path win_bss.fd
           ./artifacts/fondic.exe win_bss.fd --target windows -o win_bss.exe
           ./win_bss.exe
-          Remove-Item -Force -ErrorAction SilentlyContinue ci_win_tmp.txt, win_self.fd, win_self.exe, win_bss.fd, win_bss.exe
+          Remove-Item -Force -ErrorAction SilentlyContinue ci_win_tmp.txt, win_self.fd, win_self.exe, win_bss.fd, win_bss.exe, win_cross_multi.exe
 
   macos-macho-verify:
     name: "macOS Mach-O Load Command & Live Apple Silicon Execution (macos-latest)"
@@ -207,19 +218,22 @@ jobs:
 
       - name: Inspect Mach-O Headers, Signature & Execute Natively on Apple Silicon
         run: |
-          chmod +x artifacts/fondi_mac_smoke.macho artifacts/fondi_mac_parity.macho
+          chmod +x artifacts/fondi_mac_smoke.macho artifacts/fondi_mac_parity.macho artifacts/fondi_mac_cross_multi.macho
           otool -hv artifacts/fondi_mac_smoke.macho
           otool -l artifacts/fondi_mac_smoke.macho | grep -E "LC_SEGMENT_64|__LINKEDIT|LC_CODE_SIGNATURE|LC_MAIN|LC_DYLD_CHAINED_FIXUPS|LC_DYLD_EXPORTS_TRIE"
           otool -l artifacts/fondi_mac_smoke.macho | grep -q "LC_DYLD_CHAINED_FIXUPS"
           otool -l artifacts/fondi_mac_smoke.macho | grep -q "LC_DYLD_EXPORTS_TRIE"
           SVC_SMOKE=$(otool -tv artifacts/fondi_mac_smoke.macho | grep -cE "\bsvc\b" || true)
           SVC_PARITY=$(otool -tv artifacts/fondi_mac_parity.macho | grep -cE "\bsvc\b" || true)
-          echo "macOS inline svc count: smoke=$SVC_SMOKE parity=$SVC_PARITY"
+          SVC_CROSS=$(otool -tv artifacts/fondi_mac_cross_multi.macho | grep -cE "\bsvc\b" || true)
+          echo "macOS inline svc count: smoke=$SVC_SMOKE parity=$SVC_PARITY cross_multi=$SVC_CROSS"
           test "$SVC_SMOKE" -eq 0
           test "$SVC_PARITY" -eq 0
+          test "$SVC_CROSS" -eq 0
           codesign -dv artifacts/fondi_mac_smoke.macho 2>&1 || true
           ./artifacts/fondi_mac_smoke.macho
           ./artifacts/fondi_mac_parity.macho
+          ./artifacts/fondi_mac_cross_multi.macho
 
   linux-arm64-live:
     name: "Native ARM64 Linux Execution (ubuntu-24.04-arm)"
@@ -235,10 +249,11 @@ jobs:
 
       - name: Execute Native ARM64 ELF64 Binary on Hardware
         run: |
-          chmod +x artifacts/fondi_arm64_smoke artifacts/fondi_arm64_parity
+          chmod +x artifacts/fondi_arm64_smoke artifacts/fondi_arm64_parity artifacts/fondi_arm64_cross_multi
           file artifacts/fondi_arm64_smoke
           ./artifacts/fondi_arm64_smoke
           ./artifacts/fondi_arm64_parity
+          ./artifacts/fondi_arm64_cross_multi
 
   zero-dependency-audit:
     name: "Zero-Dependency Audit"

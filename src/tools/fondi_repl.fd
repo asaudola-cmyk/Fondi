@@ -12,6 +12,7 @@ include "utso/io"
 include "utso/memory"
 include "utso/string"
 include "utso/tools/debug.fd"
+include "src/srota/srota_abi.fd"
 
 fn hex_digit n
     val = n % 16
@@ -172,11 +173,11 @@ fn রেপল_ইভ্যাল a b op
 
 fn repl_read_line
     p_str = "fondi> "
-    syscall(1, 1, p_str, len(p_str), 0, 0, 0)
+    srota_tool_write_str(1, p_str)
     line = ""
     bb = malloc(2)
     while 1
-        n = syscall(0, 0, bb, 1, 0, 0, 0)
+        n = srota_tool_read(0, bb, 1)
         if n <= 0
             free(bb, 2)
             if len(line) == 0 return ":exit"
@@ -257,7 +258,7 @@ fn repl_dispatch_command cmd
 //─── Process Execution & Compilation Helpers (0% Libc) ────────────────────────
 //WHY: Pure Linux kernel ABI invocation without libc or bash dependencies
 fn repl_spawn_exec cmd_path arg1 arg2 arg3
-    argv = syscall(9, 0, 64, 3, 34, -1, 0)
+    argv = srota_tool_mmap(64)
     mem_word_write(argv, 0, cmd_path)
     idx = 1
     if len(arg1) > 0
@@ -271,46 +272,42 @@ fn repl_spawn_exec cmd_path arg1 arg2 arg3
         idx = idx + 1
     mem_word_write(argv, idx * 8, 0)
 
-    env = syscall(9, 0, 32, 3, 34, -1, 0)
+    env = srota_tool_mmap(32)
     path_env = "PATH=/usr/bin:/bin:/usr/local/bin"
     mem_word_write(env, 0, path_env)
     mem_word_write(env, 8, 0)
 
-    st = syscall(9, 0, 8, 3, 34, -1, 0)
+    st = srota_tool_mmap(8)
     mem_word_write(st, 0, 0)
 
-    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    pid = srota_tool_fork()
     if pid == 0
-        syscall(59, cmd_path, argv, env, 0, 0, 0)
-        syscall(231, 127, 0, 0, 0, 0, 0)
+        srota_tool_execve(cmd_path, argv, env)
+        srota_tool_exit(127)
 
-    syscall(61, pid, st, 0, 0, 0, 0)
+    srota_tool_wait4(pid, st, 0)
     raw_status = mem_word_read(st, 0)
     exit_code = (raw_status / 256) % 256
 
     // WHY: Unmap argv exactly once (double sys_munmap could unmap a reused adjacent mapping).
-    syscall(11, argv, 64, 0, 0, 0, 0)
-    syscall(11, env, 32, 0, 0, 0, 0)
-    syscall(11, st, 8, 0, 0, 0, 0)
+    srota_tool_munmap(argv, 64)
+    srota_tool_munmap(env, 32)
+    srota_tool_munmap(st, 8)
     return exit_code
 
 fn repl_resolve_compiler
-    if syscall(21, "bin/fondic", 0, 0, 0, 0, 0) == 0 return "bin/fondic"
-    if syscall(21, "bin/fondic", 0, 0, 0, 0, 0) == 0 return "bin/fondic"
-    if syscall(21, "bin/fondic", 0, 0, 0, 0, 0) == 0 return "bin/fondic"
-    if syscall(21, "/usr/local/bin/fondic", 0, 0, 0, 0, 0) == 0 return "/usr/local/bin/fondic"
-    if syscall(21, "/usr/local/bin/fondic", 0, 0, 0, 0, 0) == 0 return "/usr/local/bin/fondic"
-    if syscall(21, "/usr/bin/fondic", 0, 0, 0, 0, 0) == 0 return "/usr/bin/fondic"
-    if syscall(21, "/usr/bin/fondic", 0, 0, 0, 0, 0) == 0 return "/usr/bin/fondic"
+    if srota_tool_access("bin/fondic", 0) == 0 return "bin/fondic"
+    if srota_tool_access("/usr/local/bin/fondic", 0) == 0 return "/usr/local/bin/fondic"
+    if srota_tool_access("/usr/bin/fondic", 0) == 0 return "/usr/bin/fondic"
     return "fondic"
 
 fn repl_write_file path content
-    fd = syscall(2, path, 577, 420, 0, 0, 0)
+    fd = srota_tool_open_trunc(path, 420)
     if fd < 0 return 0
     clen = len(content)
     if clen > 0
-        syscall(1, fd, content, clen, 0, 0, 0)
-    syscall(3, fd, 0, 0, 0, 0, 0)
+        srota_tool_write_str(fd, content)
+    srota_tool_close(fd)
     return 1
 
 fn _repl_trim s
@@ -414,7 +411,7 @@ fn _repl_block_delta t
     return 0
 
 fn _repl_run_program defs_str body_str eval_tail is_def
-    pid = syscall(39, 0, 0, 0, 0, 0, 0)
+    pid = srota_tool_getpid()
     tmp_src = "/tmp/fondi_repl_" + str(pid) + ".fd"
     tmp_bin = "/tmp/fondi_repl_bin_" + str(pid)
     full_code = "#![loose]\n" + defs_str + "\n@fn _repl_entry()\n" + body_str + eval_tail + "\n  return 0\n@end\n\n_repl_entry()\n"
@@ -431,11 +428,11 @@ fn _repl_run_program defs_str body_str eval_tail is_def
             repl_spawn_exec(tmp_bin, "", "", "")
             t_end = cpu_clock()
             say "  [Hardware Cycle Timing: " + str(t_end - t_start) + " cycles]"
-        syscall(87, tmp_bin, 0, 0, 0, 0, 0)
-        syscall(87, tmp_src, 0, 0, 0, 0, 0)
+        srota_tool_unlink(tmp_bin)
+        srota_tool_unlink(tmp_src)
         return 1
-    syscall(87, tmp_bin, 0, 0, 0, 0, 0)
-    syscall(87, tmp_src, 0, 0, 0, 0, 0)
+    srota_tool_unlink(tmp_bin)
+    srota_tool_unlink(tmp_src)
     return 0
 
 //WHY: Executes general Fondi expressions, statements, and definitions with full persistent

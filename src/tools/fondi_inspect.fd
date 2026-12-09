@@ -1034,7 +1034,7 @@ fn inspect_run_selftest
     say "[PASS] JSON codec escape/unescape & boolean parsing"
 
     // 2. Valid --kavach bare-silicon execution + ELF64 inspection
-    valid_src = "fn main\n    b = alloc(64)\n    say \"INSPECT_SILICON_OK\"\n    free(b)\n    return 0\n\nmain()\n"
+    valid_src = "fn main() uses [Io]\n    b = alloc(64)\n    say \"INSPECT_SILICON_OK\"\n    free(b)\n    return 0\nend\n\nmain()\n"
     r1 = inspect_compile_and_run_code(valid_src, 1, 901)
     if r1.rr_ok != 1 or r1.rr_run_exit != 0
         say "[ERR] Valid --kavach compilation or execution stopped: " + r1.rr_compiler_log

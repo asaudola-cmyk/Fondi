@@ -204,10 +204,8 @@ create_command() {
             build_tool "src/tools/fondi_lsp.fd" "bin/fondi-lsp"
             build_tool "src/tools/fondi_dbg.fd" "bin/fondi-dbg"
             build_tool "src/tools/fondi_fmt.fd" "bin/fondi-fmt" "--kavach"
-            build_tool "src/tools/fondi_convert.fd" "bin/fondi-convert"
             build_tool "src/tools/fondi_doc.fd" "bin/fondi-doc" "--kavach"
             build_tool "src/tools/fondi_repl.fd" "bin/fondi-repl"
-            build_tool "src/tools/fondi_migrate.fd" "bin/fondi-migrate"
             build_tool "src/tools/fondi_inspect.fd" "bin/fondi-inspect" "--kavach"
             build_tool "src/tools/fondi_os.fd" "bin/fondi-os"
             build_tool "src/tools/fondi_build.fd" "bin/fondi-build"
@@ -239,15 +237,13 @@ create_command() {
     install_tool_binary "fondi-doc" "Fondi 0.0.01 Documentation Engine"
     install_tool_binary "fondi-repl" "Fondi 0.0.01 Interactive REPL"
     install_tool_binary "fondi-inspect" "Fondi 0.0.01 Binary & ELF Inspector"
-    install_tool_binary "fondi-convert" "Fondi 0.0.01 Syntax Converter"
-    install_tool_binary "fondi-migrate" "Fondi 0.0.01 Code Migrator"
     install_tool_binary "fondi-os" "Fondi 0.0.01 Kernel Image Builder"
     install_tool_binary "fondi-build" "Fondi 0.0.01 Native Build Orchestrator"
     install_tool_binary "fondi-test" "Fondi 0.0.01 Regression Test Engine"
 }
 
 heal_system_links() {
-    ALL_TOOLS="fondi fondic fondi-pkg fondi-lsp fondi-dbg fondi-fmt fondi-doc fondi-repl fondi-inspect fondi-convert fondi-migrate fondi-os fondi-build fondi-test"
+    ALL_TOOLS="fondi fondic fondi-pkg fondi-lsp fondi-dbg fondi-fmt fondi-doc fondi-repl fondi-inspect fondi-os fondi-build fondi-test"
 
     for tool in $ALL_TOOLS; do
         user_target="$FONDI_BIN_DIR/$tool"
@@ -382,7 +378,7 @@ setup_desktop_mime() {
 uninstall() {
     echo "Uninstalling Fondi..."
     for tool in fondic fondi fondi-pkg fondi-lsp fondi-dbg fondi-fmt fondi-doc fondi-repl \
-        fondi-inspect fondi-convert fondi-migrate fondi-os fondi-build fondi-test; do
+        fondi-inspect fondi-os fondi-build fondi-test; do
         rm -f "$FONDI_BIN_DIR/$tool"
     done
     rm -rf "$FONDI_INSTALL_DIR"

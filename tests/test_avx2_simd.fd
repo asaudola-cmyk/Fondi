@@ -8,7 +8,7 @@
 //     library overhead and mathematical parity with scalar arithmetic.
 //==============================================================================
 
-include "src/runtime/fondi_syscall.fd"
+include "utso/os/syscalls.fd"
 
 fn sim_malloc size
     return syscall(9, 0, size, 3, 34, 0 - 1, 0)

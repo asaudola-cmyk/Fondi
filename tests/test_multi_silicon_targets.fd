@@ -112,7 +112,7 @@ fn main
     // ── Phase 5: Live Silicon Compiler Cross-Target Binary Generation ─────────
     say "\n▶ [PHASE 5]: Live Cross-Compilation via bin/fondic..."
     sample_lp = "/tmp/test_target_prog.fd"
-    code = "fn main\n    say \"Silicon Active\"\n    return 0\nmain()\n"
+    code = "#![loose]\nfn main\n    say \"Silicon Active\"\n    return 0\nmain()\n"
     file_write(sample_lp, code)
 
     arm_out = "/tmp/test_target_arm64.bin"

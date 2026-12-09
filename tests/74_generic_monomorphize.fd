@@ -56,7 +56,7 @@ fn main
 
     // 2. End-to-End `./bin/fondic` compilation of generic functions & generic structs
     say "[2/3] Compiling Generic Functions & Structs via `./bin/fondic`..."
-    prog_src = ""
+    prog_src = "#![loose]\n"
     prog_src = prog_src + "struct Boxed<T>\n"
     prog_src = prog_src + "    val: T\n\n"
     prog_src = prog_src + "fn g_max<T>(a: T, b: T) -> T\n"

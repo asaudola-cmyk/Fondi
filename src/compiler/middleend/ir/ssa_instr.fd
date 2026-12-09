@@ -17,9 +17,11 @@ include "src/compiler/middleend/ir/ssa_value.fd"
 //WHY: Unified node format handles memory operations, 3-address arithmetic,
 //     control flow transfers, and n-ary phi confluence nodes uniformly.
 
+INST_FLAG_STACK_ELIDE = 16
+
 struct SSAInstr
     id          // integer: unique monotonic instruction identifier (index 0)
-    inst_pad1   // alignment padding (index 1)
+    flags       // bitflags (e.g. INST_FLAG_STACK_ELIDE = 16) - index 1
     inst_pad2   // alignment padding (index 2)
     inst_pad3   // alignment padding (index 3)
     inst_pad4   // alignment padding (index 4)
@@ -53,7 +55,7 @@ fn ssa_instr_empty_list
 fn ssa_instr_new id op result parent_bb
     inst = SSAInstr()
     inst.id = id
-    inst.inst_pad1 = 0
+    inst.flags = 0
     inst.inst_pad2 = 0
     inst.inst_pad3 = 0
     inst.inst_pad4 = 0

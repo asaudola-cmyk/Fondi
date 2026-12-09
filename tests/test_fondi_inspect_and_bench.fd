@@ -190,7 +190,7 @@ fn main
         syscall(87, srv_log, 0, 0, 0, 0, 0)
         return 1
 
-    json_body = "{\"code\":\"fn main\\n  say \\\"HTTP_SILICON_WIN\\\"\\n  return 0\\n\\nmain()\",\"kavach\":true}"
+    json_body = "{\"code\":\"fn main() uses [Io]\\n  say \\\"HTTP_SILICON_WIN\\\"\\n  return 0\\nend\\n\\nmain()\",\"kavach\":true}"
     unauth_req = "POST /api/run HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " + str(len(json_body)) + "\r\nConnection: close\r\n\r\n" + json_body
     r_unauth = ab_http_roundtrip(port, unauth_req, 1)
     if str_contains(r_unauth, "403 Forbidden") != 1
