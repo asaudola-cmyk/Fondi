@@ -16,6 +16,7 @@ include "utso/string"
 include "utso/crypto"
 include "utso/socket"
 include "utso/net/dns.fd"
+include "utso/net/http"
 
 //WHY: Optional pinned Ed25519 public key (64-hex or file path) passed via `--trust-key`.
 global g_fpkg_cli_trust_key = ""
@@ -193,23 +194,23 @@ fn web_app_banner port
 //WHY: Multi-tier manifest locator: prefers Fondi 0.0.01 (fondi.toml, fondi.toml), then fondi.toml, fondi.toml, fondi.toml.
 fn pkg_get_manifest_path dir
     if len(dir) == 0 or dir == "."
-        if syscall(21, "fondi.toml", 0, 0, 0, 0, 0) == 0 return "fondi.toml"
-        if syscall(21, "fondi.toml", 0, 0, 0, 0, 0) == 0 return "fondi.toml"
-        if syscall(21, "fondi.toml", 0, 0, 0, 0, 0) == 0 return "fondi.toml"
-        if syscall(21, "fondi.toml", 0, 0, 0, 0, 0) == 0 return "fondi.toml"
-        if syscall(21, "fondi.toml", 0, 0, 0, 0, 0) == 0 return "fondi.toml"
+        if srota_tool_access("fondi.toml", 0) == 0 return "fondi.toml"
+        if srota_tool_access("fondi.toml", 0) == 0 return "fondi.toml"
+        if srota_tool_access("fondi.toml", 0) == 0 return "fondi.toml"
+        if srota_tool_access("fondi.toml", 0) == 0 return "fondi.toml"
+        if srota_tool_access("fondi.toml", 0) == 0 return "fondi.toml"
         if g_fpkg_mode == 1 return "fondi.toml"
         return "fondi.toml"
     pf = dir + "/fondi.toml"
-    if syscall(21, pf, 0, 0, 0, 0, 0) == 0 return pf
+    if srota_tool_access(pf, 0) == 0 return pf
     pl = dir + "/fondi.toml"
-    if syscall(21, pl, 0, 0, 0, 0, 0) == 0 return pl
+    if srota_tool_access(pl, 0) == 0 return pl
     p1 = dir + "/fondi.toml"
-    if syscall(21, p1, 0, 0, 0, 0, 0) == 0 return p1
+    if srota_tool_access(p1, 0) == 0 return p1
     p2 = dir + "/fondi.toml"
-    if syscall(21, p2, 0, 0, 0, 0, 0) == 0 return p2
+    if srota_tool_access(p2, 0) == 0 return p2
     p3 = dir + "/fondi.toml"
-    if syscall(21, p3, 0, 0, 0, 0, 0) == 0 return p3
+    if srota_tool_access(p3, 0) == 0 return p3
     if g_fpkg_mode == 1 return pf
     return p1
 
@@ -507,30 +508,30 @@ fn hex_to_bytes hex_str out_buf max_len
 
 //WHY: Checks if path is a directory using SYS_getdents64 (217). Returns 1 if directory, 0 if regular file or missing.
 fn is_directory path
-    fd = syscall(2, path, 65536, 0, 0, 0, 0)
+    fd = srota_tool_open_flags(path, 65536, 0)
     if fd < 0 return 0
     buf = alloc(64)
-    res = syscall(217, fd, buf, 64, 0, 0, 0)
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    res = srota_tool_getdents64(fd, buf, 64)
+    srota_tool_close(fd)
     free(buf)
     if res >= 0 return 1
     return 0
 
-//WHY: Recursively removes a directory tree using direct Linux syscalls (SYS_getdents64, SYS_unlink, SYS_rmdir)
+//WHY: Recursively removes a directory tree using Srota HAL (getdents64, unlink, rmdir)
 //so failed staging unpacks leave zero leaked files or directories behind.
 fn _fpkg_rm_rf target_path
     if len(target_path) == 0 or target_path == "/" or target_path == "."
         return 0
     if is_directory(target_path) == 0
-        syscall(87, target_path, 0, 0, 0, 0, 0)
+        srota_tool_unlink(target_path)
         return 1
-    fd = syscall(2, target_path, 65536, 0, 0, 0, 0)
+    fd = srota_tool_open_flags(target_path, 65536, 0)
     if fd < 0 return 0
     buf = alloc(4096)
     children = list()
     ctypes = list()
     while 1
-        n = syscall(217, fd, buf, 4096, 0, 0, 0)
+        n = srota_tool_getdents64(fd, buf, 4096)
         if n <= 0 break
         pos = 0
         while pos < n
@@ -549,7 +550,7 @@ fn _fpkg_rm_rf target_path
                 push(children, target_path + "/" + name)
                 push(ctypes, dtype)
             pos = pos + reclen
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    srota_tool_close(fd)
     free(buf)
     ci = 0
     while ci < len(children)
@@ -558,19 +559,19 @@ fn _fpkg_rm_rf target_path
         if dt == 4 or is_directory(cp) == 1
             _fpkg_rm_rf(cp)
         else
-            syscall(87, cp, 0, 0, 0, 0, 0)
+            srota_tool_unlink(cp)
         ci = ci + 1
-    syscall(84, target_path, 0, 0, 0, 0, 0) // SYS_rmdir
+    srota_tool_rmdir(target_path) // SYS_rmdir
     return 1
 
 //WHY: Recursively traverses directory to collect all source and asset files,
 //skipping VCS directories (.git), build outputs, and signature files.
 fn collect_files dir_path file_list
-    fd = syscall(2, dir_path, 65536, 0, 0, 0, 0)
+    fd = srota_tool_open_flags(dir_path, 65536, 0)
     if fd < 0 return 0
     buf = alloc(4096)
     while 1
-        n = syscall(217, fd, buf, 4096, 0, 0, 0)
+        n = srota_tool_getdents64(fd, buf, 4096)
         if n <= 0 break
         pos = 0
         while pos < n
@@ -602,55 +603,55 @@ fn collect_files dir_path file_list
                     else
                         push(file_list, full_path)
             pos = pos + reclen
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    srota_tool_close(fd)
     free(buf)
     return 0
 
-//WHY: Copies a single file byte-for-byte via raw Linux syscalls (SYS_open, SYS_read, SYS_write)
+//WHY: Copies a single file byte-for-byte via Srota HAL (open, read, write)
 //so binary assets and empty files are preserved with zero libc dependencies.
 fn fpkg_copy_file src_path dst_path
-    in_fd = syscall(2, src_path, 0, 0, 0, 0, 0)
+    in_fd = srota_tool_open_ro(src_path)
     if in_fd < 0 return 0
-    out_fd = syscall(2, dst_path, 577, 420, 0, 0, 0)
+    out_fd = srota_tool_open_trunc(dst_path, 420)
     if out_fd < 0
-        syscall(3, in_fd, 0, 0, 0, 0, 0)
+        srota_tool_close(in_fd)
         return 0
     cbuf = malloc(8192)
     if cbuf <= 0
-        syscall(3, in_fd, 0, 0, 0, 0, 0)
-        syscall(3, out_fd, 0, 0, 0, 0, 0)
+        srota_tool_close(in_fd)
+        srota_tool_close(out_fd)
         return 0
     ok = 1
     while 1
-        nr = syscall(0, in_fd, cbuf, 8192, 0, 0, 0)
+        nr = srota_tool_read(in_fd, cbuf, 8192)
         if nr < 0
             ok = 0
             break
         if nr == 0 break
         wr = 0
         while wr < nr
-            wn = syscall(1, out_fd, cbuf + wr, nr - wr, 0, 0, 0)
+            wn = srota_tool_write(out_fd, cbuf + wr, nr - wr)
             if wn <= 0
                 ok = 0
                 break
             wr = wr + wn
         if ok == 0 break
     free(cbuf, 8192)
-    syscall(3, in_fd, 0, 0, 0, 0, 0)
-    syscall(3, out_fd, 0, 0, 0, 0, 0)
+    srota_tool_close(in_fd)
+    srota_tool_close(out_fd)
     return ok
 
 //WHY: Recursively copies a package directory tree into packages/<name>, skipping VCS and build artifacts.
 fn fpkg_copy_dir src_dir dst_dir
     if is_directory(src_dir) == 0 return 0
     pkg_mkdir_p(dst_dir)
-    fd = syscall(2, src_dir, 65536, 0, 0, 0, 0)
+    fd = srota_tool_open_flags(src_dir, 65536, 0)
     if fd < 0 return 0
     buf = alloc(4096)
     children = list()
     ctypes = list()
     while 1
-        n = syscall(217, fd, buf, 4096, 0, 0, 0)
+        n = srota_tool_getdents64(fd, buf, 4096)
         if n <= 0 break
         pos = 0
         while pos < n
@@ -669,7 +670,7 @@ fn fpkg_copy_dir src_dir dst_dir
                 push(children, name)
                 push(ctypes, dtype)
             pos = pos + reclen
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    srota_tool_close(fd)
     free(buf)
     ci = 0
     while ci < len(children)
@@ -757,19 +758,19 @@ fn _fpkg_is_safe_rel_path p
 fn _fpkg_get_env target_key
     // WHY: Reads NUL-delimited entries from /proc/self/environ using an expandable 64KB buffer
     // and matches exact key prefix at entry boundary (never substring-matching e.g. XDG_CONFIG_HOME).
-    fd = syscall(2, "/proc/self/environ", 0, 0, 0, 0, 0)
+    fd = srota_tool_open_ro("/proc/self/environ")
     if fd < 0 return ""
     cap = 65536
     buf = malloc(cap)
     if buf <= 0
-        syscall(3, fd, 0, 0, 0, 0, 0)
+        srota_tool_close(fd)
         return ""
     n = 0
     while n < cap
-        r = syscall(0, fd, buf + n, cap - n, 0, 0, 0)
+        r = srota_tool_read(fd, buf + n, cap - n)
         if r <= 0 break
         n = n + r
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    srota_tool_close(fd)
     if n <= 0
         free(buf, cap)
         return ""
@@ -878,29 +879,29 @@ fn ensure_keypair
     priv_path = keys_dir + "/ed25519.priv"
     pub_path = keys_dir + "/ed25519.pub"
 
-    fd = syscall(2, priv_path, 0, 0, 0, 0, 0)
+    fd = srota_tool_open_ro(priv_path)
     if fd < 0
         say "  [keygen] নতুন Ed25519 কী-পেয়ার তৈরি হচ্ছে (~/.fondi/keys/)..."
-        syscall(83, fondi_dir, 448, 0, 0, 0, 0) // 0700 rwx------
-        syscall(83, keys_dir, 448, 0, 0, 0, 0) // 0700 rwx------
-        syscall(90, fondi_dir, 448, 0, 0, 0, 0)
-        syscall(90, keys_dir, 448, 0, 0, 0, 0)
+        srota_tool_mkdir(fondi_dir, 448) // 0700 rwx------
+        srota_tool_mkdir(keys_dir, 448) // 0700 rwx------
+        srota_tool_chmod(fondi_dir, 448)
+        srota_tool_chmod(keys_dir, 448)
         kp = Ed25519_generate_keypair()
         priv_hex = bytes_to_hex(kp.private_key, 32)
         pub_hex = bytes_to_hex(kp.public_key, 32)
         write_file(priv_path, priv_hex + "\n")
-        syscall(90, priv_path, 384, 0, 0, 0, 0) // 0600 rw-------
+        srota_tool_chmod(priv_path, 384) // 0600 rw-------
         write_file(pub_path, pub_hex + "\n")
-        syscall(90, pub_path, 420, 0, 0, 0, 0) // 0644 rw-r--r--
+        srota_tool_chmod(pub_path, 420) // 0644 rw-r--r--
         res = list()
         push(res, kp.private_key)
         push(res, pub_hex)
         return res
-    syscall(3, fd, 0, 0, 0, 0, 0)
-    syscall(90, fondi_dir, 448, 0, 0, 0, 0)
-    syscall(90, keys_dir, 448, 0, 0, 0, 0)
-    syscall(90, priv_path, 384, 0, 0, 0, 0)
-    syscall(90, pub_path, 420, 0, 0, 0, 0)
+    srota_tool_close(fd)
+    srota_tool_chmod(fondi_dir, 448)
+    srota_tool_chmod(keys_dir, 448)
+    srota_tool_chmod(priv_path, 384)
+    srota_tool_chmod(pub_path, 420)
 
     priv_hex = trim(read_file(priv_path))
     priv_buf = alloc(32)
@@ -1039,17 +1040,17 @@ fn cmd_keygen out_prefix
         fondi_dir = home + "/.fondi"
         keys_dir = fondi_dir + "/keys"
         pkg_mkdir_p(keys_dir)
-        syscall(90, fondi_dir, 448, 0, 0, 0, 0)
-        syscall(90, keys_dir, 448, 0, 0, 0, 0)
+        srota_tool_chmod(fondi_dir, 448)
+        srota_tool_chmod(keys_dir, 448)
         priv_path = keys_dir + "/ed25519.priv"
         sec_path = keys_dir + "/ed25519.sec"
         pub_path = keys_dir + "/ed25519.pub"
         write_file(priv_path, priv_hex + "\n")
         write_file(sec_path, priv_hex + "\n")
         write_file(pub_path, pub_hex + "\n")
-        syscall(90, priv_path, 384, 0, 0, 0, 0)
-        syscall(90, sec_path, 384, 0, 0, 0, 0)
-        syscall(90, pub_path, 420, 0, 0, 0, 0)
+        srota_tool_chmod(priv_path, 384)
+        srota_tool_chmod(sec_path, 384)
+        srota_tool_chmod(pub_path, 420)
         say "[keygen] Ed25519 keypair generated:"
         say "  • Public key (.pub) : " + pub_path
         say "  • Secret key (.sec) : " + sec_path
@@ -1075,8 +1076,8 @@ fn cmd_keygen out_prefix
     if write_file(pub_path, pub_hex + "\n") == 0
         say "error: failed to write public key: " + pub_path
         return 1
-    syscall(90, sec_path, 384, 0, 0, 0, 0) // 0600 rw-------
-    syscall(90, pub_path, 420, 0, 0, 0, 0) // 0644 rw-r--r--
+    srota_tool_chmod(sec_path, 384) // 0600 rw-------
+    srota_tool_chmod(pub_path, 420) // 0644 rw-r--r--
     say "[keygen] Ed25519 keypair generated:"
     say "  • Public key (.pub) : " + pub_path
     say "  • Secret key (.sec) : " + sec_path
@@ -1094,11 +1095,11 @@ fn cmd_sign target
 
     is_dir = is_directory(target)
     if is_dir == 0
-        fd = syscall(2, target, 0, 0, 0, 0, 0)
+        fd = srota_tool_open_ro(target)
         if fd < 0
             say "\033[1;31merror:\033[0m টার্গেট ফাইল বা ডিরেক্টরি পাওয়া যায়নি: " + target
             return 1
-        syscall(3, fd, 0, 0, 0, 0, 0)
+        srota_tool_close(fd)
 
     say "\033[1;36m[sign]\033[0m প্যাকেজ ডিজিটাল সাইনিং: " + target
 
@@ -1576,11 +1577,11 @@ fn cmd_verify target
 
 fn fpkg_list_pkg_dirs store_dir
     dirs = list()
-    fd = syscall(2, store_dir, 65536, 0, 0, 0, 0)
+    fd = srota_tool_open_flags(store_dir, 65536, 0)
     if fd < 0 return dirs
     buf = alloc(4096)
     while 1
-        n = syscall(217, fd, buf, 4096, 0, 0, 0)
+        n = srota_tool_getdents64(fd, buf, 4096)
         if n <= 0 break
         pos = 0
         while pos < n
@@ -1601,7 +1602,7 @@ fn fpkg_list_pkg_dirs store_dir
             pos = pos + reclen
         end
     end
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    srota_tool_close(fd)
     free(buf)
     return sort_files(dirs)
 
@@ -1838,7 +1839,7 @@ fn cmd_lock_ext store_target sign_entries
             i = i + 1
 
         write_file("fondi.lock", out)
-        syscall(90, "fondi.lock", 420, 0, 0, 0, 0)
+        srota_tool_chmod("fondi.lock", 420)
         say "[ok] generated deterministic fondi.lock (" + str(n) + " packages locked from " + store_dir + "/)"
         return 0
 
@@ -1853,7 +1854,7 @@ fn cmd_lock_ext store_target sign_entries
         i = i + 1
     end
     write_file("fondi.lock", out)
-    syscall(90, "fondi.lock", 420, 0, 0, 0, 0) // 0644 rw-r--r--
+    srota_tool_chmod("fondi.lock", 420) // 0644 rw-r--r--
     say "[ok] generated deterministic fondi.lock (" + str(n) + " packages locked from " + store_dir + "/)"
     return 0
 
@@ -2132,11 +2133,11 @@ fn cmd_init_ext proj_name force_fondi
 
     if has_existing == 0 or force_fondi == 1
         toml_path = proj_name + "/fondi.toml"
-        tfd = syscall(2, toml_path, 577, 420, 0, 0, 0)
+        tfd = srota_tool_open_trunc(toml_path, 420)
         if tfd >= 0
             tcontent = "[package]\nname = \"" + clean_pname + "\"\nversion = \"0.1.0\"\nmain = \"src/main.fd\"\nallowed_capabilities = [\"Io\"]\n\n[dependencies]\n"
-            syscall(1, tfd, tcontent, len(tcontent), 0, 0, 0)
-            syscall(3, tfd, 0, 0, 0, 0, 0)
+            srota_tool_write_str(tfd, tcontent)
+            srota_tool_close(tfd)
             say "  [ok] created manifest: " + toml_path
 
     src_dir = proj_name + "/src"
@@ -2144,11 +2145,11 @@ fn cmd_init_ext proj_name force_fondi
 
     main_path = proj_name + "/src/main.fd"
     if file_exists(main_path) == 0
-        mfd = syscall(2, main_path, 577, 420, 0, 0, 0)
+        mfd = srota_tool_open_trunc(main_path, 420)
         if mfd >= 0
             mcontent = "include \"utso/io\"\n\nfn main\n    say \"Hello from Fondi 0.0.01!\"\n    return 0\n\nmain()\n"
-            syscall(1, mfd, mcontent, len(mcontent), 0, 0, 0)
-            syscall(3, mfd, 0, 0, 0, 0, 0)
+            srota_tool_write_str(mfd, mcontent)
+            srota_tool_close(mfd)
             say "  [ok] created main entrypoint: " + main_path
 
     tests_dir = proj_name + "/tests"
@@ -2157,11 +2158,11 @@ fn cmd_init_ext proj_name force_fondi
 
     rm_path = proj_name + "/README.md"
     if file_exists(rm_path) == 0
-        rfd = syscall(2, rm_path, 577, 420, 0, 0, 0)
+        rfd = srota_tool_open_trunc(rm_path, 420)
         if rfd >= 0
             rcontent = "# " + clean_pname + "\n\nFondi 0.0.01 package application.\n"
-            syscall(1, rfd, rcontent, len(rcontent), 0, 0, 0)
-            syscall(3, rfd, 0, 0, 0, 0, 0)
+            srota_tool_write_str(rfd, rcontent)
+            srota_tool_close(rfd)
             say "  [ok] created documentation: " + rm_path
 
     say "\n\033[1;32m[ok]\033[0m project initialized."
@@ -2181,7 +2182,7 @@ fn pkg_spawn_exec_list cmd_path args_list
     argv_bytes = (num_args + 2) * 8
     if argv_bytes < 64 argv_bytes = 64
 
-    argv = syscall(9, 0, argv_bytes, 3, 34, -1, 0)
+    argv = srota_tool_mmap(argv_bytes)
     if argv <= 0 return -1
     mem_word_write(argv, 0, cmd_path)
 
@@ -2192,7 +2193,7 @@ fn pkg_spawn_exec_list cmd_path args_list
         i = i + 1
     mem_word_write(argv, (num_args + 1) * 8, 0)
 
-    env = syscall(9, 0, 64, 3, 34, -1, 0)
+    env = srota_tool_mmap(64)
     path_env = "PATH=/usr/bin:/bin:/usr/local/bin"
     git_prompt_env = "GIT_TERMINAL_PROMPT=0"
     gcm_env = "GCM_INTERACTIVE=never"
@@ -2201,27 +2202,27 @@ fn pkg_spawn_exec_list cmd_path args_list
     mem_word_write(env, 16, gcm_env)
     mem_word_write(env, 24, 0)
 
-    st = syscall(9, 0, 8, 3, 34, -1, 0)
+    st = srota_tool_mmap(8)
     mem_word_write(st, 0, 0)
 
-    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    pid = srota_tool_fork()
     if pid < 0
-        syscall(11, argv, argv_bytes, 0, 0, 0, 0)
-        syscall(11, env, 64, 0, 0, 0, 0)
-        syscall(11, st, 8, 0, 0, 0, 0)
+        srota_tool_munmap(argv, argv_bytes)
+        srota_tool_munmap(env, 64)
+        srota_tool_munmap(st, 8)
         return -1
 
     if pid == 0
-        syscall(59, cmd_path, argv, env, 0, 0, 0)
-        syscall(231, 127, 0, 0, 0, 0, 0)
+        srota_tool_execve(cmd_path, argv, env)
+        srota_tool_exit(127)
 
-    syscall(61, pid, st, 0, 0, 0, 0)
+    srota_tool_wait4(pid, st, 0)
     raw_status = mem_word_read(st, 0)
     exit_code = (raw_status / 256) % 256
 
-    syscall(11, argv, argv_bytes, 0, 0, 0, 0)
-    syscall(11, env, 64, 0, 0, 0, 0)
-    syscall(11, st, 8, 0, 0, 0, 0)
+    srota_tool_munmap(argv, argv_bytes)
+    srota_tool_munmap(env, 64)
+    srota_tool_munmap(st, 8)
 
     return exit_code
 
@@ -2236,30 +2237,28 @@ fn pkg_spawn_exec cmd_path arg1 arg2 arg3 arg4
 
 fn pkg_resolve_compiler
     // WHY: Locates available Fondi compiler binary across repo, system, and local paths
-    if syscall(21, "bin/fondic", 0, 0, 0, 0, 0) == 0
+    if srota_tool_access("bin/fondic", 0) == 0
         return "bin/fondic"
-    if syscall(21, "bin/fondic", 0, 0, 0, 0, 0) == 0
+    if srota_tool_access("bin/fondic", 0) == 0
         return "bin/fondic"
-    if syscall(21, "/usr/local/bin/fondic", 0, 0, 0, 0, 0) == 0
+    if srota_tool_access("/usr/local/bin/fondic", 0) == 0
         return "/usr/local/bin/fondic"
-    if syscall(21, "/usr/bin/fondic", 0, 0, 0, 0, 0) == 0
+    if srota_tool_access("/usr/bin/fondic", 0) == 0
         return "/usr/bin/fondic"
     return "fondic"
 
-//WHY: Locates system git binary across standard Linux executable directories
-//using sys_access (21) directly against kernel ABI.
+//WHY: Locates system git binary across standard directories via Srota HAL.
 fn pkg_resolve_git
-    if syscall(21, "/usr/bin/git", 0, 0, 0, 0, 0) == 0 return "/usr/bin/git"
-    if syscall(21, "/bin/git", 0, 0, 0, 0, 0) == 0 return "/bin/git"
-    if syscall(21, "/usr/local/bin/git", 0, 0, 0, 0, 0) == 0 return "/usr/local/bin/git"
+    if srota_tool_access("/usr/bin/git", 0) == 0 return "/usr/bin/git"
+    if srota_tool_access("/bin/git", 0) == 0 return "/bin/git"
+    if srota_tool_access("/usr/local/bin/git", 0) == 0 return "/usr/local/bin/git"
     return ""
 
-//WHY: Locates system curl binary across standard Linux executable directories
-//using sys_access (21) directly against kernel ABI.
+//WHY: Locates system curl binary across standard directories via Srota HAL.
 fn pkg_resolve_curl
-    if syscall(21, "/usr/bin/curl", 0, 0, 0, 0, 0) == 0 return "/usr/bin/curl"
-    if syscall(21, "/bin/curl", 0, 0, 0, 0, 0) == 0 return "/bin/curl"
-    if syscall(21, "/usr/local/bin/curl", 0, 0, 0, 0, 0) == 0 return "/usr/local/bin/curl"
+    if srota_tool_access("/usr/bin/curl", 0) == 0 return "/usr/bin/curl"
+    if srota_tool_access("/bin/curl", 0) == 0 return "/bin/curl"
+    if srota_tool_access("/usr/local/bin/curl", 0) == 0 return "/usr/local/bin/curl"
     return ""
 
 //WHY: Finds substring occurrence beginning at specified character offset with zero allocations.
@@ -2298,7 +2297,7 @@ fn pkg_mkdir_p path
                 cur = cur + part
             else
                 cur = cur + "/" + part
-            syscall(83, cur, 509, 0, 0, 0, 0)
+            srota_tool_mkdir(cur, 509)
         i = i + 1
     return 0
 
@@ -2329,7 +2328,7 @@ fn pkg_is_git_target target
         return 0
     if is_directory(target) == 1
         return 0
-    if (starts_with(target, "packages/") or starts_with(target, "packages/")) and syscall(21, target, 0, 0, 0, 0, 0) == 0
+    if (starts_with(target, "packages/") or starts_with(target, "packages/")) and srota_tool_access(target, 0) == 0
         return 0
     if index_of(target, "github.com/") >= 0 return 1
     if index_of(target, "gitlab.com/") >= 0 return 1
@@ -2421,7 +2420,7 @@ fn pkg_fetch_git git_url tag target_dir
     if last_sl > 0
         pkg_mkdir_p(str_sub(target_dir, 0, last_sl))
 
-    stage_dir = target_dir + ".fpkg_git_" + str(syscall(39, 0, 0, 0, 0, 0, 0))
+    stage_dir = target_dir + ".fpkg_git_" + str(srota_tool_getpid())
     _fpkg_rm_rf(stage_dir)
 
     args = list()
@@ -2457,7 +2456,7 @@ fn pkg_fetch_git git_url tag target_dir
 
     // If cloned package contains fondi.sig, run authentic Ed25519 verification before promoting
     sig_path = stage_dir + "/fondi.sig"
-    if syscall(21, sig_path, 0, 0, 0, 0, 0) == 0
+    if srota_tool_access(sig_path, 0) == 0
         say "  [verify] fondi.sig detected — verifying Ed25519 signature..."
         v_res = cmd_verify(stage_dir)
         if v_res != 0
@@ -2468,7 +2467,7 @@ fn pkg_fetch_git git_url tag target_dir
 
     if is_directory(target_dir) == 1 or file_exists(target_dir) == 1
         _fpkg_rm_rf(target_dir)
-    if syscall(82, stage_dir, target_dir, 0, 0, 0, 0) < 0
+    if srota_tool_rename(stage_dir, target_dir) < 0
         _fpkg_rm_rf(stage_dir)
         say "error: failed to promote cloned package into " + target_dir
         return ""
@@ -2502,7 +2501,7 @@ fn pkg_unpack_bundle bundle_path target_dir
     if parent_slash > 0
         pkg_mkdir_p(str_sub(target_dir, 0, parent_slash))
 
-    stage_dir = target_dir + ".fpkg_stage_" + str(syscall(39, 0, 0, 0, 0, 0, 0))
+    stage_dir = target_dir + ".fpkg_stage_" + str(srota_tool_getpid())
     _fpkg_rm_rf(stage_dir)
     pkg_mkdir_p(stage_dir)
 
@@ -2626,7 +2625,7 @@ fn pkg_unpack_bundle bundle_path target_dir
 
     // Require and verify fondi.sig in staging BEFORE installing into destination
     has_sig = 0
-    if syscall(21, stage_dir + "/fondi.sig", 0, 0, 0, 0, 0) == 0
+    if srota_tool_access(stage_dir + "/fondi.sig", 0) == 0
         has_sig = 1
     if has_sig == 1
         say "  [verify] স্টেজিং ডিরেক্টরিতে fondi.sig Ed25519 যাচাইকরণ..."
@@ -2646,7 +2645,7 @@ fn pkg_unpack_bundle bundle_path target_dir
     // Verification passed: atomically promote staging directory into target_dir
     if is_directory(target_dir) == 1 or file_exists(target_dir) == 1
         _fpkg_rm_rf(target_dir)
-    rn_rc = syscall(82, stage_dir, target_dir, 0, 0, 0, 0) // SYS_rename
+    rn_rc = srota_tool_rename(stage_dir, target_dir) // SYS_rename
     if rn_rc < 0
         say "error: স্টেজিং থেকে গন্তব্যে স্থানান্তর ব্যর্থ: " + target_dir
         _fpkg_rm_rf(stage_dir)
@@ -2759,7 +2758,7 @@ fn pkg_update_lockfile_ext pkg_name version source checksum caps_list pubkey sig
             pi = pi + 1
 
         write_file("fondi.lock", out)
-        syscall(90, "fondi.lock", 420, 0, 0, 0, 0)
+        srota_tool_chmod("fondi.lock", 420)
         say "  [ok] Fondi lockfile updated: fondi.lock"
         return 1
 
@@ -2788,7 +2787,7 @@ fn pkg_update_lockfile_ext pkg_name version source checksum caps_list pubkey sig
         pi = pi + 1
 
     write_file("fondi.lock", out)
-    syscall(90, "fondi.lock", 420, 0, 0, 0, 0) // 0644 rw-r--r--
+    srota_tool_chmod("fondi.lock", 420) // 0644 rw-r--r--
     say "  [ok] প্যাকেজ লকফাইল হালনাগাদ করা হয়েছে: fondi.lock"
     return 1
 
@@ -2813,7 +2812,7 @@ fn pkg_update_lockfile pkg_name version source checksum
 //WHY: Ensures dependency entry exists in fondi.toml / fondi.toml under [dependencies].
 fn pkg_record_manifest_dep pkg_name version source
     toml_path = pkg_get_manifest_path(".")
-    if syscall(21, toml_path, 0, 0, 0, 0, 0) != 0
+    if srota_tool_access(toml_path, 0) != 0
         return 0
     m_content = read_file(toml_path)
     existing_deps = fpkg_parse_dependencies(m_content)
@@ -3046,12 +3045,12 @@ fn pkg_http_get reg_host reg_port path
         socket_close(s_fd)
         return ""
     req = "GET " + path + " HTTP/1.1\r\nHost: " + reg_host + ":" + str(reg_port) + "\r\nConnection: close\r\n\r\n"
-    syscall(1, s_fd, req, len(req), 0, 0, 0)
+    srota_tool_write_str(s_fd, req)
 
     resp_text = ""
     buf = malloc(65536)
     while 1
-        n = syscall(0, s_fd, buf, 65535, 0, 0, 0)
+        n = srota_tool_read(s_fd, buf, 65535)
         if n <= 0 break
         i = 0
         while i < n
@@ -3060,6 +3059,28 @@ fn pkg_http_get reg_host reg_port path
     free(buf, 65536)
     socket_close(s_fd)
     return resp_text
+
+//WHY: Executes native pure-Fondi TLS 1.3 HTTPS GET via utso/net/http (_http_tls_connect_session + AES-GCM/ChaCha20 + X.509).
+fn pkg_https_get reg_host reg_port path
+    p = path
+    if len(p) == 0 p = "/" end
+    url = "https://" + reg_host + ":" + str(reg_port) + p
+    resp = http_get(url)
+    if resp.status_code <= 0
+        return ""
+    end
+    stxt = resp.status_text
+    if len(stxt) == 0 stxt = "OK" end
+    return "HTTP/1.1 " + str(resp.status_code) + " " + stxt + "\r\n\r\n" + resp.body
+
+//WHY: Unified registry HTTP/HTTPS fetcher supporting both plaintext HTTP and native TLS 1.3 HTTPS URLs.
+fn pkg_fetch_url url_str path
+    if starts_with(url_str, "https://") == 1
+        hp_s = _fpkg_parse_url_host_port(url_str, "127.0.0.1", 443)
+        return pkg_https_get(get(hp_s, 0), get(hp_s, 1), path)
+    end
+    hp_h = _fpkg_parse_url_host_port(url_str, "127.0.0.1", 8088)
+    return pkg_http_get(get(hp_h, 0), get(hp_h, 1), path)
 
 //WHY: Strips RFC HTTP response headers and returns raw message payload body.
 fn pkg_http_extract_body resp_text
@@ -3077,11 +3098,11 @@ fn cmd_build target
 
     // Determine entry point
     entry_path = ""
-    if len(target) > 0 and target != "release" and target != "debug" and syscall(21, target, 0, 0, 0, 0, 0) == 0
+    if len(target) > 0 and target != "release" and target != "debug" and srota_tool_access(target, 0) == 0
         entry_path = target
-    elif syscall(21, "src/main.fd", 0, 0, 0, 0, 0) == 0
+    elif srota_tool_access("src/main.fd", 0) == 0
         entry_path = "src/main.fd"
-    elif syscall(21, "main.fd", 0, 0, 0, 0, 0) == 0
+    elif srota_tool_access("main.fd", 0) == 0
         entry_path = "main.fd"
     else
         say "error: [ত্রুটি]: কোনো সোর্স ফাইল পাওয়া যায়নি (no entry point found: tried " + target + ", src/main.fd, main.fd)"
@@ -3092,8 +3113,8 @@ fn cmd_build target
     say "  • Entry Point : " + entry_path
     say "  • Output      : " + out_bin
 
-    // Ensure build directory exists: sys_mkdir (83)
-    syscall(83, "build", 509, 0, 0, 0, 0)
+    // Ensure build directory exists via Srota HAL
+    srota_tool_mkdir("build", 509)
 
     // Execute compilation: compiler entry_path -o out_bin
     code = pkg_spawn_exec(compiler, entry_path, "-o", out_bin, "")
@@ -3110,9 +3131,9 @@ fn cmd_build target
 fn cmd_test
     say "\033[1;36m[test]\033[0m running package test suite..."
     test_runner = ""
-    if syscall(21, "bin/fondi-test", 0, 0, 0, 0, 0) == 0
+    if srota_tool_access("bin/fondi-test", 0) == 0
         test_runner = "bin/fondi-test"
-    elif syscall(21, "bin/fondi", 0, 0, 0, 0, 0) == 0
+    elif srota_tool_access("bin/fondi", 0) == 0
         test_runner = "bin/fondi"
 
     if test_runner == "bin/fondi-test"
@@ -3132,12 +3153,12 @@ fn cmd_test
             say "\n\033[1;31merror:\033[0m test suite failed with code: " + str(code)
         return code
     else
-        if syscall(21, "tests/01_hello.fd", 0, 0, 0, 0, 0) == 0
+        if srota_tool_access("tests/01_hello.fd", 0) == 0
             compiler = pkg_resolve_compiler()
             code = pkg_spawn_exec(compiler, "tests/01_hello.fd", "-o", "/tmp/fondi_pkg_tst", "")
             if code == 0
                 run_code = pkg_spawn_exec("/tmp/fondi_pkg_tst", "", "", "", "")
-                syscall(87, "/tmp/fondi_pkg_tst", 0, 0, 0, 0, 0)
+                srota_tool_unlink("/tmp/fondi_pkg_tst")
                 if run_code == 0
                     say "  \033[38;2;0;255;100m[PASS]\033[0m tests/01_hello.fd"
                     say "\n\033[1;32m[ok]\033[0m all package tests passed"
@@ -3149,7 +3170,7 @@ fn cmd_test
 
 fn cmd_clean
     say "[clean] purging build/ directory artifacts..."
-    syscall(87, "build/app", 0, 0, 0, 0, 0)
+    srota_tool_unlink("build/app")
     say "  [ok] build/app removed"
     say "\033[1;32m[ok]\033[0m cleanup complete"
 
@@ -3412,7 +3433,7 @@ fn cmd_install pkg_target
             return fpkg_install_local_path("", local_dir, 1, 1)
         p_name = pkg_extract_repo_name(local_dir)
         say "  [verify] লোকাল প্যাকেজ অখণ্ডতা যাচাইকরণ: " + local_dir
-        if syscall(21, local_dir + "/fondi.sig", 0, 0, 0, 0, 0) == 0
+        if srota_tool_access(local_dir + "/fondi.sig", 0) == 0
             v_res = cmd_verify(local_dir)
             if v_res != 0
                 say "error: লোকাল প্যাকেজের Ed25519 স্বাক্ষর অবৈধ!"
@@ -3441,12 +3462,24 @@ fn cmd_install pkg_target
     hp_info = _fpkg_parse_url_host_port(reg_env, "127.0.0.1", 8088)
     reg_host = get(hp_info, 0)
     reg_port = get(hp_info, 1)
-    resp = pkg_http_get(reg_host, reg_port, "/api/v1/packages/" + pkg_target)
+    if starts_with(reg_env, "https://") == 1
+        resp = pkg_https_get(reg_host, reg_port, "/api/v1/packages/" + pkg_target)
+    else
+        resp = pkg_http_get(reg_host, reg_port, "/api/v1/packages/" + pkg_target)
+    end
     if starts_with(resp, "HTTP/1.1 200") or starts_with(resp, "HTTP/1.0 200")
         say "  [ok] রেজিস্ট্রি থেকে প্যাকেজ পাওয়া গেছে।"
-        bundle_resp = pkg_http_get(reg_host, reg_port, "/api/v1/packages/" + pkg_target + ".fpkg")
+        if starts_with(reg_env, "https://") == 1
+            bundle_resp = pkg_https_get(reg_host, reg_port, "/api/v1/packages/" + pkg_target + ".fpkg")
+        else
+            bundle_resp = pkg_http_get(reg_host, reg_port, "/api/v1/packages/" + pkg_target + ".fpkg")
+        end
         if starts_with(bundle_resp, "HTTP/1.1 200") == 0 and starts_with(bundle_resp, "HTTP/1.0 200") == 0
-            bundle_resp = pkg_http_get(reg_host, reg_port, "/api/v1/packages/" + pkg_target + ".lpkg")
+            if starts_with(reg_env, "https://") == 1
+                bundle_resp = pkg_https_get(reg_host, reg_port, "/api/v1/packages/" + pkg_target + ".lpkg")
+            else
+                bundle_resp = pkg_http_get(reg_host, reg_port, "/api/v1/packages/" + pkg_target + ".lpkg")
+            end
         if starts_with(bundle_resp, "HTTP/1.1 200") or starts_with(bundle_resp, "HTTP/1.0 200")
             bundle_body = pkg_http_extract_body(bundle_resp)
             temp_bundle = "/tmp/" + pkg_target + ".fpkg"
@@ -3454,7 +3487,7 @@ fn cmd_install pkg_target
             target_dir = "packages/" + pkg_target
             if is_directory("packages") == 1 and is_directory("packages") == 0 target_dir = "packages/" + pkg_target
             u_ok = pkg_unpack_bundle(temp_bundle, target_dir)
-            syscall(87, temp_bundle, 0, 0, 0, 0, 0)
+            srota_tool_unlink(temp_bundle)
             if u_ok == 1
                 chk = fpkg_hash_package(target_dir)
                 ver = "1.0.0"
@@ -3592,11 +3625,11 @@ fn cmd_publish pkg_target reg_url
 
     // Step 3: Read bundle data (.fpkg or fallback .lpkg)
     bundle_path = "dist/" + pname + "-" + pver + ".fpkg"
-    if syscall(21, bundle_path, 0, 0, 0, 0, 0) != 0
+    if srota_tool_access(bundle_path, 0) != 0
         bundle_path = "dist/" + pname + "-" + pver + ".lpkg"
-    if syscall(21, bundle_path, 0, 0, 0, 0, 0) != 0 and pkg_target != "."
+    if srota_tool_access(bundle_path, 0) != 0 and pkg_target != "."
         bundle_path = pkg_target + "/dist/" + pname + "-" + pver + ".fpkg"
-        if syscall(21, bundle_path, 0, 0, 0, 0, 0) != 0
+        if srota_tool_access(bundle_path, 0) != 0
             bundle_path = pkg_target + "/dist/" + pname + "-" + pver + ".lpkg"
     bundle_data = read_file(bundle_path)
     if len(bundle_data) == 0
@@ -3644,14 +3677,14 @@ fn cmd_publish pkg_target reg_url
         to_send = req_len - sent_total
         if to_send > 65536 to_send = 65536
         chunk = str_sub(http_req, sent_total, sent_total + to_send)
-        sn = syscall(1, s_fd, chunk, to_send, 0, 0, 0)
+        sn = srota_tool_write_str(s_fd, chunk)
         if sn <= 0 break
         sent_total = sent_total + sn
 
     resp_text = ""
     r_buf = malloc(4096)
     while 1
-        n = syscall(0, s_fd, r_buf, 4095, 0, 0, 0)
+        n = srota_tool_read(s_fd, r_buf, 4095)
         if n <= 0 break
         ri = 0
         while ri < n
@@ -4035,7 +4068,7 @@ fn cmd_server port_arg store_dir_arg
 
     opt_buf = malloc(8)
     mem_byte_write(opt_buf, 0, 1)
-    syscall(54, s_fd, 1, 2, opt_buf, 4, 0) // SO_REUSEADDR
+    srota_tool_setsockopt(s_fd, 1, 2, opt_buf, 4) // SO_REUSEADDR
     free(opt_buf, 8)
 
     addr_buf = malloc(16)
@@ -4066,7 +4099,7 @@ fn cmd_server port_arg store_dir_arg
         if client_fd < 0 continue
 
         req_buf = malloc(65536)
-        n = syscall(0, client_fd, req_buf, 65535, 0, 0, 0)
+        n = srota_tool_read(client_fd, req_buf, 65535)
         if n <= 0
             free(req_buf, 65536)
             socket_close(client_fd)
@@ -4095,7 +4128,7 @@ fn cmd_server port_arg store_dir_arg
                 chunk_sz = rem
                 if chunk_sz > 65536 chunk_sz = 65536
                 c_buf = malloc(chunk_sz + 1)
-                cn = syscall(0, client_fd, c_buf, chunk_sz, 0, 0, 0)
+                cn = srota_tool_read(client_fd, c_buf, chunk_sz)
                 if cn <= 0
                     free(c_buf, chunk_sz + 1)
                     break
@@ -4142,7 +4175,7 @@ fn cmd_server port_arg store_dir_arg
                 if auth_hdr != ("Bearer " + req_token)
                     resp_obj = web_response_new(401, "application/json; charset=utf-8", "{\"error\":401,\"message\":\"Unauthorized publish token\"}\n")
                     wire = web_serialize_response(resp_obj)
-                    syscall(1, client_fd, wire, len(wire), 0, 0, 0)
+                    srota_tool_write_str(client_fd, wire)
                     socket_close(client_fd)
                     continue
             hdr_end = index_of(raw_req, "\r\n\r\n")
@@ -4175,7 +4208,7 @@ fn cmd_server port_arg store_dir_arg
             if _fpkg_is_safe_rel_path(pkg_name) == 0 or _fpkg_is_safe_rel_path(pkg_ver) == 0
                 resp_obj = web_response_new(400, "application/json; charset=utf-8", "{\"error\":400,\"message\":\"Invalid package name or version\"}\n")
                 wire = web_serialize_response(resp_obj)
-                syscall(1, client_fd, wire, len(wire), 0, 0, 0)
+                srota_tool_write_str(client_fd, wire)
                 socket_close(client_fd)
                 continue
 
@@ -4183,7 +4216,7 @@ fn cmd_server port_arg store_dir_arg
             if len(pkg_sum) > 0 and pkg_sum != act_sum
                 resp_obj = web_response_new(400, "application/json; charset=utf-8", "{\"error\":400,\"message\":\"Checksum mismatch\"}\n")
                 wire = web_serialize_response(resp_obj)
-                syscall(1, client_fd, wire, len(wire), 0, 0, 0)
+                srota_tool_write_str(client_fd, wire)
                 socket_close(client_fd)
                 continue
             pkg_sum = act_sum
@@ -4209,15 +4242,15 @@ fn cmd_server port_arg store_dir_arg
                     bare_param = str_sub(bare_param, 0, len(bare_param) - 5)
 
                 found_path = ""
-                if syscall(21, store_dir + "/" + pkg_param, 0, 0, 0, 0, 0) == 0
+                if srota_tool_access(store_dir + "/" + pkg_param, 0) == 0
                     found_path = store_dir + "/" + pkg_param
-                elif syscall(21, store_dir + "/" + pkg_param + ".fpkg", 0, 0, 0, 0, 0) == 0
+                elif srota_tool_access(store_dir + "/" + pkg_param + ".fpkg", 0) == 0
                     found_path = store_dir + "/" + pkg_param + ".fpkg"
-                elif syscall(21, store_dir + "/" + pkg_param + ".lpkg", 0, 0, 0, 0, 0) == 0
+                elif srota_tool_access(store_dir + "/" + pkg_param + ".lpkg", 0) == 0
                     found_path = store_dir + "/" + pkg_param + ".lpkg"
-                elif syscall(21, store_dir + "/" + bare_param + ".fpkg", 0, 0, 0, 0, 0) == 0
+                elif srota_tool_access(store_dir + "/" + bare_param + ".fpkg", 0) == 0
                     found_path = store_dir + "/" + bare_param + ".fpkg"
-                elif syscall(21, store_dir + "/" + bare_param + ".lpkg", 0, 0, 0, 0, 0) == 0
+                elif srota_tool_access(store_dir + "/" + bare_param + ".lpkg", 0) == 0
                     found_path = store_dir + "/" + bare_param + ".lpkg"
                 else
                     s_files = list()
@@ -4246,7 +4279,7 @@ fn cmd_server port_arg store_dir_arg
             resp_obj = web_response_not_found()
 
         wire = web_serialize_response(resp_obj)
-        syscall(1, client_fd, wire, len(wire), 0, 0, 0)
+        srota_tool_write_str(client_fd, wire)
         socket_close(client_fd)
 
     socket_close(s_fd)
@@ -4265,7 +4298,7 @@ fn cmd_cache action
         i = 0
         while i < len(files)
             fp = get(files, i)
-            if syscall(87, fp, 0, 0, 0, 0, 0) == 0
+            if srota_tool_unlink(fp) == 0
                 removed = removed + 1
             i = i + 1
         say "[clean] ক্যাশ পরিষ্কার করা হয়েছে (" + str(removed) + " টি ফাইল মুছে ফেলা হয়েছে)।"
@@ -4572,26 +4605,26 @@ fn cmd_verify_proof bin_path
     // WHY: Validates `.fondi.proof` (`FDPC\x01`) certificate against compiled binary:
     // checks W^X 0-RWE ELF64 PT_LOAD segments, SHA-256 binary digest, and Ed25519 signature.
     say "\033[1;36m[verify-proof]\033[0m verifying FDPC\\x01 proof certificate: " + bin_path
-    bfd = syscall(2, bin_path, 0, 0, 0, 0, 0)
+    bfd = srota_tool_open_ro(bin_path)
     if bfd < 0
         say "error: binary not found: " + bin_path
         return 1
     end
-    bsz = syscall(8, bfd, 0, 2, 0, 0, 0)
-    syscall(8, bfd, 0, 0, 0, 0, 0)
+    bsz = srota_tool_lseek(bfd, 0, 2)
+    srota_tool_lseek(bfd, 0, 0)
     if bsz <= 0
-        syscall(3, bfd, 0, 0, 0, 0, 0)
+        srota_tool_close(bfd)
         say "error: empty binary: " + bin_path
         return 1
     end
     bbuf = malloc(bsz + 16)
     got = 0
     while got < bsz
-        nr = syscall(0, bfd, bbuf + got, bsz - got, 0, 0, 0)
+        nr = srota_tool_read(bfd, bbuf + got, bsz - got)
         if nr <= 0 break end
         got = got + nr
     end
-    syscall(3, bfd, 0, 0, 0, 0, 0)
+    srota_tool_close(bfd)
 
     wx_ok = _fpkg_elf_zero_rwe(bbuf, got)
     if wx_ok != 1
@@ -4605,21 +4638,21 @@ fn cmd_verify_proof bin_path
     cert_len = 0
     sidecar = bin_path + ".fondi.proof"
     if file_exists(sidecar) == 1
-        sfd = syscall(2, sidecar, 0, 0, 0, 0, 0)
+        sfd = srota_tool_open_ro(sidecar)
         if sfd >= 0
-            ssz = syscall(8, sfd, 0, 2, 0, 0, 0)
-            syscall(8, sfd, 0, 0, 0, 0, 0)
+            ssz = srota_tool_lseek(sfd, 0, 2)
+            srota_tool_lseek(sfd, 0, 0)
             if ssz == 160
                 cert_buf = malloc(160)
                 sgot = 0
                 while sgot < 160
-                    snr = syscall(0, sfd, cert_buf + sgot, 160 - sgot, 0, 0, 0)
+                    snr = srota_tool_read(sfd, cert_buf + sgot, 160 - sgot)
                     if snr <= 0 break end
                     sgot = sgot + snr
                 end
                 cert_len = sgot
             end
-            syscall(3, sfd, 0, 0, 0, 0, 0)
+            srota_tool_close(sfd)
         end
     end
 
@@ -4812,26 +4845,26 @@ fn main
             else
                 pname = "my-app"
         i_res = cmd_init_ext(pname, force_fondi)
-        if i_res != 0 syscall(231, i_res, 0, 0, 0, 0, 0)
+        if i_res != 0 srota_tool_exit(i_res)
         return 0
 
     if cmd == "keygen"
         out_prefix = ""
         if argc >= 3 out_prefix = get(args, 2)
         k_res = cmd_keygen(out_prefix)
-        if k_res != 0 syscall(231, k_res, 0, 0, 0, 0, 0)
+        if k_res != 0 srota_tool_exit(k_res)
         return 0
 
     if cmd == "build" or cmd == "বিল্ড"
         target = "release"
         if argc >= 3 target = get(args, 2)
         b_res = cmd_build(target)
-        if b_res != 0 syscall(231, b_res, 0, 0, 0, 0, 0)
+        if b_res != 0 srota_tool_exit(b_res)
         return 0
 
     if cmd == "test" or cmd == "পরীক্ষা"
         t_res = cmd_test()
-        if t_res != 0 syscall(231, t_res, 0, 0, 0, 0, 0)
+        if t_res != 0 srota_tool_exit(t_res)
         return 0
 
     if cmd == "clean" or cmd == "পরিষ্কার"
@@ -4842,14 +4875,14 @@ fn main
         pkg_target = "."
         if argc >= 3 pkg_target = get(args, 2)
         res = cmd_sign(pkg_target)
-        if res != 0 syscall(231, 1, 0, 0, 0, 0, 0)
+        if res != 0 srota_tool_exit(1)
         return 0
 
     if cmd == "verify" or cmd == "যাচাই"
         pkg_target = "."
         if argc >= 3 pkg_target = get(args, 2)
         res = cmd_verify(pkg_target)
-        if res != 0 syscall(231, 1, 0, 0, 0, 0, 0)
+        if res != 0 srota_tool_exit(1)
         return 0
 
     if cmd == "lock" or cmd == "লক"
@@ -4864,24 +4897,24 @@ fn main
                 store_target = la
             li = li + 1
         res = cmd_lock_ext(store_target, sign_flag)
-        if res != 0 syscall(231, 1, 0, 0, 0, 0, 0)
+        if res != 0 srota_tool_exit(1)
         return 0
 
     if cmd == "verify-lock" or cmd == "যাচাই-লক"
         l_target = ""
         if argc >= 3 l_target = get(args, 2)
         res = cmd_verify_lock(l_target)
-        if res != 0 syscall(231, 1, 0, 0, 0, 0, 0)
+        if res != 0 srota_tool_exit(1)
         return 0
 
     if cmd == "hash" or cmd == "হ্যাশ"
         if argc < 3
             say "Usage: fondi-pkg hash <file_path>"
-            syscall(231, 1, 0, 0, 0, 0, 0)
+            srota_tool_exit(1)
             return 1
         end
         h_res = cmd_hash(get(args, 2))
-        if h_res != 0 syscall(231, 1, 0, 0, 0, 0, 0) end
+        if h_res != 0 srota_tool_exit(1) end
         return 0
     end
 
@@ -4889,18 +4922,18 @@ fn main
         r_target = "."
         if argc >= 3 r_target = get(args, 2) end
         rs_res = cmd_resolve_semantic(r_target)
-        if rs_res != 0 syscall(231, rs_res, 0, 0, 0, 0, 0) end
+        if rs_res != 0 srota_tool_exit(rs_res) end
         return 0
     end
 
     if cmd == "verify-proof"
         if argc < 3
             say "Usage: fondi-pkg verify-proof <binary_path>"
-            syscall(231, 1, 0, 0, 0, 0, 0)
+            srota_tool_exit(1)
             return 1
         end
         vp_res = cmd_verify_proof(get(args, 2))
-        if vp_res != 0 syscall(231, vp_res, 0, 0, 0, 0, 0) end
+        if vp_res != 0 srota_tool_exit(vp_res) end
         return 0
     end
 
@@ -4912,40 +4945,40 @@ fn main
         as_tree = 0
         if cmd == "tree" as_tree = 1
         l_res = cmd_list(as_tree)
-        if l_res != 0 syscall(231, l_res, 0, 0, 0, 0, 0)
+        if l_res != 0 srota_tool_exit(l_res)
         return 0
 
     if cmd == "update"
         u_target = ""
         if argc >= 3 u_target = get(args, 2)
         u_res = cmd_update(u_target)
-        if u_res != 0 syscall(231, u_res, 0, 0, 0, 0, 0)
+        if u_res != 0 srota_tool_exit(u_res)
         return 0
 
     if cmd == "install" or cmd == "fetch" or cmd == "ইনস্টল" or cmd == "tolo" or cmd == "তোলো"
         if argc < 3
             all_res = fpkg_install_all()
             if all_res != 0
-                syscall(231, all_res, 0, 0, 0, 0, 0)
+                srota_tool_exit(all_res)
                 return all_res
             return 0
         i_arg = get(args, 2)
         if i_arg == "--path" and argc >= 4
             p_res = fpkg_install_local_path("", get(args, 3), 1, 1)
-            if p_res != 0 syscall(231, p_res, 0, 0, 0, 0, 0)
+            if p_res != 0 srota_tool_exit(p_res)
             return 0
         elif starts_with(i_arg, "--path=") == 1
             p_res = fpkg_install_local_path("", str_sub(i_arg, 7, len(i_arg)), 1, 1)
-            if p_res != 0 syscall(231, p_res, 0, 0, 0, 0, 0)
+            if p_res != 0 srota_tool_exit(p_res)
             return 0
         i_res = cmd_install(i_arg)
-        if i_res != 0 syscall(231, i_res, 0, 0, 0, 0, 0)
+        if i_res != 0 srota_tool_exit(i_res)
         return 0
 
     if cmd == "add" or cmd == "যোগ"
         if argc < 3
             say "Usage: fondi-pkg add <spec> [ref|--path <dir>]"
-            syscall(231, 1, 0, 0, 0, 0, 0)
+            srota_tool_exit(1)
             return 1
         path_val = ""
         has_path = 0
@@ -4971,20 +5004,20 @@ fn main
             a_res = cmd_add_spec(exp_name, path_val, 1)
         elif len(pos_list) == 0
             say "Usage: fondi-pkg add <spec> [ref|--path <dir>]"
-            syscall(231, 1, 0, 0, 0, 0, 0)
+            srota_tool_exit(1)
             return 1
         elif len(pos_list) == 1
             a_res = cmd_add_spec(get(pos_list, 0), "", 0)
         else
             a_res = cmd_add_spec(get(pos_list, 0), get(pos_list, 1), 0)
-        if a_res != 0 syscall(231, a_res, 0, 0, 0, 0, 0)
+        if a_res != 0 srota_tool_exit(a_res)
         return 0
 
     if cmd == "pack" or cmd == "প্যাক" or cmd == "bandho" or cmd == "বাঁধো"
         pkg_target = "."
         if argc >= 3 pkg_target = get(args, 2)
         res = cmd_pack(pkg_target)
-        if res != 0 syscall(231, 1, 0, 0, 0, 0, 0)
+        if res != 0 srota_tool_exit(1)
         return 0
 
     if cmd == "cache" or cmd == "ক্যাশ"
@@ -4999,7 +5032,7 @@ fn main
         if argc >= 3 pkg_target = get(args, 2)
         if argc >= 4 reg_url = get(args, 3)
         res = cmd_publish(pkg_target, reg_url)
-        if res != 0 syscall(231, 1, 0, 0, 0, 0, 0)
+        if res != 0 srota_tool_exit(1)
         return 0
 
     is_numeric_cmd = 0
@@ -5017,7 +5050,7 @@ fn main
             if argc >= 3 port = to_int(get(args, 2))
             if argc >= 4 store_dir = get(args, 3)
         s_res = cmd_server(port, store_dir)
-        if s_res != 0 syscall(231, s_res, 0, 0, 0, 0, 0)
+        if s_res != 0 srota_tool_exit(s_res)
         return 0
 
     if cmd == "search" or cmd == "khoj" or cmd == "খোঁজ"
@@ -5029,11 +5062,13 @@ fn main
             custom_dst = get(args, 3)
             if len(custom_dst) > 0 and ord(char_at(custom_dst, 0)) >= 48 and ord(char_at(custom_dst, 0)) <= 57
                 reg_port = to_int(custom_dst)
+                resp = pkg_http_get(reg_host, reg_port, "/api/v1/packages")
             else
-                hp_s = _fpkg_parse_url_host_port(custom_dst, "127.0.0.1", 8088)
-                reg_host = get(hp_s, 0)
-                reg_port = get(hp_s, 1)
-        resp = pkg_http_get(reg_host, reg_port, "/api/v1/packages")
+                resp = pkg_fetch_url(custom_dst, "/api/v1/packages")
+            end
+        else
+            resp = pkg_http_get(reg_host, reg_port, "/api/v1/packages")
+        end
         say "\033[1;36m[search]\033[0m প্যাকেজ অনুসন্ধান: " + query
         if starts_with(resp, "HTTP/1.1 200") or starts_with(resp, "HTTP/1.0 200")
             body = pkg_http_extract_body(resp)
@@ -5044,7 +5079,7 @@ fn main
 
     say "error: unknown command: " + cmd
     say "Run 'fondi-pkg help' for available commands."
-    syscall(231, 1, 0, 0, 0, 0, 0)
+    srota_tool_exit(1)
     return 1
 
 main()

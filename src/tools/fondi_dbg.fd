@@ -288,22 +288,22 @@ fn elf_machine_name e_machine
 
 fn বাইনারি_ডায়াগনস্টিক bin_path
     say "[inspect] টার্গেট বাইনারি ডায়াগনস্টিক: " + bin_path
-    fd = syscall(2, bin_path, 0, 0, 0, 0, 0)
+    fd = srota_tool_open_ro(bin_path)
     if fd < 0
         say "error: ফাইল খুলতে ব্যর্থ: " + bin_path
         return 0
     hdr = malloc(128)
-    n = syscall(0, fd, hdr, 128, 0, 0, 0)
+    n = srota_tool_read(fd, hdr, 128)
     if n < 64
         say "error: অবৈধ ELF সাইজ"
         free(hdr, 128)
-        syscall(3, fd, 0, 0, 0, 0, 0)
+        srota_tool_close(fd)
         return 0
 
     if mem_byte_read(hdr, 0) != 127 or mem_byte_read(hdr, 1) != 69 or mem_byte_read(hdr, 2) != 76 or mem_byte_read(hdr, 3) != 70
         say "error: অবৈধ ELF ম্যাজিক হেডার"
         free(hdr, 128)
-        syscall(3, fd, 0, 0, 0, 0, 0)
+        srota_tool_close(fd)
         return 0
 
     say "  • ELF Magic: 0x7F E L F"
@@ -342,8 +342,8 @@ fn বাইনারি_ডায়াগনস্টিক bin_path
     if e_phnum > 0 and e_phoff >= 64 and e_phentsize >= 56 and e_phnum < 64
         ph_tot = e_phnum * e_phentsize
         ph_buf = malloc(ph_tot)
-        syscall(8, fd, e_phoff, 0, 0, 0, 0)
-        ph_n = syscall(0, fd, ph_buf, ph_tot, 0, 0, 0)
+        srota_tool_lseek(fd, e_phoff, 0)
+        ph_n = srota_tool_read(fd, ph_buf, ph_tot)
         if ph_n >= ph_tot
             pi = 0
             while pi < e_phnum
@@ -357,9 +357,9 @@ fn বাইনারি_ডায়াগনস্টিক bin_path
                     if e_entry >= p_vaddr and e_entry < (p_vaddr + p_filesz) and e_machine == 62
                         e_off = p_offset + (e_entry - p_vaddr)
                         say "  [ok] এন্ট্রি পয়েন্ট ফাইল অফসেট: " + e_off + " (0x" + to_hex16(e_off) + ")"
-                        syscall(8, fd, e_off, 0, 0, 0, 0)
+                        srota_tool_lseek(fd, e_off, 0)
                         cbuf = malloc(64)
-                        cn = syscall(0, fd, cbuf, 64, 0, 0, 0)
+                        cn = srota_tool_read(fd, cbuf, 64)
                         if cn > 0
                             dbg_disasm(cbuf, cn)
                         free(cbuf, 64)
@@ -370,8 +370,8 @@ fn বাইনারি_ডায়াগনস্টিক bin_path
     if e_shoff > 0 and e_shentsize >= 64 and e_shnum > 0 and e_shnum < 128
         sh_tot = e_shentsize * e_shnum
         sh_buf = malloc(sh_tot)
-        syscall(8, fd, e_shoff, 0, 0, 0, 0)
-        sh_read = syscall(0, fd, sh_buf, sh_tot, 0, 0, 0)
+        srota_tool_lseek(fd, e_shoff, 0)
+        sh_read = srota_tool_read(fd, sh_buf, sh_tot)
         if sh_read >= sh_tot
             shstr_data = 0
             shstr_sz = 0
@@ -381,8 +381,8 @@ fn বাইনারি_ডায়াগনস্টিক bin_path
                 shstr_sz = read_u64(sh_buf, s_base + 32)
                 if shstr_sz > 0 and shstr_sz <= 65536
                     shstr_data = malloc(shstr_sz)
-                    syscall(8, fd, shstr_off, 0, 0, 0, 0)
-                    syscall(0, fd, shstr_data, shstr_sz, 0, 0, 0)
+                    srota_tool_lseek(fd, shstr_off, 0)
+                    srota_tool_read(fd, shstr_data, shstr_sz)
             symtab_off = 0
             symtab_sz = 0
             strtab_off = 0
@@ -416,10 +416,10 @@ fn বাইনারি_ডায়াগনস্টিক bin_path
             if symtab_off > 0 and symtab_sz >= 24 and strtab_off > 0 and strtab_sz > 0 and symtab_sz <= 262144 and strtab_sz <= 262144
                 sbuf = malloc(symtab_sz)
                 strb = malloc(strtab_sz)
-                syscall(8, fd, symtab_off, 0, 0, 0, 0)
-                syscall(0, fd, sbuf, symtab_sz, 0, 0, 0)
-                syscall(8, fd, strtab_off, 0, 0, 0, 0)
-                syscall(0, fd, strb, strtab_sz, 0, 0, 0)
+                srota_tool_lseek(fd, symtab_off, 0)
+                srota_tool_read(fd, sbuf, symtab_sz)
+                srota_tool_lseek(fd, strtab_off, 0)
+                srota_tool_read(fd, strb, strtab_sz)
                 say "  • ELF64 Symbol Table (.symtab):"
                 sym_i = 0
                 printed = 0
@@ -445,7 +445,7 @@ fn বাইনারি_ডায়াগনস্টিক bin_path
         free(sh_buf, sh_tot)
 
     free(hdr, 128)
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    srota_tool_close(fd)
     return 1
 
 fn dbg_hex_dump addr len
@@ -508,7 +508,7 @@ PTRACE_DETACH     = 17
 global g_dbg_last_err = 0
 
 fn dbg_ptrace req pid addr data
-    return syscall(101, req, pid, addr, data, 0, 0)
+    return srota_tool_ptrace(req, pid, addr, data)
 
 fn dbg_get_regs pid
     // WHY: Reads Linux x86_64 user_regs_struct (216 bytes = 27 qwords) via PTRACE_GETREGS (12)
@@ -540,7 +540,7 @@ fn dbg_single_step pid
         say "  error: [PTRACE_SINGLESTEP] সিঙ্গেল স্টেপ ব্যর্থ (PID: " + str(pid) + ")"
         return 0 - 1
     status_buf = alloc(16)
-    syscall(61, pid, status_buf, 0, 0, 0, 0)
+    srota_tool_wait4(pid, status_buf, 0)
     free(status_buf)
     return dbg_get_regs(pid)
 
@@ -551,7 +551,7 @@ fn dbg_attach pid
         say "error: পিআইডিতে অ্যাটাচ ব্যর্থ (পারমিশন এরর বা অবৈধ পিআইডি)"
         return 0 - 1
     status_buf = alloc(16)
-    w_res = syscall(61, pid, status_buf, 0, 0, 0, 0)
+    w_res = srota_tool_wait4(pid, status_buf, 0)
     free(status_buf)
     say "  [ok] সফলভাবে সংযুক্ত! প্রসেস ইন্টারাপ্ট প্রাপ্ত।"
     dbg_get_regs(pid)
@@ -618,7 +618,7 @@ fn dbg_step_over_active_bp pid bp_addr bp_orig
         return 0 - 1
     st = alloc(16)
     mem_word_write(st, 0, 0)
-    syscall(61, pid, st, 0, 0, 0, 0)
+    srota_tool_wait4(pid, st, 0)
     raw_st = mem_word_read(st, 0) & 65535
     free(st)
     if (raw_st & 127) != 127
@@ -653,7 +653,7 @@ fn dbg_check_bp_hit pid bp_addrs bp_origs
     return hit_idx
 
 fn dbg_spawn_traced bin_path
-    cpid = syscall(57, 0, 0, 0, 0, 0, 0) // fork
+    cpid = srota_tool_fork() // fork
     if cpid == 0
         dbg_ptrace(PTRACE_TRACEME, 0, 0, 0)
         argv = alloc(16)
@@ -662,13 +662,13 @@ fn dbg_spawn_traced bin_path
         mem_word_write(argv, 8, 0)
         env = alloc(8)
         mem_word_write(env, 0, 0)
-        syscall(59, bin_path, argv, env, 0, 0, 0)
-        syscall(231, 127, 0, 0, 0, 0, 0)
+        srota_tool_execve(bin_path, argv, env)
+        srota_tool_exit(127)
     if cpid < 0
         return 0 - 1
     st = alloc(16)
     mem_word_write(st, 0, 0)
-    syscall(61, cpid, st, 0, 0, 0, 0)
+    srota_tool_wait4(cpid, st, 0)
     raw_st = mem_word_read(st, 0) & 65535
     free(st)
     // WHY: If execve fails (e.g. missing binary), tracee exits with 127 instead of stopping on SIGTRAP (0x7F).
@@ -706,10 +706,10 @@ fn dbg_interactive_loop pid
     bb = malloc(2)
     while 1
         prm = "(fondi-dbg) "
-        syscall(1, 1, prm, len(prm), 0, 0, 0)
+        srota_tool_write_str(1, prm)
         line = ""
         while 1
-            nr = syscall(0, 0, bb, 1, 0, 0, 0)
+            nr = srota_tool_read(0, bb, 1)
             if nr <= 0
                 free(bb, 2)
                 if exited == 0
@@ -746,7 +746,7 @@ fn dbg_interactive_loop pid
                 else
                     st_s = alloc(16)
                     mem_word_write(st_s, 0, 0)
-                    syscall(61, pid, st_s, 0, 0, 0, 0)
+                    srota_tool_wait4(pid, st_s, 0)
                     raw_s = mem_word_read(st_s, 0) & 65535
                     free(st_s)
                     if (raw_s & 127) != 127
@@ -769,7 +769,7 @@ fn dbg_interactive_loop pid
             dbg_ptrace(PTRACE_CONT, pid, 0, 0)
             st = alloc(16)
             mem_word_write(st, 0, 0)
-            syscall(61, pid, st, 0, 0, 0, 0)
+            srota_tool_wait4(pid, st, 0)
             raw_st = mem_word_read(st, 0) & 65535
             free(st)
             low_st = raw_st & 127
@@ -943,22 +943,22 @@ fn ttd_render_snapshot snap
 fn dbg_spawn_self_traced
     // WHY: Forks a real traced child executing live native instructions when `fondi-dbg ttd`
     // is invoked without an explicit binary path, producing authentic hardware RIP/RSP/RAX frames.
-    cpid = syscall(57, 0, 0, 0, 0, 0, 0)
+    cpid = srota_tool_fork()
     if cpid == 0
         dbg_ptrace(PTRACE_TRACEME, 0, 0, 0)
-        my_pid = syscall(39, 0, 0, 0, 0, 0, 0)
-        syscall(62, my_pid, 5, 0, 0, 0, 0) // SIGTRAP self-stop so parent captures real steps
+        my_pid = srota_tool_getpid()
+        srota_tool_kill(my_pid, 5) // SIGTRAP self-stop so parent captures real steps
         acc = 1
         k = 1
         while k <= 8
             acc = (acc * 3) + k
             k = k + 1
-        syscall(231, 0, 0, 0, 0, 0, 0)
+        srota_tool_exit(0)
     if cpid < 0
         return 0 - 1
     st = alloc(16)
     mem_word_write(st, 0, 0)
-    syscall(61, cpid, st, 0, 0, 0, 0)
+    srota_tool_wait4(cpid, st, 0)
     raw_st = mem_word_read(st, 0) & 65535
     free(st)
     if (raw_st & 127) != 127
@@ -1011,7 +1011,7 @@ fn dbg_run_ttd bin_path max_steps
         if s_rc < 0
             break
         mem_word_write(st, 0, 0)
-        w_rc = syscall(61, cpid, st, 0, 0, 0, 0)
+        w_rc = srota_tool_wait4(cpid, st, 0)
         if w_rc <= 0
             child_alive = 0
             break
@@ -1021,8 +1021,8 @@ fn dbg_run_ttd bin_path max_steps
             break
 
     if child_alive == 1
-        syscall(62, cpid, 9, 0, 0, 0, 0) // SIGKILL traced child to prevent orphan/stopped leak
-        syscall(61, cpid, st, 0, 0, 0, 0)
+        srota_tool_kill(cpid, 9) // SIGKILL traced child to prevent orphan/stopped leak
+        srota_tool_wait4(cpid, st, 0)
     free(regs_buf)
     free(st)
 
@@ -1111,28 +1111,28 @@ fn dbg_basename path
 end
 
 fn dbg_map_file path
-    fd = syscall(2, path, 0, 0, 0, 0, 0)
+    fd = srota_tool_open_ro(path)
     if fd < 0 return [0, 0] end
-    fsize = syscall(8, fd, 0, 2, 0, 0, 0)
+    fsize = srota_tool_lseek(fd, 0, 2)
     if fsize <= 64
-        syscall(3, fd, 0, 0, 0, 0, 0)
+        srota_tool_close(fd)
         return [0, 0]
     end
-    syscall(8, fd, 0, 0, 0, 0, 0)
-    buf = syscall(9, 0, fsize, 3, 34, -1, 0)
+    srota_tool_lseek(fd, 0, 0)
+    buf = srota_tool_mmap(fsize)
     if buf <= 0
-        syscall(3, fd, 0, 0, 0, 0, 0)
+        srota_tool_close(fd)
         return [0, 0]
     end
     got = 0
     while got < fsize
-        nr = syscall(0, fd, buf + got, fsize - got, 0, 0, 0)
+        nr = srota_tool_read(fd, buf + got, fsize - got)
         if nr <= 0 break end
         got = got + nr
     end
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    srota_tool_close(fd)
     if got < 64 or mem_byte_read(buf, 0) != 127 or mem_byte_read(buf, 1) != 69 or mem_byte_read(buf, 2) != 76 or mem_byte_read(buf, 3) != 70
-        syscall(11, buf, fsize, 0, 0, 0, 0)
+        srota_tool_munmap(buf, fsize)
         return [0, 0]
     end
     return [buf, fsize]
@@ -1390,7 +1390,7 @@ fn dbg_cmd_symbols bin_path
     end
     s_info = dbg_elf_find_section(buf, fsize, ".debug_info")
     if s_info[1] <= 0
-        syscall(11, buf, fsize, 0, 0, 0, 0)
+        srota_tool_munmap(buf, fsize)
         say "error: no .debug_info section in " + bin_path + " (compile with -g)"
         return 1
     end
@@ -1404,7 +1404,7 @@ fn dbg_cmd_symbols bin_path
         say "  fn " + fn_e[0] + " : 0x" + qword_to_hex(fn_e[1]) + "..0x" + qword_to_hex(fn_e[2]) + " (line " + str(fn_e[4]) + ")"
         fi = fi + 1
     end
-    syscall(11, buf, fsize, 0, 0, 0, 0)
+    srota_tool_munmap(buf, fsize)
     return 0
 end
 
@@ -1451,7 +1451,7 @@ fn dbg_cmd_addr2line bin_path target_addr
             ri = ri + 1
         end
     end
-    syscall(11, buf, fsize, 0, 0, 0, 0)
+    srota_tool_munmap(buf, fsize)
     if best_addr < 0 or best_line <= 0
         say "?? at ??:0"
         return 1
@@ -1488,7 +1488,7 @@ fn dbg_resolve_file_line bin_path fl_spec
             ri = ri + 1
         end
     end
-    syscall(11, buf, fsize, 0, 0, 0, 0)
+    srota_tool_munmap(buf, fsize)
     return found_addr
 end
 
@@ -1576,10 +1576,10 @@ fn dbg_cmd_kala_rev steps interactive_mode
         bb = malloc(2)
         while 1
             prm = "(kala-rev@" + str(tick) + ") "
-            syscall(1, 1, prm, len(prm), 0, 0, 0)
+            srota_tool_write_str(1, prm)
             cmd_line = ""
             while 1
-                nr = syscall(0, 0, bb, 1, 0, 0, 0)
+                nr = srota_tool_read(0, bb, 1)
                 if nr <= 0 break end
                 ch = mem_byte_read(bb, 0)
                 if ch == 10 or ch == 13 break end
@@ -1921,7 +1921,7 @@ fn dbg_cmd_bt bin_path target_pc
     say "================================================================="
     if len(funcs) == 0
         say "  (no DWARF subprograms in .debug_info)"
-        syscall(11, buf, fsize, 0, 0, 0, 0)
+        srota_tool_munmap(buf, fsize)
         return 0
     end
 
@@ -1962,7 +1962,7 @@ fn dbg_cmd_bt bin_path target_pc
             fi = fi + 1
         end
     end
-    syscall(11, buf, fsize, 0, 0, 0, 0)
+    srota_tool_munmap(buf, fsize)
     return 0
 end
 
@@ -1982,7 +1982,7 @@ fn dbg_live_bt pid bin_path
     exe_path = bin_path
     if len(exe_path) == 0
         pbuf = alloc(512)
-        rl = syscall(89, "/proc/" + str(pid) + "/exe", pbuf, 511, 0, 0, 0)
+        rl = srota_tool_readlink("/proc/" + str(pid) + "/exe", pbuf, 511)
         if rl > 0
             mem_byte_write(pbuf, rl, 0)
             k = 0
@@ -2037,7 +2037,7 @@ fn dbg_live_bt pid bin_path
         cur_rip = ret_rip
         depth = depth + 1
     end
-    if buf != 0 syscall(11, buf, fsize, 0, 0, 0, 0) end
+    if buf != 0 srota_tool_munmap(buf, fsize) end
     return 0
 end
 
@@ -2137,7 +2137,7 @@ fn main
             dbg_get_regs(cpid)
             dbg_interactive_loop(cpid)
             return 0
-        syscall(231, 1, 0, 0, 0, 0, 0)
+        srota_tool_exit(1)
         return 1
 
     if cmd == "attach"

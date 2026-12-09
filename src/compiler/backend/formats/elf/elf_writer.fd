@@ -860,16 +860,21 @@ import "src/compiler/backend/formats/elf/relocation.fd"
   return res
 @end
 
-@fn elf_write_executable(x86_result, output_path)
+struct ElfLegacyBridgeResult
+  elb_text_bytes: list
+  elb_rodata_bytes: list
+end
+
+@fn elf_write_executable(x86_result: ElfLegacyBridgeResult, output_path: str)
   // WHY: Compatibility bridge for legacy compiler drivers
   text_src = []
   rodata_src = []
   if x86_result != 0
-    if x86_result.text_bytes != 0
-      text_src = x86_result.text_bytes
+    if x86_result.elb_text_bytes != 0
+      text_src = x86_result.elb_text_bytes
     end
-    if x86_result.rodata_bytes != 0
-      rodata_src = x86_result.rodata_bytes
+    if x86_result.elb_rodata_bytes != 0
+      rodata_src = x86_result.elb_rodata_bytes
     end
   end
   return elf_emit_executable(text_src, rodata_src, list(), 0, output_path)

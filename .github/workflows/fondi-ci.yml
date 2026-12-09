@@ -161,8 +161,10 @@ jobs:
           ./bin/fondic tests/cross_multi/main.fd -O2 -o /tmp/ci_linux_cross_multi
           /tmp/ci_linux_cross_multi | grep -q "CROSS_MULTI_OK"
           ./bin/fondic tests/cross_multi/main.fd -O2 --target windows --verify -o /tmp/cross_artifacts/fondi_win_cross_multi.exe
+          ./bin/fondic examples/02_zones_and_tables.fd -O2 --target windows --verify -o /tmp/cross_artifacts/fondi_win_ex02.exe
           ./bin/fondic tests/cross_multi/main.fd -O2 --target macos-arm64 --verify -o /tmp/cross_artifacts/fondi_mac_cross_multi.macho
           ./bin/fondic tests/cross_multi/main.fd -O2 --target arm64 -o /tmp/cross_artifacts/fondi_arm64_cross_multi
+          ./bin/fondic examples/02_zones_and_tables.fd -O2 --target arm64 -o /tmp/cross_artifacts/fondi_arm64_ex02
           rm -f /tmp/win_smoke.fd /tmp/win_parity.fd /tmp/ci_linux_cross_multi
 
       - name: Upload Cross-Compiled Windows, macOS & ARM64 Artifacts
@@ -191,8 +193,13 @@ jobs:
           ./artifacts/fondi_win_smoke.exe
           ./artifacts/fondi_win_parity.exe
           ./artifacts/fondi_win_cross_multi.exe
+          ./artifacts/fondi_win_ex02.exe
           ./artifacts/fondic.exe tests\cross_multi\main.fd --target windows -o win_cross_multi.exe
           ./win_cross_multi.exe
+          ./artifacts/fondic.exe examples\01_hello_bilingual.fd --target windows -o win_ex01.exe
+          ./win_ex01.exe
+          ./artifacts/fondic.exe examples\02_zones_and_tables.fd --target windows -o win_ex02.exe
+          ./win_ex02.exe
           ./artifacts/fondi.exe --version
           ./artifacts/fondic.exe --version
           ./artifacts/fondi-pkg.exe --version
@@ -202,7 +209,7 @@ jobs:
           @('@bss G_BIG_WIN_BSS 16384', 'fn silicon_win_bss() -> i64 uses [Silicon]', '    mem_word_write(G_BIG_WIN_BSS, 16000, 123456)', '    return mem_word_read(G_BIG_WIN_BSS, 16000)', 'end', 'fn main() -> i64 uses [Io, Silicon]', '    v = silicon_win_bss()', '    if v != 123456 return 1 end', '    say "CI: Win64 >4KB RW reloc & .pdata OK"', '    return 0', 'end') | Set-Content -Path win_bss.fd
           ./artifacts/fondic.exe win_bss.fd --target windows -o win_bss.exe
           ./win_bss.exe
-          Remove-Item -Force -ErrorAction SilentlyContinue ci_win_tmp.txt, win_self.fd, win_self.exe, win_bss.fd, win_bss.exe, win_cross_multi.exe
+          Remove-Item -Force -ErrorAction SilentlyContinue ci_win_tmp.txt, win_self.fd, win_self.exe, win_bss.fd, win_bss.exe, win_cross_multi.exe, win_ex01.exe, win_ex02.exe
 
   macos-macho-verify:
     name: "macOS Mach-O Load Command & Live Apple Silicon Execution (macos-latest)"
@@ -249,11 +256,12 @@ jobs:
 
       - name: Execute Native ARM64 ELF64 Binary on Hardware
         run: |
-          chmod +x artifacts/fondi_arm64_smoke artifacts/fondi_arm64_parity artifacts/fondi_arm64_cross_multi
+          chmod +x artifacts/fondi_arm64_smoke artifacts/fondi_arm64_parity artifacts/fondi_arm64_cross_multi artifacts/fondi_arm64_ex02
           file artifacts/fondi_arm64_smoke
           ./artifacts/fondi_arm64_smoke
           ./artifacts/fondi_arm64_parity
           ./artifacts/fondi_arm64_cross_multi
+          ./artifacts/fondi_arm64_ex02
 
   zero-dependency-audit:
     name: "Zero-Dependency Audit"

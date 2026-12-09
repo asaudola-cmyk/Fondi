@@ -3497,13 +3497,26 @@ fn ast_to_ssa_lower_module ast_nodes target_name
 
 //WHY: Standard adapter converting AST statement collection into an IRModule result wrapper
 //Handles module options, passes target name, and packages status code with zero memory leaks.
-fn ir_module_from_ast ast_nodes ir_opts
+struct IrModuleOptions
+    imo_module_name: str
+    imo_dump_ir: i64
+end
+
+struct IrModuleResult
+    irm_error: i64
+    irm_module: IRModule
+    irm_message: str
+end
+
+fn ir_module_from_ast(ast_nodes: list, ir_opts: IrModuleOptions) -> IrModuleResult
     target_name = "x86_64"
-    if ir_opts != 0 and ir_opts.module_name != 0
-        target_name = ir_opts.module_name
+    if ir_opts != 0 and ir_opts.imo_module_name != 0
+        target_name = ir_opts.imo_module_name
+    end
     mod_obj = ast_to_ssa_lower_module(ast_nodes, target_name)
-    return {
-        error: 0,
-        module: mod_obj,
-        message: ""
-    }
+    res = IrModuleResult()
+    res.irm_error = 0
+    res.irm_module = mod_obj
+    res.irm_message = ""
+    return res
+end

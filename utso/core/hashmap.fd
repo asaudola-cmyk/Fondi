@@ -185,6 +185,23 @@ struct StrDict
     sd_cap
     sd_count
     sd_mask
+    sd_ctrl
+end
+
+fn _dict_fill_empty_ctrl ctrl cap
+    i = 0
+    while i < cap
+        mem_byte_write(ctrl, i, 128)
+        i = i + 1
+    end
+    return 0
+end
+
+fn dict_is_swiss_accelerated m: StrDict
+    if m != 0 and m.sd_ctrl > 0
+        return 1
+    end
+    return 0
 end
 
 fn str_hash64 s
@@ -235,7 +252,9 @@ fn dict_new init_cap
     end
     tbl = alloc(cap * 32)
     mem_fill(tbl, 0, cap * 32)
-    return StrDict(tbl, cap, 0, cap - 1)
+    ctrl = alloc(cap)
+    _dict_fill_empty_ctrl(ctrl, cap)
+    return StrDict(tbl, cap, 0, cap - 1, ctrl)
 end
 
 fn strmap_new init_cap
@@ -246,11 +265,12 @@ fn অভিধান_তৈরি init_cap
     return dict_new(init_cap)
 end
 
-fn _dict_insert_raw tbl cap mask key val h
+fn _dict_insert_raw tbl ctrl cap mask key val h
     slot = h & mask
     cur_k = key
     cur_v = val
     cur_h = h
+    cur_h2 = (h >> 24) & 127
     cur_d = 0
     steps = 0
     while steps < cap
@@ -261,24 +281,32 @@ fn _dict_insert_raw tbl cap mask key val h
             mem_word_write(tbl, off + 8, cur_v)
             mem_word_write(tbl, off + 16, cur_h)
             mem_word_write(tbl, off + 24, cur_d + 1)
+            mem_byte_write(ctrl, slot, cur_h2)
             return 1
         end
-        ek = mem_word_read(tbl, off)
-        eh = mem_word_read(tbl, off + 16)
-        if eh == cur_h and _sd_str_eq(ek, cur_k) == 1
-            mem_word_write(tbl, off + 8, cur_v)
-            return 0
+        if (mem_byte_read(ctrl, slot) & 255) == cur_h2
+            ek = mem_word_read(tbl, off)
+            eh = mem_word_read(tbl, off + 16)
+            if eh == cur_h and _sd_str_eq(ek, cur_k) == 1
+                mem_word_write(tbl, off + 8, cur_v)
+                return 0
+            end
         end
         ed = st - 1
         if cur_d > ed
+            ek = mem_word_read(tbl, off)
+            eh = mem_word_read(tbl, off + 16)
+            eh2 = mem_byte_read(ctrl, slot) & 127
             ev = mem_word_read(tbl, off + 8)
             mem_word_write(tbl, off, cur_k)
             mem_word_write(tbl, off + 8, cur_v)
             mem_word_write(tbl, off + 16, cur_h)
             mem_word_write(tbl, off + 24, cur_d + 1)
+            mem_byte_write(ctrl, slot, cur_h2)
             cur_k = ek
             cur_v = ev
             cur_h = eh
+            cur_h2 = eh2
             cur_d = ed
         end
         cur_d = cur_d + 1
@@ -290,6 +318,7 @@ end
 
 fn _dict_grow m: StrDict
     old_tbl = m.sd_table
+    old_ctrl = m.sd_ctrl
     old_cap = m.sd_cap
     new_cap = old_cap * 2
     if new_cap < 16
@@ -298,6 +327,8 @@ fn _dict_grow m: StrDict
     new_mask = new_cap - 1
     new_tbl = alloc(new_cap * 32)
     mem_fill(new_tbl, 0, new_cap * 32)
+    new_ctrl = alloc(new_cap)
+    _dict_fill_empty_ctrl(new_ctrl, new_cap)
     i = 0
     while i < old_cap
         off = i * 32
@@ -306,15 +337,19 @@ fn _dict_grow m: StrDict
             k = mem_word_read(old_tbl, off)
             v = mem_word_read(old_tbl, off + 8)
             h = mem_word_read(old_tbl, off + 16)
-            _dict_insert_raw(new_tbl, new_cap, new_mask, k, v, h)
+            _dict_insert_raw(new_tbl, new_ctrl, new_cap, new_mask, k, v, h)
         end
         i = i + 1
     end
     m.sd_table = new_tbl
+    m.sd_ctrl = new_ctrl
     m.sd_cap = new_cap
     m.sd_mask = new_mask
     if old_tbl > 0
         free(old_tbl)
+    end
+    if old_ctrl > 0
+        free(old_ctrl)
     end
     return 1
 end
@@ -327,7 +362,7 @@ fn dict_set m: StrDict key val
         _dict_grow(m)
     end
     h = str_hash64(key)
-    added = _dict_insert_raw(m.sd_table, m.sd_cap, m.sd_mask, key, val, h)
+    added = _dict_insert_raw(m.sd_table, m.sd_ctrl, m.sd_cap, m.sd_mask, key, val, h)
     if added == 1
         m.sd_count = m.sd_count + 1
     end
@@ -343,28 +378,33 @@ fn অভিধান_সেট m: StrDict key val
 end
 
 fn dict_has m: StrDict key
-    if m == 0 or m.sd_table == 0 or m.sd_count == 0
+    if m == 0 or m.sd_table == 0 or m.sd_ctrl == 0 or m.sd_count == 0
         return 0
     end
     tbl = m.sd_table
+    ctrl = m.sd_ctrl
     cap = m.sd_cap
     mask = m.sd_mask
     h = str_hash64(key)
+    h2 = (h >> 24) & 127
     slot = h & mask
     dist = 0
     steps = 0
     while steps < cap
+        cbyte = mem_byte_read(ctrl, slot) & 255
+        if cbyte == 128
+            return 0
+        end
         off = slot * 32
+        if cbyte == h2
+            eh = mem_word_read(tbl, off + 16)
+            if eh == h and _sd_str_eq(mem_word_read(tbl, off), key) == 1
+                return 1
+            end
+        end
         st = mem_word_read(tbl, off + 24)
-        if st == 0
+        if st == 0 or dist > (st - 1)
             return 0
-        end
-        if dist > (st - 1)
-            return 0
-        end
-        eh = mem_word_read(tbl, off + 16)
-        if eh == h and _sd_str_eq(mem_word_read(tbl, off), key) == 1
-            return 1
         end
         dist = dist + 1
         slot = (slot + 1) & mask
@@ -382,28 +422,33 @@ fn অভিধান_আছে m: StrDict key
 end
 
 fn dict_get_or m: StrDict key default_val
-    if m == 0 or m.sd_table == 0 or m.sd_count == 0
+    if m == 0 or m.sd_table == 0 or m.sd_ctrl == 0 or m.sd_count == 0
         return default_val
     end
     tbl = m.sd_table
+    ctrl = m.sd_ctrl
     cap = m.sd_cap
     mask = m.sd_mask
     h = str_hash64(key)
+    h2 = (h >> 24) & 127
     slot = h & mask
     dist = 0
     steps = 0
     while steps < cap
+        cbyte = mem_byte_read(ctrl, slot) & 255
+        if cbyte == 128
+            return default_val
+        end
         off = slot * 32
+        if cbyte == h2
+            eh = mem_word_read(tbl, off + 16)
+            if eh == h and _sd_str_eq(mem_word_read(tbl, off), key) == 1
+                return mem_word_read(tbl, off + 8)
+            end
+        end
         st = mem_word_read(tbl, off + 24)
-        if st == 0
+        if st == 0 or dist > (st - 1)
             return default_val
-        end
-        if dist > (st - 1)
-            return default_val
-        end
-        eh = mem_word_read(tbl, off + 16)
-        if eh == h and _sd_str_eq(mem_word_read(tbl, off), key) == 1
-            return mem_word_read(tbl, off + 8)
         end
         dist = dist + 1
         slot = (slot + 1) & mask
@@ -427,26 +472,32 @@ end
 fn dict_delete m: StrDict key
     // WHY: Robin-Hood backward-shift deletion removes keys in O(1) average time
     // with zero tombstones, keeping probe lengths bounded forever under heavy churn.
-    if m == 0 or m.sd_table == 0 or m.sd_count == 0
+    if m == 0 or m.sd_table == 0 or m.sd_ctrl == 0 or m.sd_count == 0
         return 0
     end
     tbl = m.sd_table
+    ctrl = m.sd_ctrl
     cap = m.sd_cap
     mask = m.sd_mask
     h = str_hash64(key)
+    h2 = (h >> 24) & 127
     slot = h & mask
     dist = 0
     steps = 0
     found = 0 - 1
     while steps < cap
+        cbyte = mem_byte_read(ctrl, slot) & 255
+        if cbyte == 128
+            return 0
+        end
         off = slot * 32
+        if cbyte == h2 and mem_word_read(tbl, off + 16) == h and _sd_str_eq(mem_word_read(tbl, off), key) == 1
+            found = slot
+            break
+        end
         st = mem_word_read(tbl, off + 24)
         if st == 0 or dist > (st - 1)
             return 0
-        end
-        if mem_word_read(tbl, off + 16) == h and _sd_str_eq(mem_word_read(tbl, off), key) == 1
-            found = slot
-            break
         end
         dist = dist + 1
         slot = (slot + 1) & mask
@@ -467,6 +518,7 @@ fn dict_delete m: StrDict key
             mem_word_write(tbl, c_off + 8, 0)
             mem_word_write(tbl, c_off + 16, 0)
             mem_word_write(tbl, c_off + 24, 0)
+            mem_byte_write(ctrl, cur, 128)
             break
         end
         c_off = cur * 32
@@ -474,6 +526,7 @@ fn dict_delete m: StrDict key
         mem_word_write(tbl, c_off + 8, mem_word_read(tbl, n_off + 8))
         mem_word_write(tbl, c_off + 16, mem_word_read(tbl, n_off + 16))
         mem_word_write(tbl, c_off + 24, n_st - 1)
+        mem_byte_write(ctrl, cur, mem_byte_read(ctrl, nxt))
         cur = nxt
     end
     m.sd_count = m.sd_count - 1
@@ -536,6 +589,9 @@ fn dict_clear m: StrDict
         return 0
     end
     mem_fill(m.sd_table, 0, m.sd_cap * 32)
+    if m.sd_ctrl > 0
+        _dict_fill_empty_ctrl(m.sd_ctrl, m.sd_cap)
+    end
     m.sd_count = 0
     return 1
 end
@@ -547,6 +603,10 @@ fn dict_free m: StrDict
     if m.sd_table > 0
         free(m.sd_table)
         m.sd_table = 0
+    end
+    if m.sd_ctrl > 0
+        free(m.sd_ctrl)
+        m.sd_ctrl = 0
     end
     m.sd_cap = 0
     m.sd_count = 0

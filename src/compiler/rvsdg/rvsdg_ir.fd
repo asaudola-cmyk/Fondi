@@ -1355,15 +1355,86 @@ fn rvsdg_cmc_ct_barrier_verify fn_obj
     return 1
 end
 
+fn rvsdg_cmc_delta_algebra_fold fn_obj
+    // Pass 6 (Z-Module Delta Algebraic Fold): Folds additive/multiplicative Z-set delta
+    // identities (`x + 0 -> x`, `0 + x -> x`, `x - 0 -> x`, `x * 1 -> x`, `1 * x -> x`,
+    // `x - x -> 0`, `x * 0 -> 0`, and zero-delta equi-join `cmc_delta_join_eval(prev,0,0,_,_) -> prev`).
+    if fn_obj == 0 return 0 end
+    hits = 0
+    bi = 0
+    while bi < len(fn_obj.blocks)
+        bb = get(fn_obj.blocks, bi)
+        ii = 0
+        while ii < len(bb.instructions)
+            inst = get(bb.instructions, ii)
+            if inst != 0 and inst.is_dead == 0 and inst.result != 0 and inst.result.vtype != "f64_float"
+                op = inst.op
+                if len(inst.operands) == 2 and (op == OP_ADD or op == OP_SUB or op == OP_MUL)
+                    a = get(inst.operands, 0)
+                    b = get(inst.operands, 1)
+                    if a != 0 and b != 0 and a.vtype != "f64_float" and b.vtype != "f64_float"
+                        repl = 0
+                        if op == OP_ADD
+                            if rvsdg_cmc_is_int_const(b) == 1 and b.const_val == 0
+                                repl = a
+                            elif rvsdg_cmc_is_int_const(a) == 1 and a.const_val == 0
+                                repl = b
+                            end
+                        elif op == OP_SUB
+                            if rvsdg_cmc_is_int_const(b) == 1 and b.const_val == 0
+                                repl = a
+                            elif a == b and (inst.result.vtype == "" or inst.result.vtype == "i64_int")
+                                repl = ssa_value_new_const(0, "i64_int")
+                            end
+                        elif op == OP_MUL
+                            if rvsdg_cmc_is_int_const(b) == 1 and b.const_val == 1
+                                repl = a
+                            elif rvsdg_cmc_is_int_const(a) == 1 and a.const_val == 1
+                                repl = b
+                            elif ((rvsdg_cmc_is_int_const(b) == 1 and b.const_val == 0) or (rvsdg_cmc_is_int_const(a) == 1 and a.const_val == 0)) and (inst.result.vtype == "" or inst.result.vtype == "i64_int")
+                                repl = ssa_value_new_const(0, "i64_int")
+                            end
+                        end
+                        if repl != 0 and repl != inst.result
+                            if repl.val_kind == VAL_KIND_CONST or repl.vtype == inst.result.vtype or repl.vtype == "" or inst.result.vtype == ""
+                                ssa_value_replace_all_uses_with(inst.result, repl)
+                                ssa_instr_remove_from_operands_use_lists(inst)
+                                inst.is_dead = 1
+                                hits = hits + 1
+                            end
+                        end
+                    end
+                elif op == OP_CALL and inst.extra_str == "cmc_delta_join_eval" and len(inst.operands) == 5
+                    prev_v = get(inst.operands, 0)
+                    da_v = get(inst.operands, 1)
+                    db_v = get(inst.operands, 2)
+                    if prev_v != 0 and da_v != 0 and db_v != 0 and rvsdg_cmc_is_int_const(da_v) == 1 and da_v.const_val == 0 and rvsdg_cmc_is_int_const(db_v) == 1 and db_v.const_val == 0
+                        if prev_v != inst.result and (prev_v.val_kind == VAL_KIND_CONST or prev_v.vtype == inst.result.vtype or prev_v.vtype == "" or inst.result.vtype == "")
+                            ssa_value_replace_all_uses_with(inst.result, prev_v)
+                            ssa_instr_remove_from_operands_use_lists(inst)
+                            inst.is_dead = 1
+                            hits = hits + 1
+                        end
+                    end
+                end
+            end
+            ii = ii + 1
+        end
+        bi = bi + 1
+    end
+    return hits
+end
+
 fn rvsdg_cmc_run_all_passes fn_obj target_arch
-    // WHY: Executes all 5 Wave 12 RVSDG-CMC passes in fixed canonical order.
+    // WHY: Executes all 6 Wave 12-14 RVSDG-CMC passes in fixed canonical order.
     if fn_obj == 0 return 0 end
     h1 = rvsdg_cmc_region_escape_elide(fn_obj)
     h2 = rvsdg_cmc_reversible_fusion(fn_obj)
     h3 = rvsdg_cmc_lattice_monotone_dce(fn_obj)
     h4 = rvsdg_cmc_entropy_bitwidth_narrow(fn_obj)
+    h5 = rvsdg_cmc_delta_algebra_fold(fn_obj)
     _ct_ok = rvsdg_cmc_ct_barrier_verify(fn_obj)
-    total = h1 + h2 + h3 + h4
+    total = h1 + h2 + h3 + h4 + h5
     if total > 0
         rvsdg_cmc_compact_dead(fn_obj)
     end

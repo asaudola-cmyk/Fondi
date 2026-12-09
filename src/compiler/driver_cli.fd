@@ -478,6 +478,7 @@ fn main
     no_gc_mode = 0
     legacy_gc_mode = 0
     fuzz_cov_mode = 0
+    verbose_mode = 0
     base_vaddr_val = 1073741824
     entry_sym_val = ""
     cache_dir_val = ""
@@ -612,6 +613,8 @@ fn main
             legacy_gc_mode = 1
         elif arg == "--fuzz-cov"
             fuzz_cov_mode = 1
+        elif arg == "--verbose"
+            verbose_mode = 1
         elif arg == "--sim-seed"
             i = i + 1
             if i < argc
@@ -704,6 +707,9 @@ fn main
     end
     if legacy_gc_mode != 0
         mode_flags = mode_flags + 32768
+    end
+    if verbose_mode != 0
+        mode_flags = mode_flags + 65536
     end
     compiler_driver_set_base_vaddr(base_vaddr_val)
     compiler_driver_set_entry_sym(entry_sym_val)

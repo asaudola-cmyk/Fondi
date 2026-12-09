@@ -1,13 +1,12 @@
-#![loose]
 //==============================================================================
 // FONDI EXAMPLE: JSON PARSER & SERIALIZER (examples/json_parser.fd)
-// 100% Pure Fondi First 1.0.0
-//Uses utso/core/json.fd
+// 100% Pure Fondi 0.0.01
+// Uses utso/core/json.fd
 //==============================================================================
 
 import "utso/core/json"
 
-fn main
+fn main() -> i64 uses [Io]
     say "=== Fondi JSON Parser & Serializer ==="
     say ""
     
@@ -40,5 +39,4 @@ fn main
     say ""
     say "JSON parsing and serialization verified."
     return 0
-
-main()
+end

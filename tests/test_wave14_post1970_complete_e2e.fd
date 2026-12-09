@@ -1,0 +1,151 @@
+//============================================================================
+// Fondi 0.0.01 Test Suite (Test 231): Wave 14 Post-1970 Architecture Complete E2E
+// Verifies all 6 Wave 14 architectural closures in STRICT Zero-Ambient mode:
+//   1. Live Kernel UDP Loopback QUIC RFC 9000/9001 AEAD Exchange (`utso/net/quic`)
+//   2. Canonical Swiss-Table H2 Fingerprint `StrDict` (`utso/core/hashmap`)
+//   3. Relational `@delta` Z-set Equi-Join (`DeltaRelJoinState` + retractions + batch)
+//   4. Tensor/Vector `@grad` Reverse-Mode VJP (`grad_*` over `list`)
+//   5. Shannon Auto-Packed SWAR + Vertical BitWeaving (`table` helpers)
+//   6. Eka-Srota 32-Op Tool ABI Wrappers (`srota_tool_getpid`)
+// File: tests/test_wave14_post1970_complete_e2e.fd
+//============================================================================
+
+import "utso/core/hashmap"
+import "utso/net/quic"
+
+type W14Score = i64 where 0 <= self and self <= 100
+table W14Scores {
+    sc: W14Score
+}
+
+@grad fn w14_vec_dot(x: list, w: list) -> f64
+    acc = 0.0
+    for i in 0..len(x)
+        acc = acc + (f64_from_bits(get(x, i)) * f64_from_bits(get(w, i)))
+    end
+    return acc
+end
+
+@grad fn w14_vec_l2(pred: list, target: list) -> f64
+    acc = 0.0
+    for i in 0..len(pred)
+        d = f64_from_bits(get(pred, i)) - f64_from_bits(get(target, i))
+        acc = acc + (d * d)
+    end
+    return acc
+end
+
+fn w14_assert(cond: i64, msg: str) -> i64 uses [Io]
+    if cond == 0
+        say "FAIL [Wave 14]: " + msg
+        exit(1)
+    end
+    return 1
+end
+
+fn w14_test_quic_udp() -> i64 uses [Io, Net]
+    say "  -> [1/5] Live UDP Loopback QUIC AEAD & Header-Protected Packet Exchange..."
+    payload = "fondi-wave14-quic-loopback-9001"
+    echoed = quic_udp_loopback_exchange(19447, payload)
+    w14_assert(echoed == payload, "quic_udp_loopback_exchange payload mismatch")
+    return 1
+end
+
+fn w14_test_swiss_strdict() -> i64 uses [Io]
+    say "  -> [2/5] Canonical Swiss-Table H2 StrDict Insert/Resize/Delete..."
+    d = dict_new(8)
+    w14_assert(dict_is_swiss_accelerated(d) == 1, "StrDict must be Swiss-H2 accelerated")
+    i = 0
+    while i < 40
+        k = "k_" + str(i)
+        dict_set(d, k, i * 17 + 3)
+        i = i + 1
+    end
+    w14_assert(dict_len(d) == 40, "StrDict len == 40 after resize")
+    w14_assert(dict_is_swiss_accelerated(d) == 1, "StrDict must stay Swiss-H2 accelerated after grow")
+    j = 0
+    while j < 40
+        k = "k_" + str(j)
+        w14_assert(dict_get_or(d, k, -1) == (j * 17 + 3), "StrDict lookup mismatch after grow")
+        j = j + 1
+    end
+    m = 0
+    while m < 10
+        dict_delete(d, "k_" + str(m))
+        m = m + 1
+    end
+    w14_assert(dict_len(d) == 30, "StrDict len == 30 after deletes")
+    w14_assert(dict_get_or(d, "k_5", -999) == -999, "deleted key must return sentinel")
+    w14_assert(dict_get_or(d, "k_25", -1) == (25 * 17 + 3), "surviving key lookup after backward-shift delete")
+    dict_free(d)
+    return 1
+end
+
+fn w14_test_relational_delta_join() -> i64 uses [Io]
+    say "  -> [3/5] Relational @delta Z-set Equi-Join (+1 inserts, -1 retractions, Leibniz batch)..."
+    dj = delta_rel_join_new()
+    delta_rel_join_apply_a(dj, "acct", 10, 1)
+    delta_rel_join_apply_a(dj, "acct", 5, 1)
+    delta_rel_join_apply_b(dj, "acct", 4, 1)
+    w14_assert(delta_rel_join_sum(dj) == 60, "initial A*B join sum == 60")
+    w14_assert(delta_rel_join_count(dj) == 2, "initial join multiplicity == 2")
+
+    // Simultaneous Leibniz Δ(A ⋈ B) = (ΔA ⋈ B) + (A ⋈ ΔB) + (ΔA ⋈ ΔB) = 8 + 45 + 6 = 59
+    d_batch = delta_rel_join_batch(dj, "acct", 2, 1, 3, 1)
+    w14_assert(d_batch == 59, "Leibniz simultaneous join batch delta == 59")
+    w14_assert(delta_rel_join_sum(dj) == 119, "post-batch join sum == 119")
+    w14_assert(delta_rel_join_count(dj) == 6, "post-batch join multiplicity == 6")
+
+    // Exact retraction (-1 weight) on key "acct": A drops by 5, B=7 => delta = -35 => 84
+    delta_rel_join_apply_a(dj, "acct", 5, -1)
+    w14_assert(delta_rel_join_sum(dj) == 84, "post-retraction join sum == 84")
+    w14_assert(delta_rel_join_count(dj) == 4, "post-retraction join multiplicity == 4")
+    return 1
+end
+
+fn w14_test_vector_grad() -> i64 uses [Io]
+    say "  -> [4/5] Tensor/Vector @grad VJP (Dot Product & L2 Loss)..."
+    g_dot = grad_w14_vec_dot([1.0, 2.0, 3.0], [4.0, 5.0, 6.0])
+    gx = get(g_dot, 0)
+    gw = get(g_dot, 1)
+    w14_assert(f64_from_bits(get(gx, 0)) > 3.99 and f64_from_bits(get(gx, 0)) < 4.01, "dot grad x[0] == 4.0")
+    w14_assert(f64_from_bits(get(gx, 2)) > 5.99 and f64_from_bits(get(gx, 2)) < 6.01, "dot grad x[2] == 6.0")
+    w14_assert(f64_from_bits(get(gw, 1)) > 1.99 and f64_from_bits(get(gw, 1)) < 2.01, "dot grad w[1] == 2.0")
+
+    g_l2 = grad_w14_vec_l2([3.0, 1.0], [1.0, 4.0])
+    gp = get(g_l2, 0)
+    gt = get(g_l2, 1)
+    w14_assert(f64_from_bits(get(gp, 0)) > 3.99 and f64_from_bits(get(gp, 0)) < 4.01, "L2 grad pred[0] == 4.0")
+    w14_assert(f64_from_bits(get(gp, 1)) > -6.01 and f64_from_bits(get(gp, 1)) < -5.99, "L2 grad pred[1] == -6.0")
+    w14_assert(f64_from_bits(get(gt, 0)) > -4.01 and f64_from_bits(get(gt, 0)) < -3.99, "L2 grad target[0] == -4.0")
+    return 1
+end
+
+fn w14_test_swar_bitweave_and_srota() -> i64 uses [Io, Silicon]
+    say "  -> [5/5] Shannon Auto-Packed SWAR + Vertical BitWeaving + Srota Tool ABI..."
+    tbl = W14Scores()
+    W14Scores_push(tbl, 10)
+    W14Scores_push(tbl, 25)
+    W14Scores_push(tbl, 50)
+    W14Scores_push(tbl, 75)
+    W14Scores_push(tbl, 90)
+    W14Scores_push(tbl, 100)
+    W14Scores_push(tbl, 5)
+    W14Scores_push(tbl, 60)
+    w14_assert(W14Scores_sum_swar_sc(tbl) == 415, "Shannon SWAR packed sum == 415")
+    w14_assert(W14Scores_count_ge_bitweave_sc(tbl, 50) == 5, "Vertical BitWeaving count >= 50 == 5")
+    w14_assert(W14Scores_count_ge_bitweave_sc(tbl, 90) == 2, "Vertical BitWeaving count >= 90 == 2")
+    w14_assert(srota_tool_getpid() > 0, "Srota srota_tool_getpid() must be positive")
+    return 1
+end
+
+fn main() -> i64 uses [Io, Net, Silicon]
+    say "=== Wave 14 Post-1970 Complete Architecture E2E Suite ==="
+    w14_test_quic_udp()
+    w14_test_swiss_strdict()
+    w14_test_relational_delta_join()
+    w14_test_vector_grad()
+    w14_test_swar_bitweave_and_srota()
+    say "PASS: test_wave14_post1970_complete_e2e (All Wave 14 Gates Verified 100%!)"
+    return 0
+end

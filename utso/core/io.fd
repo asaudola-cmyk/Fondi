@@ -22,6 +22,7 @@ O_TRUNC  = 512
 //── ১. স্ট্যান্ডার্ড আউটপুট ও এরর স্ট্রিমিং (Standard Stream Printing) ─────────
 //WHY: কনসোল ও স্ট্যান্ডার্ড আউটপুটে স্ট্রিং প্রিন্ট করা।
 include "utso/core/memory.fd"
+include "src/srota/srota_abi.fd"
 
 fn write_out msg
     say msg
@@ -36,7 +37,7 @@ fn print_raw msg
     // WHY: Direct Linux SYS_write (syscall 1) to STDOUT (fd 1) without appending newline.
     // 0% libc stdio dependency.
     if msg == "" return 0
-    return syscall(1, 1, msg, len(msg), 0, 0, 0)
+    return srota_tool_write_str(1, msg)
 
 fn প্রিন্ট_র msg
     return print_raw(msg)
@@ -86,7 +87,7 @@ end
 
 fn buf_reader_fill r
     if r == 0 or r.br_eof == 1 return 0 end
-    n = syscall(0, r.br_fd, r.br_buf, r.br_cap, 0, 0, 0)
+    n = srota_tool_read(r.br_fd, r.br_buf, r.br_cap)
     if n <= 0
         r.br_pos = 0
         r.br_len = 0
@@ -171,7 +172,7 @@ fn buf_writer_flush w
     if w == 0 or w.bw_len <= 0 return 0 end
     written = 0
     while written < w.bw_len
-        n = syscall(1, w.bw_fd, w.bw_buf + written, w.bw_len - written, 0, 0, 0)
+        n = srota_tool_write(w.bw_fd, w.bw_buf + written, w.bw_len - written)
         if n == 0 - 4 continue end
         if n <= 0 break end
         written = written + n
@@ -186,7 +187,7 @@ fn buf_writer_write w data
     if n == 0 return 0 end
     if n >= w.bw_cap
         buf_writer_flush(w)
-        return syscall(1, w.bw_fd, data, n, 0, 0, 0)
+        return srota_tool_write(w.bw_fd, data, n)
     end
     if w.bw_len + n > w.bw_cap
         buf_writer_flush(w)
@@ -230,46 +231,46 @@ fn রিড_লাইন prompt
 //── ২. লিনাক্স কার্নেল ফাইল অপারেশন (Direct Linux AMD64 Kernel Syscalls) ────────
 //WHY: SYS_open (2), SYS_close (3), SYS_read (0), SYS_write (1), SYS_lseek (8) সরাসরি আহ্বান।
 fn file_open path flags
-    return syscall(2, path, flags, 420, 0, 0, 0)
+    return srota_tool_open_flags(path, flags, 420)
 
 fn ফাইল_খোলো path
-    return syscall(2, path, 0, 0, 0, 0, 0)
+    return srota_tool_open_ro(path)
 
 fn ফাইল_তৈরি path
-    return syscall(2, path, 577, 420, 0, 0, 0)
+    return srota_tool_open_trunc(path, 420)
 
 fn ফাইল_খোলো_যুক্ত path
-    return syscall(2, path, 1089, 420, 0, 0, 0)
+    return srota_tool_open_flags(path, 1089, 420)
 
 fn file_close fd
-    return syscall(3, fd, 0, 0, 0, 0, 0)
+    return srota_tool_close(fd)
 
 fn ফাইল_বন্ধ fd
-    return syscall(3, fd, 0, 0, 0, 0, 0)
+    return srota_tool_close(fd)
 
 fn file_read_fd fd buffer size
-    return syscall(0, fd, buffer, size, 0, 0, 0)
+    return srota_tool_read(fd, buffer, size)
 
 fn ফাইল_পড়ো fd buffer size
-    return syscall(0, fd, buffer, size, 0, 0, 0)
+    return srota_tool_read(fd, buffer, size)
 
 fn file_write_fd fd data size
-    return syscall(1, fd, data, size, 0, 0, 0)
+    return srota_tool_write(fd, data, size)
 
 fn ফাইল_লেখো fd data size
-    return syscall(1, fd, data, size, 0, 0, 0)
+    return srota_tool_write(fd, data, size)
 
 fn file_seek fd offset whence
-    return syscall(8, fd, offset, whence, 0, 0, 0)
+    return srota_tool_lseek(fd, offset, whence)
 
 fn ফাইল_সিক fd offset whence
-    return syscall(8, fd, offset, whence, 0, 0, 0)
+    return srota_tool_lseek(fd, offset, whence)
 
 fn file_sync fd
-    return syscall(74, fd, 0, 0, 0, 0, 0)
+    return srota_tool_fsync(fd)
 
 fn ফাইল_সিঙ্ক fd
-    return syscall(74, fd, 0, 0, 0, 0, 0)
+    return srota_tool_fsync(fd)
 
 fn print_row label value
     say label + ": " + value
@@ -288,7 +289,7 @@ fn write_file path content
 fn file_append path content
     // WHY: Appends content to a file via direct Linux kernel syscalls with partial-write & EINTR (-4) retry loop.
     // Flags: O_WRONLY | O_CREAT | O_APPEND = 1 | 64 | 1024 = 1089, mode = 0644 (420)
-    fd = syscall(2, path, 1089, 420, 0, 0, 0)
+    fd = srota_tool_open_flags(path, 1089, 420)
     if fd < 0
         return 0
     end
@@ -296,7 +297,7 @@ fn file_append path content
     written = 0
     ok = 1
     while written < clen
-        n = syscall(1, fd, content + written, clen - written, 0, 0, 0)
+        n = srota_tool_write(fd, content + written, clen - written)
         if n == 0 - 4
             continue
         end
@@ -306,7 +307,7 @@ fn file_append path content
         end
         written = written + n
     end
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    srota_tool_close(fd)
     return ok
 
 fn append_file path content

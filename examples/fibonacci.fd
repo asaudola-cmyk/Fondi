@@ -1,51 +1,50 @@
-#![loose]
 import "utso/collections"
 import "utso/string"
 
-@fn fib_iterative(n)
-  @if n <= 1
+fn fib_iterative(n: i64) -> i64
+  if n <= 1
     return n
-  @end
+  end
   a = 0
   b = 1
   i = 2
-  @while i <= n
+  while i <= n
     c = a + b
     a = b
     b = c
     i = i + 1
-  @end
+  end
   return b
-@end
+end
 
-@fn fib_memoized(n)
+fn fib_memoized(n: i64) -> i64
   memo = []
   i = 0
-  @while i <= n
+  while i <= n
     memo = memo.push(0)
     i = i + 1
-  @end
+  end
   memo[0] = 0
-  @if n >= 1
+  if n >= 1
     memo[1] = 1
-  @end
+  end
   i = 2
-  @while i <= n
+  while i <= n
     memo[i] = memo[i - 1] + memo[i - 2]
     i = i + 1
-  @end
+  end
   return memo[n]
-@end
+end
 
-@fn main()
+fn main() -> i64 uses [Io]
   println("=== Fibonacci in Fondi ===")
   println("")
   i = 0
-  @while i <= 15
+  while i <= 15
     println(str_concat("fib(", str_concat(to_str(i), str_concat(") = ", to_str(fib_iterative(i))))))
     i = i + 1
-  @end
+  end
   println("")
   println(str_concat("fib(50) = ", to_str(fib_memoized(50))))
   return 0
-@end
+end

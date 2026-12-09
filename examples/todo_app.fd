@@ -1,75 +1,88 @@
-#![loose]
 //==============================================================================
 // FONDI EXAMPLE: TODO APPLICATION (examples/todo_app.fd)
-// 100% Pure Fondi First 1.0.0
+// 100% Pure Fondi 0.0.01
 //==============================================================================
 
 struct Todo
-    td_id
-    td_title
-    td_done
-    td_priority
+    td_id: i64
+    td_title: str
+    td_done: i64
+    td_priority: i64
+end
 
-fn todo_new id title prio
+fn todo_new(id: i64, title: str, prio: i64) -> Todo
     t = Todo()
     t.td_id = id
     t.td_title = title
     t.td_done = 0
     t.td_priority = prio
     return t
+end
 
-fn todo_display t
+fn todo_display(t: Todo) -> str
     status = "[ ]"
     if t.td_done == 1
         status = "[x]"
+    end
     prio_str = "medium"
     if t.td_priority == 1
         prio_str = "high"
     elif t.td_priority == 3
         prio_str = "low"
+    end
     return status + " #" + str(t.td_id) + " [" + prio_str + "] " + t.td_title
+end
 
 struct TodoList
-    tl_todos
-    tl_next_id
-    tl_name
+    tl_todos: list
+    tl_next_id: i64
+    tl_name: str
+end
 
-fn todolist_new name
+fn todolist_new(name: str) -> TodoList
     tl = TodoList()
     tl.tl_todos = list()
     tl.tl_next_id = 1
     tl.tl_name = name
     return tl
+end
 
-fn todolist_add list title priority
-    todo = todo_new(list.tl_next_id, title, priority)
-    list.tl_next_id = list.tl_next_id + 1
-    push(list.tl_todos, todo)
+fn todolist_add(tlist: TodoList, title: str, priority: i64) -> Todo
+    todo = todo_new(tlist.tl_next_id, title, priority)
+    tlist.tl_next_id = tlist.tl_next_id + 1
+    push(tlist.tl_todos, todo)
     return todo
+end
 
-fn todolist_complete list id
+fn todolist_complete(tlist: TodoList, id: i64) -> i64
     i = 0
-    tlen = len(list.tl_todos)
+    tlen = len(tlist.tl_todos)
     while i < tlen
-        t = get(list.tl_todos, i)
+        t = get(tlist.tl_todos, i)
         if t.td_id == id
             t.td_done = 1
             return 1
+        end
         i = i + 1
+    end
     return 0
+end
 
-fn todolist_print list
-    say "=== " + list.tl_name + " ==="
+fn todolist_print(tlist: TodoList) -> i64 uses [Io]
+    say "=== " + tlist.tl_name + " ==="
     say ""
     i = 0
-    tlen = len(list.tl_todos)
+    tlen = len(tlist.tl_todos)
     while i < tlen
-        t = get(list.tl_todos, i)
+        t = get(tlist.tl_todos, i)
         say "  " + todo_display(t)
         i = i + 1
+    end
     say ""
+    return 0
+end
 
-fn main
+fn main() -> i64 uses [Io]
     app = todolist_new("Sprint 1 Tasks")
     
     todolist_add(app, "Implement Pure Silicon ELF emitter", 1)
@@ -88,5 +101,4 @@ fn main
     todolist_print(app)
     say "All systems operational."
     return 0
-
-main()
+end

@@ -1,16 +1,16 @@
-#![loose]
 //==============================================================================
 // FONDI EXAMPLE: WORD COUNTER & TEXT ANALYZER (examples/word_count.fd)
-// 100% Pure Fondi First 1.0.0
+// 100% Pure Fondi 0.0.01
 //==============================================================================
 
 import "utso/string"
 import "utso/io"
 
-fn count_chars text
+fn count_chars(text: str) -> i64
     return len(text)
+end
 
-fn count_words text
+fn count_words(text: str) -> i64
     count = 0
     in_word = 0
     i = 0
@@ -21,24 +21,32 @@ fn count_words text
             if in_word == 1
                 count = count + 1
                 in_word = 0
+            end
         else
             in_word = 1
+        end
         i = i + 1
+    end
     if in_word == 1
         count = count + 1
+    end
     return count
+end
 
-fn count_lines text
+fn count_lines(text: str) -> i64
     count = 1
     i = 0
     tlen = len(text)
     while i < tlen
         if ord(char_at(text, i)) == 10
             count = count + 1
+        end
         i = i + 1
+    end
     return count
+end
 
-fn main
+fn main() -> i64 uses [Io]
     text = "Fondi is native. Fondi is Pure Silicon.\nFondi speaks Bengali and English.\nEmpowering developers worldwide."
     
     say "=== Fondi Word Counter ==="
@@ -51,5 +59,4 @@ fn main
     say "  Lines: " + str(count_lines(text))
     say "  Uppercase: " + to_upper(text)
     return 0
-
-main()
+end

@@ -1020,22 +1020,24 @@ let g_global_jit_seq = 1000
   @! 2. Lower AST to Fondi IR
   engine.seq_id = engine.seq_id + 1
   mod_name = "jit_mod_" + int_to_str(engine.seq_id)
-  ir_opts = { module_name: mod_name, dump_ir: 0 }
+  ir_opts = IrModuleOptions()
+  ir_opts.imo_module_name = mod_name
+  ir_opts.imo_dump_ir = 0
   ir_res = ir_module_from_ast(ast, ir_opts)
 
-  @if ir_res.error == 1
+  @if ir_res.irm_error == 1
     return {
       success: 0,
       entry_addr: 0,
       code_size: 0,
       block: 0,
-      error_msg: "JIT IR Lowering Error: " + ir_res.message,
+      error_msg: "JIT IR Lowering Error: " + ir_res.irm_message,
       symbols: []
     }
   @end
 
   @! 3. Emit directly into executable memory
-  return jit_compile_ir_to_memory(engine, ir_res.module)
+  return jit_compile_ir_to_memory(engine, ir_res.irm_module)
 @end
 
 @! Compiles a single function AST node directly into RAM

@@ -7384,6 +7384,9 @@ fn compiler_pipeline_execute config source_code
                                 // WHY: Mark non-SSA functions as 2 so ARM64/RV64 pure-int SSA does not
                                 // drop dynamic X1/a1 return type tags (str/float) when forwarding calls.
                                 s_fset[low_f.name] = 2
+                                if config.cfg_verbose == 1
+                                    say "  [ssa_fallback] " + low_f.name
+                                end
                             end
                             pass_manager_run_on_function(pm, low_f)
                             fn_has_try = 0

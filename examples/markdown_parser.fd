@@ -1,12 +1,11 @@
-#![loose]
 //==============================================================================
 // FONDI EXAMPLE: MARKDOWN PARSER (examples/markdown_parser.fd)
-// 100% Pure Fondi First 1.0.0
+// 100% Pure Fondi 0.0.01
 //==============================================================================
 
 import "utso/string"
 
-fn parse_inline line
+fn parse_inline(line: str) -> str
     out = ""
     i = 0
     tlen = len(line)
@@ -24,8 +23,11 @@ fn parse_inline line
                 else
                     out = out + "\x1b[0m"
                     in_bold = 0
+                end
                 i = i + 2
                 matched = 1
+            end
+        end
         
         if matched == 0
             c1 = str_sub(line, i, i + 1)
@@ -36,20 +38,28 @@ fn parse_inline line
                 else
                     out = out + "\x1b[0m"
                     in_code = 0
+                end
                 i = i + 1
                 matched = 1
+            end
+        end
         
         if matched == 0
             out = out + str_sub(line, i, i + 1)
             i = i + 1
+        end
+    end
             
     if in_bold == 1
         out = out + "\x1b[0m"
+    end
     if in_code == 1
         out = out + "\x1b[0m"
+    end
     return out
+end
 
-fn parse_markdown doc
+fn parse_markdown(doc: str) -> i64 uses [Io]
     tlen = len(doc)
     i = 0
     start_idx = 0
@@ -60,6 +70,7 @@ fn parse_markdown doc
             is_eol = 1
         elif str_sub(doc, i, i + 1) == "\n"
             is_eol = 1
+        end
             
         if is_eol == 1
             line = str_sub(doc, start_idx, i)
@@ -75,11 +86,16 @@ fn parse_markdown doc
                 say "\x1b[32m•\x1b[0m " + parse_inline(inner)
             else
                 say parse_inline(line)
+            end
                 
             start_idx = i + 1
+        end
         i = i + 1
+    end
+    return 0
+end
 
-fn main
+fn main() -> i64 uses [Io]
     say "=== Fondi Markdown Parser ==="
     say ""
     
@@ -98,5 +114,4 @@ fn main
     
     parse_markdown(doc)
     return 0
-
-main()
+end

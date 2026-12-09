@@ -255,25 +255,30 @@ fn target_is_fixed_instruction_width tm
 
 fn test_target_machine_subsystem
     t_x86 = target_machine_from_name("x86_64")
-    if t_x86.arch_id != TARGET_ID_X86_64 or t_x86.word_size != 8 or t_x86.vector_width_bits != 256
+    if t_x86.arch_id != TARGET_ID_X86_64() or t_x86.word_size != 8 or t_x86.vector_width_bits != 256
         say "FAIL: x86_64 target configuration invalid"
         return 0
+    end
 
     t_arm = target_machine_from_name("arm64")
-    if t_arm.arch_id != TARGET_ID_ARM64 or t_arm.fixed_inst_width != 4 or t_arm.num_arg_registers != 8
+    if t_arm.arch_id != TARGET_ID_ARM64() or t_arm.fixed_inst_width != 4 or t_arm.num_arg_registers != 8
         say "FAIL: arm64 target configuration invalid"
         return 0
+    end
 
     t_wasm = target_machine_from_name("wasm")
-    if t_wasm.arch_id != TARGET_ID_WASM or t_wasm.stack_alignment != 1
+    if t_wasm.arch_id != TARGET_ID_WASM() or t_wasm.stack_alignment != 1
         say "FAIL: wasm target configuration invalid"
         return 0
+    end
 
     t_rv = target_machine_from_name("riscv64")
-    if t_rv.arch_id != TARGET_ID_RISCV64 or t_rv.num_int_registers != 32
+    if t_rv.arch_id != TARGET_ID_RISCV64() or t_rv.num_int_registers != 32
         say "FAIL: riscv64 target configuration invalid"
         return 0
+    end
 
     return 1
+end
 
 //test_target_machine_subsystem()

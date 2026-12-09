@@ -1,19 +1,20 @@
-#![loose]
 //==============================================================================
 // FONDI EXAMPLE: GRAPH ALGORITHMS (examples/graph_algorithms.fd)
-// 100% Pure Fondi First 1.0.0
-//Demonstrates Breadth-First Search (BFS), Depth-First Search (DFS), and Dijkstra
+// 100% Pure Fondi 0.0.01
+// Demonstrates Breadth-First Search (BFS), Depth-First Search (DFS), and Dijkstra
 //==============================================================================
 
-fn make_zero_list count
+fn make_zero_list(count: i64) -> list
     lst = list()
     i = 0
     while i < count
         push(lst, 0)
         i = i + 1
+    end
     return lst
+end
 
-fn bfs matrix n start_node names
+fn bfs(matrix: list, n: i64, start_node: i64, names: list) -> str
     visited = make_zero_list(n)
     q = list()
     push(q, start_node)
@@ -27,6 +28,7 @@ fn bfs matrix n start_node names
         
         if len(order) > 0
             order = order + " -> "
+        end
         order = order + get(names, u)
         
         v = 0
@@ -36,13 +38,19 @@ fn bfs matrix n start_node names
                 if get(visited, v) == 0
                     list_set(visited, v, 1)
                     push(q, v)
+                end
+            end
             v = v + 1
+        end
+    end
     return order
+end
 
-fn dfs_helper matrix n u visited names out_order
+fn dfs_helper(matrix: list, n: i64, u: i64, visited: list, names: list, out_order: list) -> i64
     list_set(visited, u, 1)
     if len(get(out_order, 0)) > 0
         list_set(out_order, 0, get(out_order, 0) + " -> ")
+    end
     list_set(out_order, 0, get(out_order, 0) + get(names, u))
     
     v = 0
@@ -51,23 +59,29 @@ fn dfs_helper matrix n u visited names out_order
         if w > 0
             if get(visited, v) == 0
                 dfs_helper(matrix, n, v, visited, names, out_order)
+            end
+        end
         v = v + 1
+    end
     return 0
+end
 
-fn dfs matrix n start_node names
+fn dfs(matrix: list, n: i64, start_node: i64, names: list) -> str
     visited = make_zero_list(n)
     out_order = list()
     push(out_order, "")
     dfs_helper(matrix, n, start_node, visited, names, out_order)
     return get(out_order, 0)
+end
 
-fn dijkstra matrix n start_node names
+fn dijkstra(matrix: list, n: i64, start_node: i64, names: list) -> i64 uses [Io]
     inf = 999999
     dist = list()
     i = 0
     while i < n
         push(dist, inf)
         i = i + 1
+    end
     list_set(dist, start_node, 0)
     
     visited = make_zero_list(n)
@@ -81,7 +95,9 @@ fn dijkstra matrix n start_node names
             if get(visited, i) == 0 and get(dist, i) < min_d
                 min_d = get(dist, i)
                 u = i
+            end
             i = i + 1
+        end
             
         if u == -1
             count = n
@@ -94,8 +110,13 @@ fn dijkstra matrix n start_node names
                     new_d = get(dist, u) + w
                     if new_d < get(dist, v)
                         list_set(dist, v, new_d)
+                    end
+                end
                 v = v + 1
+            end
             count = count + 1
+        end
+    end
             
     say "Dijkstra Shortest Paths from " + get(names, start_node) + ":"
     i = 0
@@ -104,11 +125,14 @@ fn dijkstra matrix n start_node names
         d_str = str(d)
         if d >= inf
             d_str = "INF"
+        end
         say "  To " + get(names, i) + ": " + d_str + " km"
         i = i + 1
+    end
     return 0
+end
 
-fn main
+fn main() -> i64 uses [Io]
     say "=== Fondi Graph Algorithms ==="
     say ""
     
@@ -156,5 +180,4 @@ fn main
     
     dijkstra(matrix, n, 0, names)
     return 0
-
-main()
+end

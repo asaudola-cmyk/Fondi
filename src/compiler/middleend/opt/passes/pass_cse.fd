@@ -84,7 +84,7 @@ fn cse_instruction_dominates dt earlier_inst later_inst
 
 //── 3. Main CSE Pass (O(N) Hash-Bucketed Value Numbering) ────────────────────
 
-fn cse_expr_hash inst
+fn cse_expr_hash(inst: SSAInstr) -> i64
     // WHY: Zero-allocation 64-bit integer hash for pure SSA expressions (commutative-canonicalized).
     op = inst.op
     if ssa_is_binary_arithmetic(op) == 0 and ssa_is_bitwise(op) == 0 and op != OP_CMP and op != OP_NEG
@@ -112,9 +112,10 @@ fn cse_expr_hash inst
         r = tmp
     end
     h = (op * 1315423911) ^ (inst.extra_int * 2654435761)
-    h = (h * 31) ^ (l * 11400714819323198485)
-    h = (h * 31) ^ (r * 14029467366897019727)
+    h = (h * 31) ^ (l * 6364136223846793005)
+    h = (h * 31) ^ (r * 1442695040888963407)
     return h | 1
+end
 
 fn pass_cse_run fn_obj
     if fn_obj == 0 return 0

@@ -1,7 +1,6 @@
-#![loose]
 //==============================================================================
 // FONDI SHOWCASE — Official demonstration of Fondi capabilities (examples/showcase.fd)
-// 100% Pure Silicon Machine Code | First 1.0.0 (প্রথম ১.০.০)
+// 100% Pure Silicon Machine Code | 0.0.01
 //==============================================================================
 
 import "utso/string"
@@ -9,41 +8,50 @@ import "utso/io"
 import "utso/fondi_universe"
 
 struct Feature
-    feat_name
-    feat_cat
-    feat_done
+    feat_name: str
+    feat_cat: str
+    feat_done: i64
+end
 
-fn feature_new name cat done
+fn feature_new(name: str, cat: str, done: i64) -> Feature
     f = Feature()
     f.feat_name = name
     f.feat_cat = cat
     f.feat_done = done
     return f
+end
 
-fn feature_display f
+fn feature_display(f: Feature) -> str
     status = "[x]"
     if f.feat_done == 0
         status = "[ ]"
+    end
     return status + " [" + f.feat_cat + "] " + f.feat_name
+end
 
-fn demo_types
+fn demo_types() -> i64 uses [Io]
     say "--- Type System & Silicon Arithmetic ---"
     n = 42
-    s = "Fondi First 1.0.0"
+    s = "Fondi 0.0.01"
     say "Integer: " + str(n)
     say "String: " + s
     say "Math: 42 * 2 + 16 = " + str(42 * 2 + 16)
+    return 0
+end
 
-fn demo_control_flow
+fn demo_control_flow() -> i64 uses [Io]
     say "--- Control Flow & Loops ---"
     sum = 0
     i = 1
     while i <= 10
         sum = sum + i
         i = i + 1
+    end
     say "Sum of 1..10 = " + str(sum)
+    return 0
+end
 
-fn demo_structs
+fn demo_structs() -> i64 uses [Io]
     say "--- Structs ---"
     f1 = feature_new("Direct Silicon Machine Code", "Core", 1)
     f2 = feature_new("Zero-Libc Freestanding Runtime", "Systems", 1)
@@ -54,15 +62,19 @@ fn demo_structs
     say "  " + feature_display(f2)
     say "  " + feature_display(f3)
     say "  " + feature_display(f4)
+    return 0
+end
 
-fn demo_strings
+fn demo_strings() -> i64 uses [Io]
     say "--- String Operations ---"
     s = "Fondi is native"
     say "Original: " + s
     say "Uppercase: " + to_upper(s)
     say "Length: " + str(len(s))
+    return 0
+end
 
-fn main
+fn main() -> i64 uses [Io]
     say "=================================================="
     say "   FONDI SHOWCASE — ALL SYSTEMS OPERATIONAL"
     say "=================================================="
@@ -84,5 +96,4 @@ fn main
     say "   FONDI SHOWCASE COMPLETED SUCCESSFULLY"
     say "=================================================="
     return 0
-
-main()
+end

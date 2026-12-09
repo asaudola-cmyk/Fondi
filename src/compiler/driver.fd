@@ -1576,6 +1576,10 @@ global G_DRV_GRAPH_PATHS = 0
 global G_DRV_GRAPH_SRCS = 0
 global G_DRV_GRAPH_DEPS = 0
 global G_DRV_GRAPH_SEEN = 0
+global G_DRV_DEPS_SUTRA_DIR = ""
+global G_DRV_DEPS_PATHS = 0
+global G_DRV_DEPS_MAP = 0
+global G_DRV_DEPS_DIRTY = 0
 
 fn compiler_driver_check_plain_fn_collisions file_path content
     // WHY: Detects duplicate top-level function definitions across two plainly-imported user modules
@@ -1942,7 +1946,30 @@ fn compiler_driver_bundle_into_chunks_utso file_path visited chunks chunk_utso f
     if file_is_utso == 0 and G_DRV_IN_SCOPED_MOD == 0 and compiler_driver_is_system_pkg_path(file_path, fondi_root) == 0
         compiler_driver_check_plain_fn_collisions(file_path, content)
     end
-    if compiler_driver_has_include(content) == 0
+    has_inc_fast = 0 - 1
+    cur_dep_sig = ""
+    if len(G_DRV_DEPS_SUTRA_DIR) > 0 and G_DRV_DEPS_MAP != 0
+        cur_dep_sig = sutra_stat_sig(file_path)
+        if len(cur_dep_sig) > 0 and has_key(G_DRV_DEPS_MAP, file_path) == 1
+            dep_rec = G_DRV_DEPS_MAP[file_path]
+            if dep_rec == cur_dep_sig + "|0"
+                has_inc_fast = 0
+            elif dep_rec == cur_dep_sig + "|1"
+                has_inc_fast = 1
+            end
+        end
+    end
+    if has_inc_fast < 0
+        has_inc_fast = compiler_driver_has_include(content)
+        if len(G_DRV_DEPS_SUTRA_DIR) > 0 and G_DRV_DEPS_MAP != 0 and len(cur_dep_sig) > 0
+            if has_key(G_DRV_DEPS_MAP, file_path) == 0
+                push(G_DRV_DEPS_PATHS, file_path)
+            end
+            G_DRV_DEPS_MAP[file_path] = cur_dep_sig + "|" + str(has_inc_fast)
+            G_DRV_DEPS_DIRTY = 1
+        end
+    end
+    if has_inc_fast == 0
         compiler_driver_push_chunk(chunks, chunk_utso, content, file_is_utso)
         compiler_driver_push_chunk(chunks, chunk_utso, "\n", file_is_utso)
         _fondi_list_pop(G_DRV_IMPORT_STACK)
@@ -2363,8 +2390,22 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
             return sf_res
         end
     end
+    G_DRV_DEPS_SUTRA_DIR = ""
+    G_DRV_DEPS_PATHS = 0
+    G_DRV_DEPS_MAP = 0
+    G_DRV_DEPS_DIRTY = 0
+    if cache_disabled == 0 and len(sutra_dir) > 0
+        dp_pair = sutra_deps_idx_load(sutra_dir)
+        G_DRV_DEPS_SUTRA_DIR = sutra_dir
+        G_DRV_DEPS_PATHS = dp_pair[0]
+        G_DRV_DEPS_MAP = dp_pair[1]
+    end
     visited = list()
     source_code = compiler_driver_bundle_source(src_path, visited)
+    if G_DRV_DEPS_DIRTY == 1 and len(G_DRV_DEPS_SUTRA_DIR) > 0
+        sutra_deps_idx_save(G_DRV_DEPS_SUTRA_DIR, G_DRV_DEPS_PATHS, G_DRV_DEPS_MAP)
+        G_DRV_DEPS_DIRTY = 0
+    end
     if len(source_code) == 0
         source_code = file_read(src_path)
     if len(source_code) == 0
@@ -2406,6 +2447,7 @@ fn compiler_driver_compile_file_full src_path out_path target_arch opt_level emi
     cfg.cfg_no_ambient = (mode_flags / 8192) % 2
     cfg.cfg_allow_ambient_bridge = (mode_flags / 16384) % 2
     cfg.cfg_legacy_gc = (mode_flags / 32768) % 2
+    cfg.cfg_verbose = (mode_flags / 65536) % 2
     if cfg.cfg_legacy_gc == 0
         cfg.cfg_no_gc = 1
     end

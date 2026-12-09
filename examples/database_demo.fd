@@ -1,22 +1,23 @@
-#![loose]
 //==============================================================================
 // FONDI EXAMPLE: DATABASE ENGINE & WAL (examples/database_demo.fd)
-// 100% Pure Fondi First 1.0.0
+// 100% Pure Fondi 0.0.01
 //==============================================================================
 
 struct Database
-    keys
-    vals
-    wal
+    keys: list
+    vals: list
+    wal: list
+end
 
-fn db_new
+fn db_new() -> Database
     db = Database()
     db.keys = list()
     db.vals = list()
     db.wal = list()
     return db
+end
 
-fn db_set db key value
+fn db_set(db: Database, key: str, value: str) -> i64 uses [Io]
     log_entry = "SET " + key + "=" + value
     push(db.wal, log_entry)
     
@@ -26,27 +27,34 @@ fn db_set db key value
     while i < klen
         if get(db.keys, i) == key
             idx = i
+        end
         i = i + 1
+    end
     
     if idx == -1
         push(db.keys, key)
         push(db.vals, value)
     else
         list_set(db.vals, idx, value)
+    end
     
     say "[WAL] " + log_entry
     return 1
+end
 
-fn db_get db key
+fn db_get(db: Database, key: str) -> str
     i = 0
     klen = len(db.keys)
     while i < klen
         if get(db.keys, i) == key
             return get(db.vals, i)
+        end
         i = i + 1
+    end
     return "(not found)"
+end
 
-fn db_delete db key
+fn db_delete(db: Database, key: str) -> i64 uses [Io]
     log_entry = "DEL " + key
     push(db.wal, log_entry)
     
@@ -58,10 +66,13 @@ fn db_delete db key
             list_set(db.vals, i, "")
             say "[WAL] " + log_entry
             return 1
+        end
         i = i + 1
+    end
     return 0
+end
 
-fn db_print db
+fn db_print(db: Database) -> i64 uses [Io]
     say "=== Database Contents ==="
     i = 0
     klen = len(db.keys)
@@ -70,10 +81,14 @@ fn db_print db
         if len(k) > 0
             v = get(db.vals, i)
             say "  " + k + " => " + v
+        end
         i = i + 1
+    end
     say ""
+    return 0
+end
 
-fn main
+fn main() -> i64 uses [Io]
     say "=== Fondi Database Engine Simulation ==="
     say ""
     
@@ -110,5 +125,4 @@ fn main
     say "Total WAL entries: " + str(len(db.wal))
     say "Database demo complete."
     return 0
-
-main()
+end

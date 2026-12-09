@@ -3,7 +3,9 @@
 //Module: utso/std/crypto.fd
 //============================================================================
 ////WHY: Pure FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA256, branchless constant-time
-//comparison, SplitMix64/XORShift64* PRNG, and SYS_getrandom (318) CSPRNG.
+//comparison, SplitMix64/XORShift64* PRNG, and Srota CSPRNG HAL.
+
+include "src/srota/srota_abi.fd"
 
 fn _cry_rotr32(x: i64, n: i64) -> i64
     v = x & 4294967295
@@ -280,29 +282,28 @@ fn csprng_fill_ptr(buf_ptr: i64, size: i64) -> i64 uses [Random, Silicon]
     end
     got = 0
     while got < size
-        // SYS_getrandom = 318
-        r = syscall(318, buf_ptr + got, size - got, 0, 0, 0, 0)
+        r = srota_tool_getrandom(buf_ptr + got, size - got, 0)
         if r == -4
             continue
         end
         if r <= 0
             // Fallback to /dev/urandom
-            fd = syscall(2, "/dev/urandom", 0, 0, 0, 0, 0)
+            fd = srota_tool_open_ro("/dev/urandom")
             if fd < 0
                 return -1
             end
             while got < size
-                ur = syscall(0, fd, buf_ptr + got, size - got, 0, 0, 0)
+                ur = srota_tool_read(fd, buf_ptr + got, size - got)
                 if ur == -4
                     continue
                 end
                 if ur <= 0
-                    syscall(3, fd, 0, 0, 0, 0, 0)
+                    srota_tool_close(fd)
                     return -1
                 end
                 got = got + ur
             end
-            syscall(3, fd, 0, 0, 0, 0, 0)
+            srota_tool_close(fd)
             return got
         end
         got = got + r
@@ -311,7 +312,7 @@ fn csprng_fill_ptr(buf_ptr: i64, size: i64) -> i64 uses [Random, Silicon]
 end
 
 fn csprng_u64() -> u64 uses [Random, Silicon]
-    p = syscall(9, 0, 4096, 3, 34, -1, 0)
+    p = srota_tool_mmap(4096)
     if p <= 0
         return 0
     end
@@ -320,7 +321,7 @@ fn csprng_u64() -> u64 uses [Random, Silicon]
     if rc == 8
         val = mem_read(p, 0)
     end
-    syscall(11, p, 4096, 0, 0, 0, 0)
+    srota_tool_munmap(p, 4096)
     return val
 end
 
@@ -329,7 +330,7 @@ fn csprng_hex(num_bytes: i64) -> str uses [Random, Silicon]
         return ""
     end
     pages = ((num_bytes + 4095) / 4096) * 4096
-    p = syscall(9, 0, pages, 3, 34, -1, 0)
+    p = srota_tool_mmap(pages)
     if p <= 0
         return ""
     end
@@ -347,6 +348,6 @@ fn csprng_hex(num_bytes: i64) -> str uses [Random, Silicon]
         out = buf_to_str(hb)
         buf_free(hb)
     end
-    syscall(11, p, pages, 0, 0, 0, 0)
+    srota_tool_munmap(p, pages)
     return out
 end

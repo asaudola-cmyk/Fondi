@@ -67,16 +67,16 @@ fn installer_add_file engine src dst is_exec
     return item
 
 fn installer_get_env name
-    // WHY: Pure Linux syscall environment reader directly inspecting /proc/self/environ (0% libc)
-    fd = syscall(2, "/proc/self/environ", 0, 0, 0, 0, 0)
+    // WHY: Reads environment entries via portable Srota HAL (0% libc / 0% inline syscall)
+    fd = srota_tool_open_ro("/proc/self/environ")
     if fd < 0
         return ""
     end
-    buf = syscall(9, 0, 32768, 3, 34, -1, 0)
-    nr = syscall(0, fd, buf, 32768, 0, 0, 0)
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    buf = srota_tool_mmap(32768)
+    nr = srota_tool_read(fd, buf, 32768)
+    srota_tool_close(fd)
     if nr <= 0
-        syscall(11, buf, 32768, 0, 0, 0, 0)
+        srota_tool_munmap(buf, 32768)
         return ""
     end
     prefix = name + "="
@@ -104,7 +104,7 @@ fn installer_get_env name
                         val = val + chr(mem_byte_read(buf, vi))
                         vi = vi + 1
                     end
-                    syscall(11, buf, 32768, 0, 0, 0, 0)
+                    srota_tool_munmap(buf, 32768)
                     return val
                 end
             end
@@ -112,24 +112,24 @@ fn installer_get_env name
         end
         p = p + 1
     end
-    syscall(11, buf, 32768, 0, 0, 0, 0)
+    srota_tool_munmap(buf, 32768)
     return ""
 
 fn installer_copy_file src dst mode_perm
-    // WHY: Looped full-file copy via sys_copy_file_range (326) with short-write-safe 64KB fallback.
-    syscall(87, dst, 0, 0, 0, 0, 0)
-    fd_in = syscall(2, src, 0, 0, 0, 0, 0)
+    // WHY: Looped full-file copy via Srota copy_file_range with short-write-safe 64KB fallback.
+    srota_tool_unlink(dst)
+    fd_in = srota_tool_open_ro(src)
     if fd_in < 0
         return 0
     end
-    fd_out = syscall(2, dst, 577, mode_perm, 0, 0, 0)
+    fd_out = srota_tool_open_trunc(dst, mode_perm)
     if fd_out < 0
-        syscall(3, fd_in, 0, 0, 0, 0, 0)
+        srota_tool_close(fd_in)
         return 0
     end
     copied = 0
     while 1 == 1
-        n = syscall(326, fd_in, 0, fd_out, 0, 4194304, 0)
+        n = srota_tool_copy_file_range(fd_in, 0, fd_out, 0, 4194304)
         if n > 0
             copied = copied + n
             continue
@@ -137,28 +137,28 @@ fn installer_copy_file src dst mode_perm
         break
     end
     if copied == 0
-        buf = syscall(9, 0, 65536, 3, 34, -1, 0)
+        buf = srota_tool_mmap(65536)
         if buf > 0
             while 1 == 1
-                nr = syscall(0, fd_in, buf, 65536, 0, 0, 0)
+                nr = srota_tool_read(fd_in, buf, 65536)
                 if nr <= 0
                     break
                 end
                 off = 0
                 while off < nr
-                    nw = syscall(1, fd_out, buf + off, nr - off, 0, 0, 0)
+                    nw = srota_tool_write(fd_out, buf + off, nr - off)
                     if nw <= 0
                         break
                     end
                     off = off + nw
                 end
             end
-            syscall(11, buf, 65536, 0, 0, 0, 0)
+            srota_tool_munmap(buf, 65536)
         end
     end
-    syscall(3, fd_in, 0, 0, 0, 0, 0)
-    syscall(3, fd_out, 0, 0, 0, 0, 0)
-    syscall(90, dst, mode_perm, 0, 0, 0, 0)
+    srota_tool_close(fd_in)
+    srota_tool_close(fd_out)
+    srota_tool_chmod(dst, mode_perm)
     return 1
 
 fn _installer_ends_with_slash s
@@ -178,27 +178,27 @@ fn installer_mkdir_p dir_path
     while i < n
         if str_char_at(dir_path, i) == 47
             sub = str_sub(dir_path, 0, i)
-            syscall(83, sub, 493, 0, 0, 0, 0)
+            srota_tool_mkdir(sub, 493)
         end
         i = i + 1
     end
-    syscall(83, dir_path, 493, 0, 0, 0, 0)
+    srota_tool_mkdir(dir_path, 493)
     return 1
 
 fn installer_copy_dir src_dir dst_dir
     installer_mkdir_p(dst_dir)
-    dfd = syscall(2, src_dir, 65536, 0, 0, 0, 0)
+    dfd = srota_tool_open_flags(src_dir, 65536, 0)
     if dfd < 0
         return 0
     end
-    buf = syscall(9, 0, 4096, 3, 34, -1, 0)
+    buf = srota_tool_mmap(4096)
     if buf <= 0
-        syscall(3, dfd, 0, 0, 0, 0, 0)
+        srota_tool_close(dfd)
         return 0
     end
     count = 0
     while 1 == 1
-        n = syscall(217, dfd, buf, 4096, 0, 0, 0)
+        n = srota_tool_getdents64(dfd, buf, 4096)
         if n <= 0
             break
         end
@@ -233,8 +233,8 @@ fn installer_copy_dir src_dir dst_dir
             pos = pos + reclen
         end
     end
-    syscall(11, buf, 4096, 0, 0, 0, 0)
-    syscall(3, dfd, 0, 0, 0, 0, 0)
+    srota_tool_munmap(buf, 4096)
+    srota_tool_close(dfd)
     return count
 
 fn installer_deploy_all engine

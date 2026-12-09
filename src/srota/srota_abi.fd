@@ -1140,3 +1140,135 @@ end
 fn srota_tool_exit(code: i64) -> i64 uses [Silicon]
     return silicon_srota_syscall6(231, code, 0, 0, 0, 0, 0)
 end
+
+fn srota_tool_open_flags(path: str, flags: i64, mode: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall_path(2, path, flags, mode)
+end
+
+fn srota_tool_open_ptr(path_ptr: i64, flags: i64, mode: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(2, path_ptr, flags, mode, 0, 0, 0)
+end
+
+fn srota_tool_lseek(fd: i64, off: i64, whence: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(8, fd, off, whence, 0, 0, 0)
+end
+
+fn srota_tool_stat(path: str, st_buf: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall_path(4, path, st_buf, 0)
+end
+
+fn srota_tool_stat_ptr(path_ptr: i64, st_buf: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(4, path_ptr, st_buf, 0, 0, 0, 0)
+end
+
+fn srota_tool_fstat(fd: i64, st_buf: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(5, fd, st_buf, 0, 0, 0, 0)
+end
+
+fn srota_tool_chdir(path: str) -> i64 uses [Silicon]
+    return silicon_srota_syscall_path(80, path, 0, 0)
+end
+
+fn srota_tool_rmdir(path: str) -> i64 uses [Silicon]
+    return silicon_srota_syscall_path(84, path, 0, 0)
+end
+
+fn srota_tool_readlink(path: str, buf: i64, cap: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall_path(89, path, buf, cap)
+end
+
+fn srota_tool_pipe(fds_buf: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(22, fds_buf, 0, 0, 0, 0, 0)
+end
+
+fn srota_tool_nanosleep(req_p: i64, rem_p: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(35, req_p, rem_p, 0, 0, 0, 0)
+end
+
+fn srota_tool_kill(pid: i64, sig: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(62, pid, sig, 0, 0, 0, 0)
+end
+
+fn srota_tool_execve_ptr(path_ptr: i64, argv_p: i64, envp_p: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(59, path_ptr, argv_p, envp_p, 0, 0, 0)
+end
+
+fn srota_tool_access_ptr(path_ptr: i64, mode: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(21, path_ptr, mode, 0, 0, 0, 0)
+end
+
+fn srota_tool_fcntl(fd: i64, cmd: i64, arg: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(72, fd, cmd, arg, 0, 0, 0)
+end
+
+fn srota_tool_flock(fd: i64, op: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(73, fd, op, 0, 0, 0, 0)
+end
+
+fn srota_tool_ftruncate(fd: i64, length: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(77, fd, length, 0, 0, 0, 0)
+end
+
+fn srota_tool_socket(domain: i64, stype: i64, proto: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(41, domain, stype, proto, 0, 0, 0)
+end
+
+fn srota_tool_connect(fd: i64, addr: i64, alen: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(42, fd, addr, alen, 0, 0, 0)
+end
+
+fn srota_tool_accept(fd: i64, addr: i64, alen_p: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(43, fd, addr, alen_p, 0, 0, 0)
+end
+
+fn srota_tool_sendto(fd: i64, buf: i64, blen: i64, flags: i64, addr: i64, alen: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(44, fd, buf, blen, flags, addr, alen)
+end
+
+fn srota_tool_recvfrom(fd: i64, buf: i64, blen: i64, flags: i64, addr: i64, alen_p: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(45, fd, buf, blen, flags, addr, alen_p)
+end
+
+fn srota_tool_bind(fd: i64, addr: i64, alen: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(49, fd, addr, alen, 0, 0, 0)
+end
+
+fn srota_tool_listen(fd: i64, backlog: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(50, fd, backlog, 0, 0, 0, 0)
+end
+
+fn srota_tool_setsockopt(fd: i64, level: i64, optname: i64, val_p: i64, vlen: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(54, fd, level, optname, val_p, vlen, 0)
+end
+
+fn srota_tool_clock_gettime(clk_id: i64, ts_p: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(228, clk_id, ts_p, 0, 0, 0, 0)
+end
+
+fn srota_tool_getrandom(buf: i64, nbytes: i64, flags: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(318, buf, nbytes, flags, 0, 0, 0)
+end
+
+fn srota_tool_copy_file_range(fd_in: i64, off_in: i64, fd_out: i64, off_out: i64, nbytes: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(326, fd_in, off_in, fd_out, off_out, nbytes, 0)
+end
+
+fn srota_tool_ptrace(req: i64, pid: i64, addr: i64, data: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(101, req, pid, addr, data, 0, 0)
+end
+
+fn srota_tool_prctl(opt: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(157, opt, a2, a3, a4, a5, 0)
+end
+
+fn srota_tool_setrlimit(res_id: i64, rlim_buf: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(160, res_id, rlim_buf, 0, 0, 0, 0)
+end
+
+fn srota_tool_prlimit64(pid: i64, res_id: i64, new_rlim: i64, old_rlim: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(302, pid, res_id, new_rlim, old_rlim, 0, 0)
+end
+
+fn srota_tool_seccomp(op: i64, flags: i64, args: i64) -> i64 uses [Silicon]
+    return silicon_srota_syscall6(317, op, flags, args, 0, 0, 0)
+end

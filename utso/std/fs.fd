@@ -3,7 +3,9 @@
 //Module: utso/std/fs.fd
 //============================================================================
 ////WHY: Provides file existence, size querying, full reads, and crash-safe
-//atomic temp-file + fsync + rename writes using direct Linux syscalls.
+//atomic temp-file + fsync + rename writes using portable Srota HAL.
+
+include "src/srota/srota_abi.fd"
 
 fn fs_exists(path: str) -> i64 uses [Fs]
     if len(path) == 0
@@ -16,14 +18,12 @@ fn fs_size(path: str) -> i64 uses [Fs, Silicon]
     if len(path) == 0
         return -1
     end
-    // SYS_open = 2, O_RDONLY = 0
-    fd = syscall(2, path, 0, 0, 0, 0, 0)
+    fd = srota_tool_open_ro(path)
     if fd < 0
         return -1
     end
-    // SYS_lseek = 8, SEEK_END = 2
-    sz = syscall(8, fd, 0, 2, 0, 0, 0)
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    sz = srota_tool_lseek(fd, 0, 2)
+    srota_tool_close(fd)
     return sz
 end
 
@@ -46,18 +46,18 @@ fn fs_read_all(path: str) -> str uses [Fs, Silicon]
     if len(path) == 0
         return ""
     end
-    fd = syscall(2, path, 0, 0, 0, 0, 0)
+    fd = srota_tool_open_ro(path)
     if fd < 0
         return ""
     end
-    tmp = syscall(9, 0, 4096, 3, 34, -1, 0)
+    tmp = srota_tool_mmap(4096)
     if tmp <= 0
-        syscall(3, fd, 0, 0, 0, 0, 0)
+        srota_tool_close(fd)
         return ""
     end
     out = buf_new(4096)
     while 1 == 1
-        nr = syscall(0, fd, tmp, 4096, 0, 0, 0)
+        nr = srota_tool_read(fd, tmp, 4096)
         if nr == -4
             continue
         end
@@ -66,8 +66,8 @@ fn fs_read_all(path: str) -> str uses [Fs, Silicon]
         end
         buf_write_mem(out, tmp, nr)
     end
-    syscall(11, tmp, 4096, 0, 0, 0, 0)
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    srota_tool_munmap(tmp, 4096)
+    srota_tool_close(fd)
     res = buf_to_str(out)
     buf_free(out)
     return res
@@ -77,8 +77,7 @@ fn fs_remove(path: str) -> i64 uses [Fs, Silicon]
     if len(path) == 0
         return -1
     end
-    // SYS_unlink = 87
-    return syscall(87, path, 0, 0, 0, 0, 0)
+    return srota_tool_unlink(path)
 end
 
 fn fs_mkdir(path: str, mode: i64) -> i64 uses [Fs, Silicon]
@@ -89,28 +88,25 @@ fn fs_mkdir(path: str, mode: i64) -> i64 uses [Fs, Silicon]
     if m <= 0
         m = 493 // 0755
     end
-    // SYS_mkdir = 83
-    return syscall(83, path, m, 0, 0, 0, 0)
+    return srota_tool_mkdir(path, m)
 end
 
 fn fs_rename(old_path: str, new_path: str) -> i64 uses [Fs, Silicon]
     if len(old_path) == 0 or len(new_path) == 0
         return -1
     end
-    // SYS_rename = 82
-    return syscall(82, old_path, new_path, 0, 0, 0, 0)
+    return srota_tool_rename(old_path, new_path)
 end
 
 fn fs_write_atomic(path: str, content: str) -> i64 uses [Fs, Silicon]
-    // WHY: Writes to unique pid-tagged temp file, flushes with fsync (74), and
-    // atomically swaps via rename (82) so readers never observe torn files.
+    // WHY: Writes to unique pid-tagged temp file, flushes with fsync, and
+    // atomically swaps via rename so readers never observe torn files.
     if len(path) == 0
         return -1
     end
-    pid = syscall(39, 0, 0, 0, 0, 0, 0)
+    pid = srota_tool_getpid()
     tmp_path = path + ".tmp." + str(pid)
-    // O_WRONLY (1) | O_CREAT (64) | O_TRUNC (512) = 577, mode 0644 = 420
-    fd = syscall(2, tmp_path, 577, 420, 0, 0, 0)
+    fd = srota_tool_open_trunc(tmp_path, 420)
     if fd < 0
         return fd
     end
@@ -121,23 +117,22 @@ fn fs_write_atomic(path: str, content: str) -> i64 uses [Fs, Silicon]
         if written > 0
             chunk = str_sub(content, written, total)
         end
-        w = syscall(1, fd, chunk, len(chunk), 0, 0, 0)
+        w = srota_tool_write_str(fd, chunk)
         if w == -4
             continue
         end
         if w <= 0
-            syscall(3, fd, 0, 0, 0, 0, 0)
-            syscall(87, tmp_path, 0, 0, 0, 0, 0)
+            srota_tool_close(fd)
+            srota_tool_unlink(tmp_path)
             return -1
         end
         written = written + w
     end
-    // SYS_fsync = 74
-    syscall(74, fd, 0, 0, 0, 0, 0)
-    syscall(3, fd, 0, 0, 0, 0, 0)
-    rc = syscall(82, tmp_path, path, 0, 0, 0, 0)
+    srota_tool_fsync(fd)
+    srota_tool_close(fd)
+    rc = srota_tool_rename(tmp_path, path)
     if rc < 0
-        syscall(87, tmp_path, 0, 0, 0, 0, 0)
+        srota_tool_unlink(tmp_path)
         return rc
     end
     return total

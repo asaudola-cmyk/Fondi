@@ -1,21 +1,20 @@
-#![loose]
 import "utso/fondi_universe"
 import "utso/fmt"
 
-@fn math_abs(x)
-  @if x < 0 return -x @end
+fn math_abs(x: i64) -> i64
+  if x < 0 return -x end
   return x
-@end
+end
 
-@fn sigmoid(x)
-  @! fast sigmoid scaled by 10000
+fn sigmoid(x: i64) -> i64
+  // fast sigmoid scaled by 10000
   abs_x = math_abs(x)
   denom = 10000 + abs_x
   frac = (x * 10000) / denom
   return 5000 + (frac / 2)
-@end
+end
 
-@fn main()
+fn main() -> i64 uses [Io]
   println("=== Fondi Neural Network (XOR Problem) ===")
   println("Network: 2 Input -> 3 Hidden -> 1 Output")
   println("Activation: Fast Sigmoid")
@@ -159,12 +158,12 @@ import "utso/fmt"
   @end
   
   return 0
-@end
+end
 
-@fn pad_right(s, width)
-  @while str_len(s) < width
+fn pad_right(s: str, width: i64) -> str
+  while str_len(s) < width
     s = s + " "
-  @end
+  end
   return s
-@end
+end
 

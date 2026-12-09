@@ -20,6 +20,7 @@
 
 import "utso/crypto/sha256"
 import "utso/crypto/ed25519"
+include "src/srota/srota_abi.fd"
 
 fn _kp_u64_shr(x: i64, k: i64) -> i64
     if k <= 0
@@ -261,8 +262,7 @@ fn kp_write_proof_file(path: str, cert_bytes: list) -> i64 uses [Fs, Silicon]
         buf_write_byte(b, cert_bytes[i] & 255)
         i = i + 1
     end
-    // O_WRONLY (1) | O_CREAT (64) | O_TRUNC (512) = 577, mode 0644 = 420
-    fd = syscall(2, path, 577, 420, 0, 0, 0)
+    fd = srota_tool_open_trunc(path, 420)
     if fd < 0
         buf_free(b)
         return fd
@@ -270,18 +270,18 @@ fn kp_write_proof_file(path: str, cert_bytes: list) -> i64 uses [Fs, Silicon]
     ptr = buf_ptr(b)
     written = 0
     while written < n
-        nw = syscall(1, fd, ptr + written, n - written, 0, 0, 0)
+        nw = srota_tool_write(fd, ptr + written, n - written)
         if nw == -4
             continue
         end
         if nw <= 0
-            syscall(3, fd, 0, 0, 0, 0, 0)
+            srota_tool_close(fd)
             buf_free(b)
             return -1
         end
         written = written + nw
     end
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    srota_tool_close(fd)
     buf_free(b)
     return written
 end
@@ -291,17 +291,17 @@ fn kp_read_proof_file(path: str) -> list uses [Fs, Silicon]
     if len(path) == 0
         return out
     end
-    fd = syscall(2, path, 0, 0, 0, 0, 0)
+    fd = srota_tool_open_ro(path)
     if fd < 0
         return out
     end
-    tmp = syscall(9, 0, 4096, 3, 34, -1, 0)
+    tmp = srota_tool_mmap(4096)
     if tmp <= 0
-        syscall(3, fd, 0, 0, 0, 0, 0)
+        srota_tool_close(fd)
         return out
     end
     while 1 == 1
-        nr = syscall(0, fd, tmp, 4096, 0, 0, 0)
+        nr = srota_tool_read(fd, tmp, 4096)
         if nr == -4
             continue
         end
@@ -314,7 +314,7 @@ fn kp_read_proof_file(path: str) -> list uses [Fs, Silicon]
             i = i + 1
         end
     end
-    syscall(11, tmp, 4096, 0, 0, 0, 0)
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    srota_tool_munmap(tmp, 4096)
+    srota_tool_close(fd)
     return out
 end

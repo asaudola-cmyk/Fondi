@@ -6,6 +6,7 @@
 //==============================================================================
 
 include "utso/core/memory.fd"
+include "src/srota/srota_abi.fd"
 
 //── ১. মিলিসেকেন্ড স্লিপ (High-Resolution Sleep via SYS_nanosleep: Syscall 35) ──
 //WHY: Retries SYS_nanosleep on EINTR (-4) using Linux's `rem` timespec output so
@@ -25,7 +26,7 @@ fn _time_nanosleep_eintr sec nsec
     mem_write(buf, 8, nsec)
     mem_write(buf, 16, 0)
     mem_write(buf, 24, 0)
-    res = syscall(35, buf, buf + 16, 0, 0, 0, 0)
+    res = srota_tool_nanosleep(buf, buf + 16)
     while res == (0 - 4)
         r_sec = mem_read(buf, 16)
         r_nsec = mem_read(buf, 24)
@@ -37,7 +38,7 @@ fn _time_nanosleep_eintr sec nsec
         mem_write(buf, 8, r_nsec)
         mem_write(buf, 16, 0)
         mem_write(buf, 24, 0)
-        res = syscall(35, buf, buf + 16, 0, 0, 0, 0)
+        res = srota_tool_nanosleep(buf, buf + 16)
     end
     free(buf, 32)
     return res
@@ -75,7 +76,7 @@ end
 //SYS_clock_gettime: Syscall 228
 fn বর্তমান_সময়_সেকেন্ড
     ts_buf = malloc(16)
-    syscall(228, 0, ts_buf, 0, 0, 0, 0)
+    srota_tool_clock_gettime(0, ts_buf)
     sec = mem_read(ts_buf, 0)
     free(ts_buf, 16)
     return sec
@@ -87,7 +88,7 @@ fn time_now_sec
 //WHY: সাব-সেকেন্ড নির্ভুলতা ও পারফরম্যান্স বেঞ্চমার্কিংয়ের জন্য কার্নেল ন্যানোসেকেন্ড পড়া।
 fn বর্তমান_সময়_ন্যানো
     ts_buf = malloc(16)
-    syscall(228, 0, ts_buf, 0, 0, 0, 0)
+    srota_tool_clock_gettime(0, ts_buf)
     nsec = mem_read(ts_buf, 8)
     free(ts_buf, 16)
     return nsec
@@ -119,7 +120,7 @@ end
 
 fn time_monotonic_ns
     ts_buf = malloc(16)
-    syscall(228, 1, ts_buf, 0, 0, 0, 0)
+    srota_tool_clock_gettime(1, ts_buf)
     sec = mem_read(ts_buf, 0)
     nsec = mem_read(ts_buf, 8)
     free(ts_buf, 16)
@@ -326,7 +327,7 @@ end
 
 fn time_now_offset tz_offset_min
     ts_buf = malloc(16)
-    syscall(228, 0, ts_buf, 0, 0, 0, 0)
+    srota_tool_clock_gettime(0, ts_buf)
     sec = mem_read(ts_buf, 0)
     nsec = mem_read(ts_buf, 8)
     free(ts_buf, 16)
@@ -846,24 +847,24 @@ end
 
 fn time_load_tzif path
     // WHY: Reads raw binary TZif file via Linux SYS_open/SYS_lseek/SYS_read (NUL-byte safe!).
-    fd = syscall(2, path, 0, 0, 0, 0, 0)
+    fd = srota_tool_open_ro(path)
     if fd < 0
         return _tzif_invalid(path)
     end
-    sz = syscall(8, fd, 0, 2, 0, 0, 0) // SYS_lseek(fd, 0, SEEK_END)
+    sz = srota_tool_lseek(fd, 0, 2)
     if sz < 44 or sz > 1048576
-        syscall(3, fd, 0, 0, 0, 0, 0)
+        srota_tool_close(fd)
         return _tzif_invalid(path)
     end
-    syscall(8, fd, 0, 0, 0, 0, 0) // SEEK_SET
+    srota_tool_lseek(fd, 0, 0)
     buf = malloc(sz)
     if buf <= 0
-        syscall(3, fd, 0, 0, 0, 0, 0)
+        srota_tool_close(fd)
         return _tzif_invalid(path)
     end
     got = 0
     while got < sz
-        r = syscall(0, fd, buf + got, sz - got, 0, 0, 0)
+        r = srota_tool_read(fd, buf + got, sz - got)
         if r == (0 - 4)
             continue
         end
@@ -872,7 +873,7 @@ fn time_load_tzif path
         end
         got = got + r
     end
-    syscall(3, fd, 0, 0, 0, 0, 0)
+    srota_tool_close(fd)
     if got < 44
         free(buf, sz)
         return _tzif_invalid(path)

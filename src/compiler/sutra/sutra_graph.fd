@@ -1319,3 +1319,83 @@ fn sutra_graph_idx_save sutra_dir cfg_key sutra_key mod_paths
     buf_free(ob)
     return ok
 end
+
+//── 7. Stat-Cached Module Dependency Index (<sutra>/meta/deps.idx) ─────────────
+
+fn sutra_deps_idx_load dir
+    // WHY: Persists path -> "stat_sig|has_inc" (0 or 1) so incremental bundler runs
+    // skip include-scanning for unchanged leaf modules unless `--no-cache` is set.
+    paths_out = list()
+    map_out = dict()
+    if dir == 0 or len(dir) == 0 return [paths_out, map_out] end
+    dpath = dir + "/meta/deps.idx"
+    if file_exists(dpath) == 0 return [paths_out, map_out] end
+    fd = sys_open(dpath, 0, 0)
+    if fd < 0 return [paths_out, map_out] end
+    fsz = sys_lseek(fd, 0, 2)
+    sys_lseek(fd, 0, 0)
+    if fsz <= 0 or fsz > 16777216
+        sys_close(fd)
+        return [paths_out, map_out]
+    end
+    rb = sutra_read_fd_buf(fd, fsz)
+    sys_close(fd)
+    if rb == 0 return [paths_out, map_out] end
+    raw = buf_to_str(rb)
+    buf_free(rb)
+    n = len(raw)
+    i = 0
+    ls = 0
+    while i <= n
+        if i == n or (mem_byte_read(raw, i) & 255) == 10
+            if i > ls
+                line = str_sub(raw, ls, i)
+                ll = len(line)
+                if ll >= 5
+                    p1 = 0 - 1
+                    p2 = 0 - 1
+                    k = 0
+                    while k < ll
+                        if (mem_byte_read(line, k) & 255) == 124
+                            if p1 < 0 p1 = k
+                            elif p2 < 0 p2 = k
+                            end
+                        end
+                        k = k + 1
+                    end
+                    if p1 > 0 and p2 > p1 + 1 and p2 + 1 < ll
+                        mpath = str_sub(line, 0, p1)
+                        val = str_sub(line, p1 + 1, ll)
+                        if has_key(map_out, mpath) == 0
+                            push(paths_out, mpath)
+                        end
+                        map_out[mpath] = val
+                    end
+                end
+            end
+            ls = i + 1
+        end
+        i = i + 1
+    end
+    return [paths_out, map_out]
+end
+
+fn sutra_deps_idx_save dir paths_list map_dict
+    if dir == 0 or len(dir) == 0 return 0 end
+    sutra_store_init(dir)
+    dpath = dir + "/meta/deps.idx"
+    tpath = dpath + ".tmp." + str(sys_getpid())
+    ob = buf_new(4096)
+    i = 0
+    while i < len(paths_list)
+        mp = get(paths_list, i)
+        if has_key(map_dict, mp) == 1
+            rec = mp + "|" + map_dict[mp] + "\n"
+            buf_write_str(ob, rec)
+        end
+        i = i + 1
+    end
+    ok = sutra_write_ptr_atomic(tpath, dpath, buf_ptr(ob), buf_len(ob), 420)
+    buf_free(ob)
+    return ok
+end

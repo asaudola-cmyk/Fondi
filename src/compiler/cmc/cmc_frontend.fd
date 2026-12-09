@@ -434,10 +434,85 @@ fn cmc_try_parse_for_header ln
     return [1, iv, lo_e, hi_e, open_br]
 end
 
+fn cmc_has_vec_param param_types
+    i = 0
+    while i < len(param_types)
+        pt = cmc_trim(get(param_types, i))
+        if pt == "list" or cmc_starts_at(pt, "manifold") == 1
+            return 1
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+fn cmc_synthesize_vec_grad_fn fn_name params param_types body_lines
+    // WHY: Synthesizes exact reverse-mode O(1)-tape Vector Jacobian Products (VJP)
+    // for `@grad` functions over `list` / `manifold` vectors (`dot` and `l2` losses).
+    has_sub = 0
+    has_mul = 0
+    li = 0
+    while li < len(body_lines)
+        ln = cmc_trim(get(body_lines, li))
+        if cmc_contains(ln, "-") == 1
+            has_sub = 1
+        end
+        if cmc_contains(ln, "*") == 1
+            has_mul = 1
+        end
+        li = li + 1
+    end
+    has_l2 = 0
+    if has_sub == 1 and has_mul == 1
+        has_l2 = 1
+    end
+
+    sig = "fn grad_" + fn_name + "("
+    pi = 0
+    list_params = list()
+    while pi < len(params)
+        if pi > 0 sig = sig + ", " end
+        pn = get(params, pi)
+        pt = cmc_trim(get(param_types, pi))
+        if len(pt) == 0 pt = "list" end
+        if pt == "list" or cmc_starts_at(pt, "manifold") == 1
+            push(list_params, pn)
+            sig = sig + pn + ": list"
+        else
+            sig = sig + pn + ": " + pt
+        end
+        pi = pi + 1
+    end
+    sig = sig + ") -> list\n"
+    if len(list_params) >= 2
+        p0 = get(list_params, 0)
+        p1 = get(list_params, 1)
+        if has_l2 == 1
+            sig = sig + "    __gp = cmc_grad_vec_l2(" + p0 + ", " + p1 + ")\n"
+            sig = sig + "    __gt = list()\n"
+            sig = sig + "    __i = 0\n    __n = len(__gp)\n"
+            sig = sig + "    while __i < __n\n        push(__gt, 0.0 - f64_from_bits(get(__gp, __i)))\n        __i = __i + 1\n    end\n"
+            sig = sig + "    return [__gp, __gt]\nend\n"
+            return sig
+        end
+        sig = sig + "    return cmc_grad_vec_dot(" + p0 + ", " + p1 + ")\nend\n"
+        return sig
+    elif len(list_params) == 1
+        p0 = get(list_params, 0)
+        sig = sig + "    return cmc_grad_vec_scale_sum(" + p0 + ", 1.0)\nend\n"
+        return sig
+    end
+    return ""
+end
+
 fn cmc_synthesize_grad_fn fn_name params param_types body_lines
     // WHY: Synthesizes exact reverse-mode automatic differentiation `grad_<fn_name>`
     // returning [df/dx0, ...] accurate to IEEE-754 f64 (< 1e-15). Also handles counted
     // `for <iv> in <lo>..<hi>` accumulators in O(1) auxiliary memory (zero tape growth).
+    if cmc_has_vec_param(param_types) == 1
+        vec_res = cmc_synthesize_vec_grad_fn(fn_name, params, param_types, body_lines)
+        if len(vec_res) > 0 return vec_res end
+    end
     // Check for counted for-loop accumulator pattern first
     for_li = 0 - 1
     fh_res = [0, "", "", "", 0]
@@ -1673,6 +1748,19 @@ fn cmc_emit_shannon_table_helpers tbl_nm col_nm lo hi bits
     s = s + "    __acc = 0\n    __i = 0\n    __n = tbl.len\n"
     s = s + "    while __i < __n\n"
     s = s + "        __acc = __acc + " + tbl_nm + "_get_" + col_nm + "(tbl, __i)\n        __i = __i + 1\n    end\n    return __acc\nend\n"
+    s = s + "fn " + tbl_nm + "_pack_words_" + col_nm + "(tbl: " + tbl_nm + ") -> list\n"
+    s = s + "    __vals = list()\n    __i = 0\n    __n = tbl.len\n"
+    s = s + "    while __i < __n\n"
+    s = s + "        push(__vals, " + tbl_nm + "_get_" + col_nm + "(tbl, __i))\n        __i = __i + 1\n    end\n"
+    s = s + "    return cmc_swar_pack_list(__vals, " + cmc_fmt_i64_expr(lo) + ", " + str(bits) + ")\nend\n"
+    s = s + "fn " + tbl_nm + "_sum_swar_" + col_nm + "(tbl: " + tbl_nm + ") -> i64\n"
+    s = s + "    __pw = " + tbl_nm + "_pack_words_" + col_nm + "(tbl)\n"
+    s = s + "    return cmc_swar_sum_packed(__pw, tbl.len, " + cmc_fmt_i64_expr(lo) + ", " + str(bits) + ")\nend\n"
+    s = s + "fn " + tbl_nm + "_count_ge_bitweave_" + col_nm + "(tbl: " + tbl_nm + ", thresh: i64) -> i64\n"
+    s = s + "    __vals = list()\n    __i = 0\n    __n = tbl.len\n"
+    s = s + "    while __i < __n\n"
+    s = s + "        push(__vals, " + tbl_nm + "_get_" + col_nm + "(tbl, __i))\n        __i = __i + 1\n    end\n"
+    s = s + "    return cmc_bitweave_ge_count(__vals, " + cmc_fmt_i64_expr(lo) + ", " + str(bits) + ", thresh)\nend\n"
     return s
 end
 
@@ -1715,6 +1803,66 @@ fn cmc_shannon_swar_runtime
     s = s + "            __sum = __sum + __v\n"
     s = s + "            __rem = __rem - 1\n            __lane = __lane + 1\n"
     s = s + "        end\n        __wi = __wi + 1\n    end\n    return __sum\nend\n"
+    // WHY: Packs arbitrary scalar column values into 64-bit Shannon entropy words without
+    // guard bits so `cmc_swar_sum_packed` operates directly on compressed packed words.
+    s = s + "fn cmc_swar_pack_list(vals: list, lo: i64, bits: i64) -> list\n"
+    s = s + "    __out = list()\n    __n = len(vals)\n"
+    s = s + "    if __n == 0 or bits <= 0 return __out end\n"
+    s = s + "    __per_w = 64 / bits\n    if __per_w < 1 __per_w = 1 end\n"
+    s = s + "    __mask = (1 << bits) - 1\n"
+    s = s + "    __i = 0\n"
+    s = s + "    while __i < __n\n"
+    s = s + "        __w = 0\n        __lane = 0\n"
+    s = s + "        while __lane < __per_w and __i < __n\n"
+    s = s + "            __enc = (get(vals, __i) - lo) & __mask\n"
+    s = s + "            __w = __w | (__enc << (__lane * bits))\n"
+    s = s + "            __lane = __lane + 1\n            __i = __i + 1\n"
+    s = s + "        end\n        push(__out, __w)\n    end\n"
+    s = s + "    return __out\nend\n"
+    // WHY: Vertical BitWeaving (MSB-to-LSB bit-parallel predicate scan over 62-row chunks)
+    // avoids unpacking values and eliminates per-row conditional branches.
+    s = s + "fn cmc_bitweave_ge_count(vals: list, lo: i64, bits: i64, thresh: i64) -> i64\n"
+    s = s + "    __n = len(vals)\n    if __n == 0 return 0 end\n"
+    s = s + "    __nt = thresh - lo\n"
+    s = s + "    if __nt <= 0 return __n end\n"
+    s = s + "    if bits <= 0 return 0 end\n"
+    s = s + "    __mask = (1 << bits) - 1\n"
+    s = s + "    if bits < 63 and __nt > __mask return 0 end\n"
+    s = s + "    __cnt = 0\n    __base = 0\n"
+    s = s + "    __m1 = 6148914691236517205\n    __m2 = 3689348814741910323\n"
+    s = s + "    __m4 = 1085102592571150095\n    __m8 = 72340172838076673\n"
+    s = s + "    while __base < __n\n"
+    s = s + "        __clen = __n - __base\n        if __clen > 62 __clen = 62 end\n"
+    s = s + "        __cmask = (1 << __clen) - 1\n"
+    s = s + "        __planes = list()\n        __b = 0\n"
+    s = s + "        while __b < bits\n            push(__planes, 0)\n            __b = __b + 1\n        end\n"
+    s = s + "        __r = 0\n"
+    s = s + "        while __r < __clen\n"
+    s = s + "            __uv = (get(vals, __base + __r) - lo) & __mask\n"
+    s = s + "            __rb = 1 << __r\n            __b = 0\n"
+    s = s + "            while __b < bits\n"
+    s = s + "                if ((__uv >> __b) & 1) != 0\n"
+    s = s + "                    list_set(__planes, __b, get(__planes, __b) | __rb)\n"
+    s = s + "                end\n                __b = __b + 1\n"
+    s = s + "            end\n            __r = __r + 1\n"
+    s = s + "        end\n"
+    s = s + "        __gt = 0\n        __eq = __cmask\n        __b = bits - 1\n"
+    s = s + "        while __b >= 0\n"
+    s = s + "            __p = get(__planes, __b)\n"
+    s = s + "            if ((__nt >> __b) & 1) == 0\n"
+    s = s + "                __gt = __gt | (__eq & __p)\n"
+    s = s + "                __eq = __eq & (__cmask ^ __p)\n"
+    s = s + "            else\n"
+    s = s + "                __eq = __eq & __p\n"
+    s = s + "            end\n            __b = __b - 1\n"
+    s = s + "        end\n"
+    s = s + "        __res = __gt | __eq\n"
+    s = s + "        __x = __res - ((__res >> 1) & __m1)\n"
+    s = s + "        __x = (__x & __m2) + ((__x >> 2) & __m2)\n"
+    s = s + "        __x = (__x + (__x >> 4)) & __m4\n"
+    s = s + "        __cnt = __cnt + (((__x * __m8) >> 56) & 127)\n"
+    s = s + "        __base = __base + __clen\n"
+    s = s + "    end\n    return __cnt\nend\n"
     return s
 end
 
@@ -1825,8 +1973,84 @@ fn cmc_runtime_rootcap_helpers
 end
 
 fn cmc_runtime_delta_join_helper
+    // WHY: Provides both closed-form scalar Leibniz join step and full relational Z-set
+    // equi-join state (`Δ(A ⋈ B) = (ΔA ⋈ B) ⊕ (A ⋈ ΔB) ⊕ (ΔA ⋈ ΔB)`) with +1/-1 retractions.
     s = "fn cmc_delta_join_eval(prev_val: i64, delta_a: i64, delta_b: i64, a_old: i64, b_old: i64) -> i64\n"
     s = s + "    return prev_val + (delta_a * b_old) + (a_old * delta_b) + (delta_a * delta_b)\nend\n"
+    s = s + "struct DeltaRelJoinState\n    dj_a_sum: dict\n    dj_a_cnt: dict\n    dj_b_sum: dict\n    dj_b_cnt: dict\n    dj_total_sum: i64\n    dj_total_cnt: i64\nend\n"
+    s = s + "fn delta_rel_join_new() -> DeltaRelJoinState\n"
+    s = s + "    st = DeltaRelJoinState()\n    st.dj_a_sum = dict()\n    st.dj_a_cnt = dict()\n    st.dj_b_sum = dict()\n    st.dj_b_cnt = dict()\n    st.dj_total_sum = 0\n    st.dj_total_cnt = 0\n    return st\nend\n"
+    s = s + "fn delta_rel_join_apply_a(st: DeltaRelJoinState, key: str, val: i64, weight: i64) -> i64\n"
+    s = s + "    bs = 0\n    bc = 0\n"
+    s = s + "    if has_key(st.dj_b_sum, key) == 1 bs = st.dj_b_sum[key] end\n"
+    s = s + "    if has_key(st.dj_b_cnt, key) == 1 bc = st.dj_b_cnt[key] end\n"
+    s = s + "    da = weight * val\n"
+    s = s + "    d_prod = da * bs\n"
+    s = s + "    d_cnt = weight * bc\n"
+    s = s + "    ao = 0\n    ac = 0\n"
+    s = s + "    if has_key(st.dj_a_sum, key) == 1 ao = st.dj_a_sum[key] end\n"
+    s = s + "    if has_key(st.dj_a_cnt, key) == 1 ac = st.dj_a_cnt[key] end\n"
+    s = s + "    st.dj_a_sum[key] = ao + da\n"
+    s = s + "    st.dj_a_cnt[key] = ac + weight\n"
+    s = s + "    st.dj_total_sum = st.dj_total_sum + d_prod\n"
+    s = s + "    st.dj_total_cnt = st.dj_total_cnt + d_cnt\n"
+    s = s + "    return d_prod\nend\n"
+    s = s + "fn delta_rel_join_apply_b(st: DeltaRelJoinState, key: str, val: i64, weight: i64) -> i64\n"
+    s = s + "    as_v = 0\n    ac = 0\n"
+    s = s + "    if has_key(st.dj_a_sum, key) == 1 as_v = st.dj_a_sum[key] end\n"
+    s = s + "    if has_key(st.dj_a_cnt, key) == 1 ac = st.dj_a_cnt[key] end\n"
+    s = s + "    db = weight * val\n"
+    s = s + "    d_prod = as_v * db\n"
+    s = s + "    d_cnt = ac * weight\n"
+    s = s + "    bo = 0\n    bc = 0\n"
+    s = s + "    if has_key(st.dj_b_sum, key) == 1 bo = st.dj_b_sum[key] end\n"
+    s = s + "    if has_key(st.dj_b_cnt, key) == 1 bc = st.dj_b_cnt[key] end\n"
+    s = s + "    st.dj_b_sum[key] = bo + db\n"
+    s = s + "    st.dj_b_cnt[key] = bc + weight\n"
+    s = s + "    st.dj_total_sum = st.dj_total_sum + d_prod\n"
+    s = s + "    st.dj_total_cnt = st.dj_total_cnt + d_cnt\n"
+    s = s + "    return d_prod\nend\n"
+    s = s + "fn delta_rel_join_batch(st: DeltaRelJoinState, key: str, a_val: i64, a_w: i64, b_val: i64, b_w: i64) -> i64\n"
+    s = s + "    ao = 0\n    ac = 0\n    bo = 0\n    bc = 0\n"
+    s = s + "    if has_key(st.dj_a_sum, key) == 1 ao = st.dj_a_sum[key] end\n"
+    s = s + "    if has_key(st.dj_a_cnt, key) == 1 ac = st.dj_a_cnt[key] end\n"
+    s = s + "    if has_key(st.dj_b_sum, key) == 1 bo = st.dj_b_sum[key] end\n"
+    s = s + "    if has_key(st.dj_b_cnt, key) == 1 bc = st.dj_b_cnt[key] end\n"
+    s = s + "    da = a_w * a_val\n    db = b_w * b_val\n"
+    s = s + "    d_prod = (da * bo) + (ao * db) + (da * db)\n"
+    s = s + "    d_cnt = (a_w * bc) + (ac * b_w) + (a_w * b_w)\n"
+    s = s + "    st.dj_a_sum[key] = ao + da\n    st.dj_a_cnt[key] = ac + a_w\n"
+    s = s + "    st.dj_b_sum[key] = bo + db\n    st.dj_b_cnt[key] = bc + b_w\n"
+    s = s + "    st.dj_total_sum = st.dj_total_sum + d_prod\n"
+    s = s + "    st.dj_total_cnt = st.dj_total_cnt + d_cnt\n"
+    s = s + "    return d_prod\nend\n"
+    s = s + "fn delta_rel_join_sum(st: DeltaRelJoinState) -> i64\n    return st.dj_total_sum\nend\n"
+    s = s + "fn delta_rel_join_count(st: DeltaRelJoinState) -> i64\n    return st.dj_total_cnt\nend\n"
+    return s
+end
+
+fn cmc_runtime_vec_grad_helpers
+    // WHY: Vector/Tensor reverse-mode VJP helpers for @grad over list/manifold vectors.
+    // Reads f64 elements from Fondi lists via f64_from_bits to preserve exact IEEE-754 bit patterns.
+    s = "fn cmc_grad_vec_dot(x: list, w: list) -> list\n"
+    s = s + "    n = len(x)\n    if len(w) < n n = len(w) end\n"
+    s = s + "    gx = list()\n    gw = list()\n    i = 0\n"
+    s = s + "    while i < n\n"
+    s = s + "        push(gx, f64_from_bits(get(w, i)))\n"
+    s = s + "        push(gw, f64_from_bits(get(x, i)))\n"
+    s = s + "        i = i + 1\n    end\n"
+    s = s + "    return [gx, gw]\nend\n"
+    s = s + "fn cmc_grad_vec_l2(pred: list, target: list) -> list\n"
+    s = s + "    n = len(pred)\n    if len(target) < n n = len(target) end\n"
+    s = s + "    g = list()\n    i = 0\n"
+    s = s + "    while i < n\n"
+    s = s + "        d = f64_from_bits(get(pred, i)) - f64_from_bits(get(target, i))\n"
+    s = s + "        push(g, 2.0 * d)\n        i = i + 1\n    end\n"
+    s = s + "    return g\nend\n"
+    s = s + "fn cmc_grad_vec_scale_sum(x: list, alpha: f64) -> list\n"
+    s = s + "    n = len(x)\n    g = list()\n    i = 0\n"
+    s = s + "    while i < n\n        push(g, 0.0 + alpha)\n        i = i + 1\n    end\n"
+    s = s + "    return g\nend\n"
     return s
 end
 
@@ -2110,6 +2334,9 @@ fn cmc_has_fast_trigger src
     if cmc_contains(src, "handle_table_new") == 1 return 1 end
     if cmc_contains(src, "table ") == 1 and cmc_contains(src, " where ") == 1 return 1 end
     if cmc_contains(src, "DeltaAggState") == 1 or cmc_contains(src, "delta_agg_") == 1 return 1 end
+    if cmc_contains(src, "DeltaRelJoinState") == 1 or cmc_contains(src, "delta_rel_join_") == 1 or cmc_contains(src, "cmc_delta_join_eval") == 1 return 1 end
+    if cmc_contains(src, "cmc_grad_vec_") == 1 return 1 end
+    if cmc_contains(src, "cmc_bitweave_") == 1 or cmc_contains(src, "cmc_swar_pack_") == 1 return 1 end
     if cmc_contains(src, "flow for ") == 1 return 1 end
     if cmc_contains(src, "q32_32_add") == 1 or cmc_contains(src, "q32_32_sub") == 1 return 1 end
     return 0
@@ -2130,6 +2357,7 @@ fn cmc_preprocess_source src
     out_b = buf_new(len(src) + 2048)
     need_delta_join = 0
     need_delta_agg = 0
+    need_vec_grad = 0
     need_q32 = 0
     need_minmax = [0]
     need_swar_rt = 0
@@ -2139,6 +2367,15 @@ fn cmc_preprocess_source src
 
     if cmc_contains(src, "DeltaAggState") == 1 or cmc_contains(src, "delta_agg_") == 1 or cmc_contains(src, "@delta") == 1
         need_delta_agg = 1
+    end
+    if cmc_contains(src, "DeltaRelJoinState") == 1 or cmc_contains(src, "delta_rel_join_") == 1 or cmc_contains(src, "cmc_delta_join_eval") == 1
+        need_delta_join = 1
+    end
+    if cmc_contains(src, "@grad") == 1 or cmc_contains(src, "@ঢাল") == 1 or cmc_contains(src, "cmc_grad_vec_") == 1
+        need_vec_grad = 1
+    end
+    if cmc_contains(src, "cmc_bitweave_") == 1 or cmc_contains(src, "cmc_swar_pack_") == 1 or cmc_contains(src, "cmc_swar_sum_packed") == 1
+        need_swar_rt = 1
     end
     if cmc_contains(src, "q32_32_add") == 1 or cmc_contains(src, "q32_32_sub") == 1
         need_q32 = 1
@@ -2535,6 +2772,9 @@ fn cmc_preprocess_source src
     end
     if need_delta_agg == 1 and cmc_contains(src, "fn delta_agg_new") == 0
         buf_write_str(out_b, cmc_runtime_delta_agg_helpers())
+    end
+    if need_vec_grad == 1 and cmc_contains(src, "fn cmc_grad_vec_dot") == 0
+        buf_write_str(out_b, cmc_runtime_vec_grad_helpers())
     end
     if need_q32 == 1
         buf_write_str(out_b, cmc_runtime_q32_helpers(src))

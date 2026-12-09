@@ -1,88 +1,86 @@
-#![loose]
 //==============================================================================
 // FONDI LIVE PRODUCTION WEB SERVICE & REST API (examples/live_web_server.fd)
-//100% Pure Fondi — 0% Libc, 0% External Web Frameworks, 0% Bash
+// 100% Pure Fondi — 0% Libc, 0% External Web Frameworks, 0% Bash
 //==============================================================================
-////WHY: Demonstrates Fondi's capability to run high-efficiency, zero-dependency
-//web microservices on bare Linux silicon. Directly utilizes kernel sockets
-//(sys_socket, sys_bind, sys_listen, sys_accept, sys_read, sys_write, sys_close)
-//with SO_REUSEADDR port binding and sub-millisecond response latency.
+// WHY: Demonstrates Fondi's capability to run high-efficiency, zero-dependency
+// web microservices on bare Linux silicon. Directly utilizes kernel sockets
+// with SO_REUSEADDR port binding and sub-millisecond response latency.
 
 import "utso/net/tcp_server"
 import "utso/string"
 
 //── 1. HTTP Request Lexer & Parser ──────────────────────────────────────────
 
-@fn parse_method(request)
+fn parse_method(request: str) -> str
   // WHY: Extracts HTTP method (GET, POST, etc.) from standard HTTP/1.1 request line.
   req_len = str_len(request)
   i = 0
-  @while i < req_len
+  while i < req_len
     c = char_at(request, i)
-    @if c == " "
+    if c == " "
       return str_substr(request, 0, i)
-    @end
+    end
     i = i + 1
-  @end
+  end
   return "GET"
-@end
+end
 
-@fn parse_path(request)
+fn parse_path(request: str) -> str
   // WHY: Isolates requested URI path before optional HTTP query strings.
   req_len = str_len(request)
   i = 0
-  @while i < req_len
-    @if char_at(request, i) == " "
+  while i < req_len
+    if char_at(request, i) == " "
       i = i + 1
       j = i
-      @while j < req_len
+      while j < req_len
         c = char_at(request, j)
-        @if c == " " || c == "?"
+        if c == " " or c == "?"
           return str_substr(request, i, j)
-        @end
+        end
         j = j + 1
-      @end
+      end
       return str_substr(request, i, req_len)
-    @end
+    end
     i = i + 1
-  @end
+  end
   return "/"
-@end
+end
 
 //── 2. HTTP Response Synthesizer ─────────────────────────────────────────────
 
-@fn http_response(status, content_type, body)
+fn http_response(status: str, content_type: str, body: str) -> str uses [Net]
   // WHY: Constructs fully RFC-compliant HTTP/1.1 response header with keep-alive/close semantics.
   header = "HTTP/1.1 " + status + "\r\n"
-  header = header + "Server: Fondi-native-Silicon/1.0.0 (x86_64-linux)\r\n"
+  header = header + "Server: Fondi-native-Silicon/0.0.01 (x86_64-linux)\r\n"
   header = header + "Content-Type: " + content_type + "; charset=utf-8\r\n"
   header = header + "Content-Length: " + int_to_str(str_len(body)) + "\r\n"
   header = header + "Connection: close\r\n"
   header = header + "Access-Control-Allow-Origin: *\r\n"
   header = header + "\r\n"
   return header + body
-@end
+end
 
 //── 3. High-Performance Compute Benchmark ────────────────────────────────────
 
-@fn compute_fib(n)
+fn compute_fib(n: i64) -> i64
   // WHY: Pure recursive and arithmetic workload to benchmark silicon execution speed.
-  @if n <= 1 return n @end
+  if n <= 1 return n end
   a = 0
   b = 1
   i = 2
-  @while i <= n
+  while i <= n
     c = a + b
     a = b
     b = c
     i = i + 1
-  @end
+  end
   return b
-@end
+end
 
 //── 4. Silicon SSR HTML5 Dashboard Renderer ──────────────────────────────────
 
-@fn render_html_dashboard(req_count, uptime_sec)
+fn render_html_dashboard(req_count: i64, uptime_sec: i64) -> str
   // WHY: Server-side rendered (SSR) reactive HTML5 dashboard showcasing system metrics.
   html = "<!DOCTYPE html><html lang='en'><head>"
   html = html + "<meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1.0'>"
@@ -117,11 +115,11 @@ import "utso/string"
   html = html + "<footer>Powered by Fondi Language Silicon Stack &bull; Universe Core Net</footer>"
   html = html + "</div></body></html>"
   return html
-@end
+end
 
 //── 5. Request Router & Dispatcher ───────────────────────────────────────────
 
-@fn handle_request(method, path, req_count, start_ms)
+fn handle_request(method: str, path: str, req_count: i64, start_ms: i64) -> str uses [Clock, Net]
   now_ms = clock_ms()
   uptime_sec = (now_ms - start_ms) / 1000
 
@@ -178,11 +176,11 @@ import "utso/string"
   // Route 5: 404 Not Found Fallback
   not_found = "{\"error\":\"Not Found\",\"path\":\"" + path + "\",\"code\":404}"
   return http_response("404 Not Found", "application/json", not_found)
-@end
+end
 
 //── 6. Main Server Entry Point ───────────────────────────────────────────────
 
-@fn main()
+fn main() -> i64 uses [Io, Net, Clock]
   args = argv()
   argc = len(args)
   port = 8088
@@ -276,4 +274,4 @@ import "utso/string"
   tcp_server_close(server)
   println(" Server shutdown cleanly. All kernel descriptors released.")
   return 0
-@end
+end

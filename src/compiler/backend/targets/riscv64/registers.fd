@@ -194,14 +194,16 @@ fn rv64_get_callee_saved_registers
 
 fn test_rv64_registers_subsystem
     // Verify x0 is hardwired zero
-    if RV64_REG_ZERO != 0 or rv64_reg_abi_name(0) != "zero"
+    if RV64_REG_ZERO() != 0 or rv64_reg_abi_name(0) != "zero"
         say "FAIL: x0 zero register invalid"
         return 0
+    end
 
     // Verify FP is x8 / s0
-    if RV64_REG_FP != 8 or rv64_reg_from_abi_name("fp") != 8 or rv64_reg_from_abi_name("s0") != 8
+    if RV64_REG_FP() != 8 or rv64_reg_from_abi_name("fp") != 8 or rv64_reg_from_abi_name("s0") != 8
         say "FAIL: FP / s0 mapping invalid"
         return 0
+    end
 
     // Verify callee-saved checks
     if rv64_is_callee_saved(8) != 1 or rv64_is_callee_saved(18) != 1 or rv64_is_callee_saved(10) != 0

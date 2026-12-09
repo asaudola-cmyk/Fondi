@@ -282,8 +282,20 @@
   return 0 - acc
 @end
 
-@fn str_parse_int(s)
-  @! Strict signed integer parser returning { ok: 1/0, value: i64 }
+struct StrParseIntResult
+  spi_ok: i64
+  spi_value: i64
+end
+
+@fn _str_parse_int_make(ok_v: i64, val_v: i64) -> StrParseIntResult
+  r = StrParseIntResult()
+  r.spi_ok = ok_v
+  r.spi_value = val_v
+  return r
+end
+
+@fn str_parse_int(s: str) -> StrParseIntResult
+  @! Strict signed integer parser returning StrParseIntResult { ok: 1/0, value: i64 }
   @! WHY: Rejects empty or trailing-garbage strings while supporting whitespace and INT64_MIN.
   n = str_len(s)
   i = 0
@@ -296,7 +308,7 @@
     @end
   @end
   @if i >= n
-    return { ok: 0, value: 0 }
+    return _str_parse_int_make(0, 0)
   @end
 
   negative = 0
@@ -327,18 +339,18 @@
     @if tch == 32 || tch == 9 || tch == 10 || tch == 13
       i = i + 1
     @else
-      return { ok: 0, value: 0 }
+      return _str_parse_int_make(0, 0)
     @end
   @end
 
   @if has_digit == 0
-    return { ok: 0, value: 0 }
+    return _str_parse_int_make(0, 0)
   @end
   val = acc
   @if negative == 0
     val = 0 - acc
   @end
-  return { ok: 1, value: val }
+  return _str_parse_int_make(1, val)
 @end
 
 //WHY: Canonical string_to_int parser returning integer representation of string s

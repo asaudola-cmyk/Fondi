@@ -31,6 +31,7 @@
 import "utso/core/string"
 import "utso/core/collections"
 import "utso/net/tls/tls13"
+import "utso/core/io"
 
 @! ----------------------------------------------------------------------------
 @! 1. DATA STRUCTURES (@struct)
@@ -1444,4 +1445,145 @@ import "utso/net/tls/tls13"
   wire = quic_frame_encode_stream(stream_id, offset, data_bytes, fin)
   parsed = quic_parse_frame(wire, 0)
   return parsed.parse_frame
+@end
+
+@! ----------------------------------------------------------------------------
+@! 9. LIVE UDP WIRE TRANSPORT & AEAD LOOPBACK EXCHANGE (Srota HAL)
+@! ----------------------------------------------------------------------------
+
+@fn _quic_fill_sockaddr_loopback(sa, port)
+  i = 0
+  @while i < 16
+    mem_byte_write(sa, i, 0)
+    i = i + 1
+  @end
+  // AF_INET = 2 (LE u16), sin_port (BE u16), 127.0.0.1
+  mem_byte_write(sa, 0, 2)
+  mem_byte_write(sa, 1, 0)
+  mem_byte_write(sa, 2, (port >> 8) & 255)
+  mem_byte_write(sa, 3, port & 255)
+  mem_byte_write(sa, 4, 127)
+  mem_byte_write(sa, 5, 0)
+  mem_byte_write(sa, 6, 0)
+  mem_byte_write(sa, 7, 1)
+  return 0
+@end
+
+@fn quic_udp_socket()
+  // WHY: Opens an AF_INET (2) SOCK_DGRAM (2) UDP socket via Srota HAL with SO_REUSEADDR & 2s SO_RCVTIMEO.
+  fd = srota_tool_socket(2, 2, 0)
+  @if fd >= 0
+    opt = alloc(8)
+    mem_write(opt, 0, 1)
+    srota_tool_setsockopt(fd, 1, 2, opt, 4)
+    free(opt)
+    tv = alloc(16)
+    mem_write(tv, 0, 2)
+    mem_write(tv, 8, 0)
+    srota_tool_setsockopt(fd, 1, 20, tv, 16)
+    free(tv)
+  @end
+  return fd
+@end
+
+@fn quic_udp_bind_loopback(fd, port)
+  @if fd < 0 return -1 @end
+  sa = alloc(16)
+  _quic_fill_sockaddr_loopback(sa, port)
+  rc = srota_tool_bind(fd, sa, 16)
+  free(sa)
+  return rc
+@end
+
+@fn quic_udp_send_loopback(fd, port, payload_bytes)
+  @if fd < 0 return -1 @end
+  n = payload_bytes.len()
+  @if n <= 0 return 0 @end
+  buf = alloc(n + 8)
+  i = 0
+  @while i < n
+    mem_byte_write(buf, i, payload_bytes[i] & 255)
+    i = i + 1
+  @end
+  sa = alloc(16)
+  _quic_fill_sockaddr_loopback(sa, port)
+  sent = srota_tool_sendto(fd, buf, n, 0, sa, 16)
+  free(sa)
+  free(buf)
+  return sent
+@end
+
+@fn quic_udp_recv_bytes(fd, max_len)
+  @if fd < 0 || max_len <= 0 return [] @end
+  buf = alloc(max_len + 8)
+  nr = srota_tool_recvfrom(fd, buf, max_len, 0, 0, 0)
+  out = []
+  @if nr > 0
+    i = 0
+    @while i < nr
+      out = out.push(mem_byte_read(buf, i) & 255)
+      i = i + 1
+    @end
+  @end
+  free(buf)
+  return out
+@end
+
+@fn quic_udp_close(fd)
+  @if fd >= 0
+    return srota_tool_close(fd)
+  @end
+  return 0
+@end
+
+@fn quic_udp_loopback_exchange(port, payload_str)
+  // WHY: Real kernel-level UDP socket roundtrip over 127.0.0.1 carrying an
+  // RFC 9000/9001 AEAD-protected & header-protected QUIC short-header STREAM packet.
+  rx_fd = quic_udp_socket()
+  @if rx_fd < 0 return "" @end
+  @if quic_udp_bind_loopback(rx_fd, port) < 0
+    quic_udp_close(rx_fd)
+    return ""
+  @end
+  tx_fd = quic_udp_socket()
+  @if tx_fd < 0
+    quic_udp_close(rx_fd)
+    return ""
+  @end
+
+  k32 = []
+  hp32 = []
+  ki = 0
+  @while ki < 32
+    k32 = k32.push((ki * 7 + 17) & 255)
+    hp32 = hp32.push((ki * 13 + 91) & 255)
+    ki = ki + 1
+  @end
+  iv12 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+  dcid = [171, 205, 239, 1, 35, 69, 103, 137]
+  pkt_num = 7
+  pn_len = 2
+  pn_off = 1 + dcid.len()
+  hdr = quic_pack_short_header(dcid, pkt_num, pn_len, 0, 0, [])
+  pbytes = tls_string_to_bytes(payload_str)
+  frame = quic_frame_encode_stream(4, 0, pbytes, 1)
+  wire_pkt = quic_aead_protect_packet(k32, iv12, hp32, hdr, pkt_num, pn_off, pn_len, frame)
+
+  sent = quic_udp_send_loopback(tx_fd, port, wire_pkt)
+  @if sent <= 0
+    quic_udp_close(tx_fd)
+    quic_udp_close(rx_fd)
+    return ""
+  @end
+
+  rx_pkt = quic_udp_recv_bytes(rx_fd, 4096)
+  quic_udp_close(tx_fd)
+  quic_udp_close(rx_fd)
+
+  @if rx_pkt.len() < 24 return "" @end
+  unp = quic_aead_unprotect_packet(k32, iv12, hp32, rx_pkt, pn_off)
+  @if unp.ok != 1 || unp.pn != pkt_num return "" @end
+  pf = quic_parse_frame(unp.plaintext, 0)
+  @if pf.parse_is_valid != 1 return "" @end
+  return tls_bytes_to_string(pf.parse_frame.frame_data)
 @end

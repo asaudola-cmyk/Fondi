@@ -1469,7 +1469,6 @@ import "compiler/frontend/ast/ast_node"
   // 3. If Statement (also handles `match` statements with stmt.op == "match")
   @if str_eq(k, "If") == 1 || str_eq(k, "IfStmt") == 1
     cond_node = stmt.condition
-    @if cond_node == 0 cond_node = stmt.cond @end
     c_type = TYPE_ID_ANY()
     @if cond_node != 0
       c_type = tc_check_expr(tc, cond_node)
@@ -1516,7 +1515,6 @@ import "compiler/frontend/ast/ast_node"
   // 4. While Loop Statement
   @if str_eq(k, "While") == 1 || str_eq(k, "WhileLoop") == 1
     cond_node = stmt.condition
-    @if cond_node == 0 cond_node = stmt.cond @end
     @if cond_node != 0
       c_type = tc_check_expr(tc, cond_node)
       @if c_type != TYPE_ID_BOOL() && type_is_numeric(tc.tc_reg, c_type) == 0 && c_type != TYPE_ID_ANY() && c_type != TYPE_ID_UNKNOWN() && c_type != 0
@@ -1542,7 +1540,6 @@ import "compiler/frontend/ast/ast_node"
   @if str_eq(k, "For") == 1 || str_eq(k, "ForLoop") == 1
     // WHY: Type check iterable expression and define induction variable in loop body scope
     iter_node = stmt.iterable
-    @if iter_node == 0 iter_node = stmt.iter @end
     @if iter_node != 0
       tc_check_expr(tc, iter_node)
     @end

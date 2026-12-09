@@ -1,14 +1,15 @@
-#![loose]
 //==============================================================================
 // FONDI EXAMPLE: COMMAND LINE ARGUMENTS (examples/args_demo.fd)
-// 100% Pure Fondi First 1.0.0
+// 100% Pure Fondi 0.0.01
 //==============================================================================
 
-fn main argc argv
+fn main(argc: i64, argv: list) -> i64 uses [Io]
     say "Args count: " + str(argc)
     i = 0
     while i < argc
         say "  argv[" + str(i) + "] = " + str(get(argv, i))
         i = i + 1
+    end
     say "Done!"
     return 0
+end

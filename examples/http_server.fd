@@ -1,50 +1,49 @@
-#![loose]
 import "utso/net/tcp_server"
 
-@fn parse_method(request)
+fn parse_method(request: str) -> str
   i = 0
-  @while i < str_len(request)
+  while i < str_len(request)
     c = char_at(request, i)
-    @if c == 32
+    if c == 32
       return str_substr(request, 0, i)
-    @end
+    end
     i = i + 1
-  @end
+  end
   return "GET"
-@end
+end
 
-@fn parse_path(request)
-  @! Find first space (end of method)
+fn parse_path(request: str) -> str
+  // Find first space (end of method)
   i = 0
-  @while i < str_len(request)
-    @if char_at(request, i) == 32
+  while i < str_len(request)
+    if char_at(request, i) == 32
       i = i + 1
       j = i
-      @while j < str_len(request)
-        @if char_at(request, j) == 32
+      while j < str_len(request)
+        if char_at(request, j) == 32
           return str_substr(request, i, j)
-        @end
+        end
         j = j + 1
-      @end
+      end
       return str_substr(request, i, str_len(request))
-    @end
+    end
     i = i + 1
-  @end
+  end
   return "/"
-@end
+end
 
-@fn http_response(status, content_type, body)
+fn http_response(status: str, content_type: str, body: str) -> str uses [Net]
   header = "HTTP/1.1 " + status + "\r\n"
   header = header + "Content-Type: " + content_type + "\r\n"
   header = header + "Content-Length: " + int_to_str(str_len(body)) + "\r\n"
   header = header + "Connection: close\r\n"
-  header = header + "Server: Fondi/2.0\r\n"
+  header = header + "Server: Fondi/0.0.01\r\n"
   header = header + "\r\n"
   return header + body
-@end
+end
 
-@fn handle_request(path)
-  @if path == "/"
+fn handle_request(path: str) -> str uses [Net]
+  if path == "/"
     body = "<!DOCTYPE html><html><head><title>Fondi HTTP Server</title></head>"
     body = body + "<body><h1>Fondi is the Universe</h1>"
     body = body + "<p>This HTTP server is written entirely in Fondi.</p>"
@@ -54,22 +53,22 @@ import "utso/net/tcp_server"
     body = body + "<li><a href='/hello'>/hello</a></li></ul>"
     body = body + "</body></html>"
     return http_response("200 OK", "text/html", body)
-  @end
-  @if path == "/api/status"
+  end
+  if path == "/api/status"
     body = "{\"status\": \"ok\", \"lang\": \"fondi\", \"version\": \"0.0.01\", \"universe\": true}"
     return http_response("200 OK", "application/json", body)
-  @end
-  @if path == "/api/version"
+  end
+  if path == "/api/version"
     body = "{\"name\": \"Fondi\", \"version\": \"0.0.01\", \"codename\": \"Universe\", \"modules\": 612}"
     return http_response("200 OK", "application/json", body)
-  @end
-  @if path == "/hello"
+  end
+  if path == "/hello"
     return http_response("200 OK", "text/plain", "Hello from Fondi! Fondi is the Universe.")
-  @end
+  end
   return http_response("404 Not Found", "text/plain", "Not found: " + path)
-@end
+end
 
-@fn main()
+fn main() -> i64 uses [Io, Net]
   port = 8080
   println("Fondi HTTP Server starting on port " + int_to_str(port) + "...")
   println("Visit: http://localhost:" + int_to_str(port))
@@ -110,4 +109,4 @@ import "utso/net/tcp_server"
   
   server = tcp_server_close(server)
   return 0
-@end
+end

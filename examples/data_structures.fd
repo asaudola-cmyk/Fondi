@@ -1,61 +1,74 @@
-#![loose]
 //==============================================================================
 // FONDI EXAMPLE: DATA STRUCTURES (examples/data_structures.fd)
-// 100% Pure Fondi First 1.0.0
+// 100% Pure Fondi 0.0.01
 //==============================================================================
 
 struct ListNode
-    val
-    next_ptr
+    val: i64
+    next_ptr: i64
+end
 
 struct BSTNode
-    bst_val
-    bst_left
-    bst_right
+    bst_val: i64
+    bst_left: i64
+    bst_right: i64
+end
 
-fn list_sum values
+fn list_sum(values: list) -> i64
     total = 0
     i = 0
     vlen = len(values)
     while i < vlen
         total = total + get(values, i)
         i = i + 1
+    end
     return total
+end
 
-fn list_reverse arr
+fn list_reverse(arr: list) -> list
     result = list()
     alen = len(arr)
     i = alen - 1
     while i >= 0
         push(result, get(arr, i))
         i = i - 1
+    end
     return result
+end
 
-fn bst_insert bst val
+fn bst_insert(bst: list, val: i64) -> list
     push(bst, val)
     return bst
+end
 
-fn bst_contains bst val
+fn bst_contains(bst: list, val: i64) -> i64
     i = 0
     blen = len(bst)
     while i < blen
         if get(bst, i) == val
             return 1
+        end
         i = i + 1
+    end
     return 0
+end
 
-fn print_list arr label
+fn print_list(arr: list, label: str) -> i64 uses [Io]
     s = label + ": "
     i = 0
     alen = len(arr)
     while i < alen
         if i > 0
             s = s + " -> "
+        end
         s = s + str(get(arr, i))
         i = i + 1
+    end
     say s
+    return 0
+end
 
-fn main
+fn main() -> i64 uses [Io]
     say "=== Data Structures in Fondi ==="
     say ""
     
@@ -84,5 +97,4 @@ fn main
     say "BST contains 30: " + str(bst_contains(bst, 30))
     say "BST contains 99: " + str(bst_contains(bst, 99))
     return 0
-
-main()
+end

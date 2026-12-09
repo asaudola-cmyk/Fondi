@@ -1070,7 +1070,7 @@ import "utso/core/string"
   pool_ptr = sys_mmap(0, total_sz, 3, 34, -1, 0)
   @if pool_ptr <= 0 return 0 @end
 
-  p_mmsg = pool_ptr
+  p_mmsg = pool_ptr + 0
   p_iov = p_mmsg + mmsg_sz
   p_addr = p_iov + iov_sz
   p_data = p_addr + addr_sz

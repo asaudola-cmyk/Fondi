@@ -128,7 +128,6 @@ import "compiler/frontend/ast/ast_node"
     @if expr.func != 0 && (str_eq(expr.func.kind, "Variable") == 1 || str_eq(expr.func.kind, "IDENT") == 1 || str_eq(expr.func.kind, "Identifier") == 1)
       cn = expr.func.name
     @end
-    @if cn == "" && expr.callee != 0 cn = expr.callee.name @end
     @if cn == "" cn = expr.name @end
     @if cn != "" && has_key(oc.oc_linear_structs, cn) == 1
       return 1
@@ -618,7 +617,6 @@ import "compiler/frontend/ast/ast_node"
     @if expr.func != 0 && (str_eq(expr.func.kind, "Variable") == 1 || str_eq(expr.func.kind, "IDENT") == 1 || str_eq(expr.func.kind, "Identifier") == 1)
       cn = expr.func.name
     @end
-    @if cn == "" && expr.callee != 0 cn = expr.callee.name @end
     @if cn == "" cn = expr.name @end
     @if str_eq(cn, "alloc") == 1 || str_eq(cn, "malloc") == 1 || str_eq(cn, "sys_alloc") == 1 || str_eq(cn, "sys_mmap") == 1 || str_eq(cn, "mem_alloc") == 1 || str_eq(cn, "slab_alloc") == 1 || str_eq(cn, "heap_alloc") == 1 || str_eq(cn, "buffer_alloc") == 1 || str_eq(cn, "buf_new") == 1 || str_eq(cn, "byte_buf_new") == 1 || str_eq(cn, "বরাদ্দ") == 1 || str_eq(cn, "মেমরি_বরাদ্দ") == 1 || str_eq(cn, "বাফার_তৈরি") == 1
       return 1
@@ -636,7 +634,6 @@ import "compiler/frontend/ast/ast_node"
     @if expr.func != 0 && (str_eq(expr.func.kind, "Variable") == 1 || str_eq(expr.func.kind, "IDENT") == 1 || str_eq(expr.func.kind, "Identifier") == 1)
       cn = expr.func.name
     @end
-    @if cn == "" && expr.callee != 0 cn = expr.callee.name @end
     @if cn == "" cn = expr.name @end
     @if cn != "" && oc.oc_struct_map != 0 && has_key(oc.oc_struct_map, cn) == 1
       return 1
@@ -707,8 +704,6 @@ import "compiler/frontend/ast/ast_node"
     @if str_eq(fk, "Variable") == 1 || str_eq(fk, "IDENT") == 1 || str_eq(fk, "Identifier") == 1 || str_eq(fk, "MemberAccess") == 1 || str_eq(fk, "FieldAccess") == 1
       cn = expr.func.name
     @end
-  @elif expr.callee != 0
-    cn = expr.callee.name
   @end
   @if cn == "" cn = expr.name @end
   return cn
@@ -1127,8 +1122,6 @@ import "compiler/frontend/ast/ast_node"
         // Indirect call callee (e.g. `fns[0](10)`): check callee expression for moved reads
         oc_analyze_expr(oc, expr.func)
       @end
-    @elif expr.callee != 0
-      cname = expr.callee.name
     @end
     @if cname == "" cname = expr.name @end
     call_args = expr.args

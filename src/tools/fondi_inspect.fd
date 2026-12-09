@@ -89,42 +89,42 @@ fn silicon_mem_byte_read ptr off
     return mem_byte_read(ptr, off)
 
 fn silicon_alloc_raw size
-    return syscall(9, 0, size, 3, 34, -1, 0)
+    return srota_tool_mmap(size)
 
 fn silicon_free_raw ptr size
-    return syscall(11, ptr, size, 0, 0, 0, 0)
+    return srota_tool_munmap(ptr, size)
 
 fn silicon_open_ro path
-    return syscall(2, path, 0, 0, 0, 0, 0)
+    return srota_tool_open_ro(path)
 
 fn silicon_open_trunc path
-    return syscall(2, path, 577, 420, 0, 0, 0)
+    return srota_tool_open_trunc(path, 420)
 
 fn silicon_read_fd fd buf cap
-    return syscall(0, fd, buf, cap, 0, 0, 0)
+    return srota_tool_read(fd, buf, cap)
 
 fn silicon_write_fd fd buf cnt
-    return syscall(1, fd, buf, cnt, 0, 0, 0)
+    return srota_tool_write(fd, buf, cnt)
 
 fn silicon_close_fd fd
-    return syscall(3, fd, 0, 0, 0, 0, 0)
+    return srota_tool_close(fd)
 
 fn silicon_lseek_fd fd off whence
-    return syscall(8, fd, off, whence, 0, 0, 0)
+    return srota_tool_lseek(fd, off, whence)
 
 fn silicon_unlink path
-    return syscall(87, path, 0, 0, 0, 0, 0)
+    return srota_tool_unlink(path)
 
 fn silicon_access_ok path
-    if syscall(21, path, 0, 0, 0, 0, 0) == 0
+    if srota_tool_access(path, 0) == 0
         return 1
     return 0
 
 fn silicon_getpid
-    return syscall(39, 0, 0, 0, 0, 0, 0)
+    return srota_tool_getpid()
 
 fn silicon_readlink_exe buf cap
-    n = syscall(89, "/proc/self/exe", buf, cap, 0, 0, 0)
+    n = srota_tool_readlink("/proc/self/exe", buf, cap)
     if n > 0
         mem_byte_write(buf, n, 0)
     return n
@@ -133,7 +133,7 @@ fn silicon_rand_hex n_bytes
     buf = silicon_alloc_raw(n_bytes)
     if buf <= 0
         return ""
-    got = syscall(318, buf, n_bytes, 0, 0, 0, 0)
+    got = srota_tool_getrandom(buf, n_bytes, 0)
     out = ""
     if got == n_bytes
         i = 0
@@ -145,7 +145,7 @@ fn silicon_rand_hex n_bytes
 
 fn silicon_now_us
     ts = silicon_alloc_raw(16)
-    rc = syscall(228, 1, ts, 0, 0, 0, 0)
+    rc = srota_tool_clock_gettime(1, ts)
     res = 0
     if rc >= 0
         sec = mem_read(ts, 0)
@@ -192,20 +192,20 @@ fn silicon_exec_capture exe_path a1 a2 a3 a4 home_s capture_path
     else
         mem_write(env, 0, 0)
 
-    pid = syscall(57, 0, 0, 0, 0, 0, 0)
+    pid = srota_tool_fork()
     if pid == 0
         if len(capture_path) > 0
-            cfd = syscall(2, capture_path, 577, 420, 0, 0, 0)
+            cfd = srota_tool_open_trunc(capture_path, 420)
             if cfd >= 0
-                syscall(33, cfd, 1, 0, 0, 0, 0)
-                syscall(33, cfd, 2, 0, 0, 0, 0)
-                syscall(3, cfd, 0, 0, 0, 0, 0)
-        syscall(59, exe_path, argv, env, 0, 0, 0)
-        syscall(231, 127, 0, 0, 0, 0, 0)
+                srota_tool_dup2(cfd, 1)
+                srota_tool_dup2(cfd, 2)
+                srota_tool_close(cfd)
+        srota_tool_execve(exe_path, argv, env)
+        srota_tool_exit(127)
 
     exit_code = 127
     if pid > 0
-        syscall(61, pid, st, 0, 0, 0, 0)
+        srota_tool_wait4(pid, st, 0)
         raw_st = mem_read(st, 0) & 65535
         sig_num = raw_st & 127
         if sig_num != 0
@@ -219,13 +219,13 @@ fn silicon_exec_capture exe_path a1 a2 a3 a4 home_s capture_path
     return exit_code
 
 fn silicon_tcp_bind_listen port
-    srv_fd = syscall(41, 2, 1, 0, 0, 0, 0)
+    srv_fd = srota_tool_socket(2, 1, 0)
     if srv_fd < 0
         return 0 - 1
 
     opt = silicon_alloc_raw(8)
     mem_write(opt, 0, 1)
-    syscall(54, srv_fd, 1, 2, opt, 4, 0)
+    srota_tool_setsockopt(srv_fd, 1, 2, opt, 4)
     silicon_free_raw(opt, 8)
 
     sa = silicon_alloc_raw(16)
@@ -242,21 +242,21 @@ fn silicon_tcp_bind_listen port
     mem_byte_write(sa, 6, 0)
     mem_byte_write(sa, 7, 1)
 
-    b_rc = syscall(49, srv_fd, sa, 16, 0, 0, 0)
+    b_rc = srota_tool_bind(srv_fd, sa, 16)
     silicon_free_raw(sa, 16)
     if b_rc < 0
-        syscall(3, srv_fd, 0, 0, 0, 0, 0)
+        srota_tool_close(srv_fd)
         return 0 - 2
 
-    l_rc = syscall(50, srv_fd, 32, 0, 0, 0, 0)
+    l_rc = srota_tool_listen(srv_fd, 32)
     if l_rc < 0
-        syscall(3, srv_fd, 0, 0, 0, 0, 0)
+        srota_tool_close(srv_fd)
         return 0 - 3
 
     return srv_fd
 
 fn silicon_tcp_accept srv_fd
-    return syscall(43, srv_fd, 0, 0, 0, 0, 0)
+    return srota_tool_accept(srv_fd, 0, 0)
 
 fn inspect_get_env target_key
     data = file_read("/proc/self/environ")
@@ -1104,9 +1104,9 @@ fn silicon_sb_set_rlimit rlim_buf res_id cur_val max_val
     mem_write(rlim_buf, 0, cur_val)
     mem_write(rlim_buf, 8, max_val)
     // Prefer SYS_prlimit64 (302), fallback to SYS_setrlimit (160)
-    rc = syscall(302, 0, res_id, rlim_buf, 0, 0, 0)
+    rc = srota_tool_prlimit64(0, res_id, rlim_buf, 0)
     if rc < 0
-        rc = syscall(160, res_id, rlim_buf, 0, 0, 0, 0)
+        rc = srota_tool_setrlimit(res_id, rlim_buf)
     end
     return rc
 
@@ -1181,14 +1181,14 @@ fn silicon_inspect_run_sandbox bin_path
     mem_write(st, 0, 0)
 
     t0 = silicon_now_us()
-    cpid = syscall(57, 0, 0, 0, 0, 0, 0)
+    cpid = srota_tool_fork()
     if cpid == 0
         // Redirect stdout/stderr to capture log BEFORE tightening seccomp filter
-        cfd = syscall(2, log_path, 577, 420, 0, 0, 0)
+        cfd = srota_tool_open_trunc(log_path, 420)
         if cfd >= 0
-            syscall(33, cfd, 1, 0, 0, 0, 0)
-            syscall(33, cfd, 2, 0, 0, 0, 0)
-            syscall(3, cfd, 0, 0, 0, 0, 0)
+            srota_tool_dup2(cfd, 1)
+            srota_tool_dup2(cfd, 2)
+            srota_tool_close(cfd)
         end
         // 1. Apply hard rlimits (CPU=5s, FSIZE=1MB, CORE=0, NOFILE=32, AS=6GB for Fondi virtual arena)
         silicon_sb_set_rlimit(rlim_buf, 0, 5, 5)
@@ -1197,27 +1197,27 @@ fn silicon_inspect_run_sandbox bin_path
         silicon_sb_set_rlimit(rlim_buf, 7, 32, 32)
         silicon_sb_set_rlimit(rlim_buf, 9, 6442450944, 6442450944)
         // 2. PR_SET_NO_NEW_PRIVS = 38
-        rc_nnp = syscall(157, 38, 1, 0, 0, 0, 0)
+        rc_nnp = srota_tool_prctl(38, 1, 0, 0, 0)
         if rc_nnp != 0
-            syscall(231, 124, 0, 0, 0, 0, 0)
+            srota_tool_exit(124)
         end
         // 3. SYS_seccomp(SECCOMP_SET_MODE_FILTER=1, 0, &fprog)
-        rc_sec = syscall(317, 1, 0, fprog, 0, 0, 0)
+        rc_sec = srota_tool_seccomp(1, 0, fprog)
         if rc_sec != 0
             // Fallback: prctl(PR_SET_SECCOMP=22, SECCOMP_MODE_FILTER=2, &fprog)
-            rc_sec = syscall(157, 22, 2, fprog, 0, 0, 0)
+            rc_sec = srota_tool_prctl(22, 2, fprog, 0, 0)
             if rc_sec != 0
-                syscall(231, 123, 0, 0, 0, 0, 0)
+                srota_tool_exit(123)
             end
         end
-        syscall(59, bin_path, argv_c, env_c, 0, 0, 0)
-        syscall(231, 127, 0, 0, 0, 0, 0)
+        srota_tool_execve(bin_path, argv_c, env_c)
+        srota_tool_exit(127)
     end
 
     exit_code = 127
     sig_num = 0
     if cpid > 0
-        syscall(61, cpid, st, 0, 0, 0, 0)
+        srota_tool_wait4(cpid, st, 0)
         raw_st = mem_read(st, 0) & 65535
         sig_num = raw_st & 127
         if sig_num != 0
